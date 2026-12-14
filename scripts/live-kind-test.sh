@@ -23,6 +23,7 @@ EOF
 
 echo "[2/7] Installing Cilium with SPIRE mutual authentication..."
 cilium install \
+  --set authentication.enabled=true \
   --set authentication.mutual.spire.enabled=true \
   --set authentication.mutual.spire.install.enabled=true \
   --wait
