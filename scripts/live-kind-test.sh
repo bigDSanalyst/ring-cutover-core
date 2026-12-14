@@ -22,11 +22,17 @@ nodes:
 EOF
 
 echo "[2/7] Installing Cilium with SPIRE mutual authentication..."
-cilium install \
+if ! cilium install \
   --set authentication.enabled=true \
   --set authentication.mutual.spire.enabled=true \
   --set authentication.mutual.spire.install.enabled=true \
-  --wait
+  --set authentication.mutual.spire.install.server.dataStorage.enabled=false \
+  --wait --wait-duration 6m; then
+  echo "--- DIAGNOSTICS: cilium-spire & kube-system ---" >&2
+  kubectl -n cilium-spire get pods,pvc,events >&2 || true
+  kubectl -n cilium-spire describe pods >&2 || true
+  exit 1
+fi
 
 echo "[3/7] Running validate-cnp.sh with live server dry-run..."
 bash scripts/validate-cnp.sh manifests
