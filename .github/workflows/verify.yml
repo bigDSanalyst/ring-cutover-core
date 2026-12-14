@@ -1,0 +1,101 @@
+name: Verify 5-Ring Control Plane (v12)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  offline-pqc-and-mutations:
+    name: Offline PQC (ML-DSA-87 + SHA-384), 80 Mutation Tests & pq-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify bundle SHA-384 integrity manifest
+        run: sha384sum -c SHA384SUMS
+
+      - name: Install pinned yq v4.45.1 & kubectl v1.31.4 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          YQ_SHA256="654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049"
+          curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /tmp/yq
+          echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -
+          sudo install -m 0755 /tmp/yq /usr/local/bin/yq
+
+          KVER="v1.31.4"
+          curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl" -o /tmp/kubectl
+          KSHA=$(curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl.sha256")
+          echo "${KSHA}  /tmp/kubectl" | sha256sum -c -
+          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+
+      - name: Build liboqs 0.16.0 (ML-DSA-87 only) & install liboqs-python==0.16.*
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build jq >/dev/null
+          git clone -q --depth 1 -b 0.16.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
+          cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
+            -DBUILD_SHARED_LIBS=ON -DOQS_USE_OPENSSL=OFF -DOQS_BUILD_ONLY_LIB=ON \
+            -DOQS_MINIMAL_BUILD="SIG_ml_dsa_87" -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build /tmp/liboqs/build
+          sudo cmake --install /tmp/liboqs/build
+          sudo ldconfig
+          pip install -q pyyaml pytest "liboqs-python==0.16.*"
+          python3 -W error::UserWarning -c "import oqs; assert oqs.oqs_version().startswith('0.16'); assert 'ML-DSA-87' in oqs.get_enabled_sig_mechanisms()"
+
+      - name: Run 80-test offline gate & validator mutation suite
+        run: pytest -v tests/test_cutover_gate.py
+
+      - name: Audit liboqs ML-DSA-87 shared object with pq-verify
+        uses: bigDSanalyst/pq-verify@v2.22.0
+        with:
+          audit: dsa
+          library: /usr/local/lib/liboqs.so
+          param-set: ML-DSA-87
+          fail-on-finding: true
+          sarif-file: audit/pq-verify-mldsa87.sarif
+
+      - name: Upload pq-verify SARIF to GitHub Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: audit/pq-verify-mldsa87.sarif
+
+  live-kind-cilium-canary:
+    name: Live kind + Cilium (CRD dry-run, Admission, Datapath/DNS Canary & Epoch Flip)
+    runs-on: ubuntu-latest
+    needs: offline-pqc-and-mutations
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned yq, kubectl, kind & Cilium CLI
+        run: |
+          set -euo pipefail
+          YQ_SHA256="654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049"
+          curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /tmp/yq
+          echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -
+          sudo install -m 0755 /tmp/yq /usr/local/bin/yq
+
+          KVER="v1.31.4"
+          curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl" -o /tmp/kubectl
+          KSHA=$(curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl.sha256")
+          echo "${KSHA}  /tmp/kubectl" | sha256sum -c -
+          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+
+          curl -fsSL https://kind.sigs.k8s.io/dl/v0.25.0/kind-linux-amd64 -o /tmp/kind
+          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+
+          CILIUM_CLI_VERSION=$(curl -fsSL https://raw.githubusercontent.com/cilium/cilium-cli/main/stable.txt)
+          curl -fsSL "https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/cilium-linux-amd64.tar.gz" -o /tmp/cilium.tar.gz
+          sudo tar xzvfC /tmp/cilium.tar.gz /usr/local/bin
+          rm -f /tmp/cilium.tar.gz
+
+      - name: Run live kind + Cilium integration canary
+        run: bash scripts/live-kind-test.sh

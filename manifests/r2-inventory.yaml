@@ -1,0 +1,66 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: r2-default-deny, namespace: ring2-inventory }
+spec:
+  podSelector: {}
+  policyTypes: [ Ingress, Egress ]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: { name: r2-allow-internal, namespace: ring2-inventory }
+spec:
+  endpointSelector: { matchLabels: { ring: r2-inventory } }
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ring3-pii
+            ring: r3-pii
+      authentication: { mode: required }
+      toPorts:
+        - ports: [{ port: "9443", protocol: TCP }]
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ring0-identity
+            ring: r0-identity
+      authentication: { mode: required }
+      toPorts:
+        - ports: [{ port: "8443", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ring1-store-ot
+            ring: r1-store-ot
+      authentication: { mode: required }
+      toPorts:
+        - ports: [{ port: "8444", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ring3-pii
+            ring: r3-pii
+      authentication: { mode: required }
+      toPorts:
+        - ports: [{ port: "9443", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports: [{ port: "53", protocol: UDP }, { port: "53", protocol: TCP }]
+          rules:
+            dns:
+              - matchPattern: "**.svc.cluster.local"
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: { name: r2-allow-r4-edge, namespace: ring2-inventory }
+spec:
+  endpointSelector: { matchLabels: { ring: r2-inventory } }
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ring4-edge
+            ring: r4-edge
+            epoch: "t-plus-1"
+      authentication: { mode: required }
+      toPorts:
+        - ports: [{ port: "8443", protocol: TCP }]

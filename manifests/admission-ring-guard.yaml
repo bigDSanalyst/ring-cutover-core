@@ -1,0 +1,43 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-label-integrity-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        !has(object.metadata.labels) || !('ring' in object.metadata.labels) ||
+        (object.metadata.namespace == 'ring0-identity'  && object.metadata.labels['ring'] == 'r0-identity') ||
+        (object.metadata.namespace == 'ring1-store-ot'  && object.metadata.labels['ring'] == 'r1-store-ot') ||
+        (object.metadata.namespace == 'ring2-inventory' && object.metadata.labels['ring'] == 'r2-inventory') ||
+        (object.metadata.namespace == 'ring3-pii'       && object.metadata.labels['ring'] == 'r3-pii') ||
+        (object.metadata.namespace == 'ring4-edge'      && object.metadata.labels['ring'] == 'r4-edge')
+      message: "Pod ring label must match its namespace (anti-label-spoofing)."
+    - expression: >-
+        !has(object.metadata.labels) || !('epoch' in object.metadata.labels) ||
+        (object.metadata.namespace == 'ring4-edge' && object.metadata.labels['epoch'] in ['t', 't-plus-1'])
+      message: "Only ring4-edge pods may carry a legal epoch label (t or t-plus-1)."
+    - expression: >-
+        object.metadata.namespace == 'ring0-identity' ||
+        (has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false)
+      message: "Pods in R1..R4 must set automountServiceAccountToken: false."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-label-integrity-guard-binding
+spec:
+  policyName: ring-label-integrity-guard
+  validationActions: [ Deny ]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: ring
+          operator: In
+          values: [ r0-identity, r1-store-ot, r2-inventory, r3-pii, r4-edge ]

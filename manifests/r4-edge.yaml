@@ -1,0 +1,40 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: r4-default-deny, namespace: ring4-edge }
+spec:
+  podSelector: {}
+  policyTypes: [ Ingress, Egress ]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: { name: r4-edge-ingress-and-egress, namespace: ring4-edge }
+spec:
+  endpointSelector: { matchLabels: { ring: r4-edge } }
+  ingress:
+    - fromEntities: [ world ]
+      toPorts:
+        - ports: [{ port: "443", protocol: TCP }]
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ring2-inventory
+            ring: r2-inventory
+      authentication: { mode: required }
+      toPorts:
+        - ports: [{ port: "8443", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ring0-identity
+            ring: r0-identity
+      authentication: { mode: required }
+      toPorts:
+        - ports: [{ port: "8443", protocol: TCP }]
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports: [{ port: "53", protocol: UDP }, { port: "53", protocol: TCP }]
+          rules:
+            dns:
+              - matchPattern: "**.svc.cluster.local"

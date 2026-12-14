@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Namespace
+metadata: { name: ring0-identity,  labels: { ring: r0-identity } }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: ring1-store-ot,  labels: { ring: r1-store-ot } }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: ring2-inventory, labels: { ring: r2-inventory } }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: ring3-pii,       labels: { ring: r3-pii } }
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: ring4-edge,      labels: { ring: r4-edge } }
