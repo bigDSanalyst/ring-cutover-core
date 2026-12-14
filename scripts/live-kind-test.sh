@@ -27,7 +27,9 @@ if ! cilium install \
   --set authentication.mutual.spire.enabled=true \
   --set authentication.mutual.spire.install.enabled=true \
   --set authentication.mutual.spire.install.server.dataStorage.enabled=false \
-  --wait --wait-duration 2m; then
+  --set authentication.mutual.spire.install.server.securityContext.runAsUser=0 \
+  --set authentication.mutual.spire.install.server.securityContext.runAsNonRoot=false \
+  --wait --wait-duration 4m; then
   echo "--- DIAGNOSTICS: spire-server-0 logs ---" >&2
   kubectl -n cilium-spire logs spire-server-0 -c spire-server >&2 || true
   kubectl -n cilium-spire logs spire-server-0 -c spire-server --previous >&2 || true
