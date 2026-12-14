@@ -38,7 +38,8 @@ if ! cilium install \
   exit 1
 fi
 
-echo "[3/7] Running validate-cnp.sh with live server dry-run..."
+echo "[3/7] Creating ring namespaces & running validate-cnp.sh with live server dry-run..."
+kubectl apply -f manifests/namespaces.yaml
 bash scripts/validate-cnp.sh manifests
 
 echo "[4/7] Applying namespaces, ValidatingAdmissionPolicy, and ring policies..."
