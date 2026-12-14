@@ -27,10 +27,12 @@ if ! cilium install \
   --set authentication.mutual.spire.enabled=true \
   --set authentication.mutual.spire.install.enabled=true \
   --set authentication.mutual.spire.install.server.dataStorage.enabled=false \
-  --wait --wait-duration 6m; then
-  echo "--- DIAGNOSTICS: cilium-spire & kube-system ---" >&2
-  kubectl -n cilium-spire get pods,pvc,events >&2 || true
-  kubectl -n cilium-spire describe pods >&2 || true
+  --wait --wait-duration 2m; then
+  echo "--- DIAGNOSTICS: spire-server-0 logs ---" >&2
+  kubectl -n cilium-spire logs spire-server-0 -c spire-server >&2 || true
+  kubectl -n cilium-spire logs spire-server-0 -c spire-server --previous >&2 || true
+  echo "--- DIAGNOSTICS: kube-system pods ---" >&2
+  kubectl -n kube-system get pods >&2 || true
   exit 1
 fi
 
