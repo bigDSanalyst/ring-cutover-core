@@ -7,6 +7,19 @@
 #   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed, OLD_EPOCH / R4->R1 / unlabeled / external DNS dropped)
 #   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion
 set -euo pipefail
+
+wait_tcp_allow() {
+  local ns="$1" pod="$2" host="$3" port="$4"
+  for i in $(seq 1 15); do
+    if kubectl -n "$ns" exec "$pod" -- nc -zv -w 2 "$host" "$port" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "FAIL: $ns/$pod could not reach $host:$port after 15 attempts (SPIRE auth?)" >&2
+  kubectl -n "$ns" exec "$pod" -- nc -zv -w 3 "$host" "$port" >&2 || true
+  return 1
+}
 CLUSTER="${CLUSTER:-ring-confinement-test}"
 trap 'kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
 
@@ -148,7 +161,7 @@ kubectl -n ring1-store-ot  wait --for=condition=Ready pod/r1-ot --timeout=90s
 kubectl -n ring4-edge      wait --for=condition=Ready pod/r4-old pod/r4-new --timeout=90s
 
 # Pre-flip: epoch=t-plus-1 is active
-kubectl -n ring4-edge exec r4-new -- nc -zv -w 5 r2-svc.ring2-inventory.svc.cluster.local 8443
+wait_tcp_allow ring4-edge r4-new r2-svc.ring2-inventory.svc.cluster.local 8443
 if kubectl -n ring4-edge exec r4-old -- nc -zv -w 3 r2-svc.ring2-inventory.svc.cluster.local 8443 >/dev/null 2>&1; then
   echo "FAIL: pre-flip OLD_EPOCH (t) reached R2:8443!" >&2; exit 1
 fi
@@ -166,7 +179,7 @@ echo "  OK: pre-flip canary + OT air-gap + default-deny + L7 DNS lock verified."
 echo "[7/7] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
 bash scripts/epoch-flip.sh t
 
-kubectl -n ring4-edge exec r4-old -- nc -zv -w 5 r2-svc.ring2-inventory.svc.cluster.local 8443
+wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443
 if kubectl -n ring4-edge exec r4-new -- nc -zv -w 3 r2-svc.ring2-inventory.svc.cluster.local 8443 >/dev/null 2>&1; then
   echo "FAIL: post-flip OLD_EPOCH (t-plus-1) still reached R2:8443!" >&2; exit 1
 fi
