@@ -49,6 +49,13 @@ kubectl apply -f manifests/r0-identity.yaml -f manifests/r1-store-ot.yaml \
               -f manifests/r2-inventory.yaml -f manifests/r3-pii.yaml -f manifests/r4-edge.yaml
 
 echo "[5/7] Verifying ValidatingAdmissionPolicy anti-spoofing & token guard..."
+# Wait for API server's ValidatingAdmissionPolicy informer/CEL compiler to sync
+for _ in $(seq 1 15); do
+  if ! kubectl -n ring4-edge run vap-sync-probe --dry-run=server --image=busybox --labels="ring=r0-identity" --restart=Never -- sleep 1 >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
 if kubectl -n ring4-edge apply -f - >/dev/null 2>&1 <<'EOF'
 apiVersion: v1
 kind: Pod
