@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """
-cutover_gate.py -- v12 fail-closed DFIR ring cutover gate.
+cutover_gate.py -- v12.1 fail-closed DFIR ring cutover gate.
 ASD ISM (post-2030) & NSA CNSA 2.0 aligned: ML-DSA-87 + SHA-384.
-Holds exclusive flock across verify -> validate -> seq-consume -> epoch-flip
-so concurrent runs cannot double-flip and barrier timeouts cannot be replayed.
+Holds exclusive flock across private manifest snapshot -> verify -> validate -> seq-consume -> epoch-flip.
 """
 import argparse
 import base64
@@ -12,8 +11,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -67,11 +68,14 @@ def sha384_file(path: Path) -> str:
 
 
 def manifests_sha384(root: Path) -> str:
-    """Deterministic SHA-384 over flat *.yaml under root; rejects subdirectories fail-closed."""
-    subdirs = [p for p in root.iterdir() if p.is_dir()]
-    if subdirs:
-        raise ValueError(f"Subdirectories not allowed in manifests_dir: {[d.name for d in subdirs]}")
-    files = sorted(p for p in root.glob("*.yaml") if p.is_file())
+    """Deterministic SHA-384 over flat *.yaml under root; rejects dotfiles, symlinks, subdirs, non-yaml."""
+    files = []
+    for p in sorted(root.iterdir()):
+        if p.is_symlink() or p.is_dir() or not p.is_file():
+            raise ValueError(f"Non-regular entry not allowed in manifests_dir: {p.name}")
+        if p.name.startswith(".") or not p.name.endswith(".yaml"):
+            raise ValueError(f"Unexpected file in manifests_dir: {p.name}")
+        files.append(p)
     if not files:
         raise ValueError(f"No *.yaml manifests found under {root}")
     h = hashlib.sha384()
@@ -81,6 +85,27 @@ def manifests_sha384(root: Path) -> str:
         h.update(p.read_bytes())
         h.update(b"\x00")
     return h.hexdigest()
+
+
+def _extract_manifests_epoch(root: Path) -> str:
+    """Read the r4-edge ingress epoch from r0-identity.yaml and r2-inventory.yaml; fail closed if missing or mismatched."""
+    found = {}
+    for fname, pol_name in (("r0-identity.yaml", "r0-allow-r4-edge"), ("r2-inventory.yaml", "r2-allow-r4-edge")):
+        p = root / fname
+        if not p.is_file():
+            raise ValueError(f"Missing required manifest for epoch binding: {fname}")
+        for doc in yaml.load_all(p.read_text(encoding="utf-8"), Loader=_StrictLoader):
+            if isinstance(doc, dict) and doc.get("kind") == "CiliumNetworkPolicy" and (doc.get("metadata") or {}).get("name") == pol_name:
+                try:
+                    ep = doc["spec"]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"]
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise ValueError(f"Cannot extract epoch from {fname}/{pol_name}: {exc}") from exc
+                found[pol_name] = ep
+    if set(found.keys()) != {"r0-allow-r4-edge", "r2-allow-r4-edge"}:
+        raise ValueError(f"Missing r4-edge ingress policies in manifests_dir: {sorted(found.keys())}")
+    if len(set(found.values())) != 1:
+        raise ValueError(f"Manifests r0/r2 r4-edge policies disagree on epoch: {found}")
+    return next(iter(found.values()))
 
 
 def canonical_payload_bytes(record: dict) -> bytes:
@@ -136,7 +161,27 @@ def _load_trusted_keys(p: Path) -> dict:
     data = json.loads(p.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not data:
         raise ValueError("trusted_keys must be a non-empty approver->sha384 object")
+    seen_hashes = {}
+    for approver, digest in data.items():
+        if not isinstance(digest, str) or not HEX_SHA384_RE.fullmatch(digest):
+            raise ValueError(f"Invalid SHA-384 digest in trusted_keys for {approver!r}")
+        if digest in seen_hashes:
+            raise ValueError(
+                f"Duplicate public key hash in trusted_keys: {approver!r} shares key with {seen_hashes[digest]!r}"
+            )
+        seen_hashes[digest] = approver
     return data
+
+
+def _snapshot_manifests(src: Path, dst: Path) -> None:
+    """Copy flat regular *.yaml manifests into a private 0700 directory (eliminates TOCTOU)."""
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for p in sorted(src.iterdir()):
+        if p.is_symlink() or p.is_dir() or not p.is_file():
+            raise ValueError(f"Non-regular entry not allowed in manifests_dir: {p.name}")
+        if p.name.startswith(".") or not p.name.endswith(".yaml"):
+            raise ValueError(f"Unexpected file in manifests_dir: {p.name}")
+        (dst / p.name).write_bytes(p.read_bytes())
 
 
 def verify_attestation(
@@ -173,7 +218,6 @@ def verify_attestation(
     if target_epoch not in LEGAL_EPOCHS:
         raise ValueError(f"Illegal target_epoch: {target_epoch!r}")
 
-    # state_file: fail-closed missing (no disk write before sig verify)
     if not state_file.is_file():
         if not init_state:
             raise ValueError(
@@ -192,7 +236,6 @@ def verify_attestation(
     if seq <= last_seq:
         raise ValueError(f"Replay detected: cutover_seq={seq} <= last_seq={last_seq}")
 
-    # expires_at: required, tz-aware, and within max TTL
     exp_raw = record.get("expires_at")
     if not isinstance(exp_raw, str) or not exp_raw.strip():
         raise ValueError("expires_at is required.")
@@ -210,7 +253,6 @@ def verify_attestation(
             f"expires_at too far in the future: {exp_raw!r} exceeds {max_ttl_minutes}m cap"
         )
 
-    # manifests_sha384 binding
     signed_mhash = record.get("manifests_sha384")
     if not isinstance(signed_mhash, str) or not HEX_SHA384_RE.fullmatch(signed_mhash):
         raise ValueError("manifests_sha384 is required (96 lowercase hex chars).")
@@ -220,16 +262,15 @@ def verify_attestation(
             f"manifests_sha384 mismatch: signed={signed_mhash}, on-disk={actual_mhash}"
         )
 
-    # degraded_or_look fail-closed BEFORE crypto
+    # Unconditional degraded_or_look block (epoch-flip.sh always patches R0 and R2)
     if "degraded_or_look" not in record:
         raise ValueError("degraded_or_look is required (explicit [] means no degradation).")
     degraded = record["degraded_or_look"]
     if not isinstance(degraded, list):
         raise ValueError("degraded_or_look must be a list.")
-    if ring in INNER_RINGS and degraded:
-        raise ValueError(f"Inner ring {ring} cannot cut over with degraded_or_look={degraded}")
+    if degraded:
+        raise ValueError(f"Ring {ring} cannot cut over with degraded_or_look={degraded}")
 
-    # checks
     checks = record.get("checks", [])
     if not checks:
         raise ValueError("Attestation contains zero checks.")
@@ -265,12 +306,12 @@ def verify_attestation(
     if not any(c.get("tag") == "[run]" for c in checks):
         raise ValueError("Attestation carries no [run] evidence.")
 
-    # signatures (ML-DSA-87 only)
     trusted = _load_trusted_keys(trusted_keys_path)
     sigs = record.get("quorum_signatures", [])
     if not isinstance(sigs, list):
         raise ValueError("quorum_signatures must be a list.")
-    verified = set()
+    verified_approvers = set()
+    verified_key_hashes = set()
     payload = canonical_payload_bytes(record)
     if sigs:
         oqs = load_oqs()
@@ -285,7 +326,7 @@ def verify_attestation(
                     raise ValueError(f"Illegal approver name {approver!r} (allowed: [A-Za-z0-9_-]+)")
                 if alg != REQUIRED_SIG_ALG:
                     raise ValueError(f"Approver {approver} unsupported alg {alg!r} (required: {REQUIRED_SIG_ALG})")
-                if approver in verified:
+                if approver in verified_approvers:
                     raise ValueError(f"Duplicate signature from {approver}")
                 if approver not in trusted:
                     raise ValueError(f"Approver {approver} not in pinned trusted_keys")
@@ -295,11 +336,21 @@ def verify_attestation(
                 actual_pk = sha384_file(pk_path)
                 if actual_pk != trusted[approver]:
                     raise ValueError(f"pubkey SHA-384 mismatch for {approver}")
+                if actual_pk in verified_key_hashes:
+                    raise ValueError(f"Duplicate public key hash used by {approver}")
                 if not verifier.verify(payload, base64.b64decode(sig_b64, validate=True), pk_path.read_bytes()):
                     raise ValueError(f"Invalid {REQUIRED_SIG_ALG} signature for {approver}")
-                verified.add(approver)
-    if len(verified) < min_quorum:
-        raise ValueError(f"Quorum not met: {len(verified)} verified, {min_quorum} required")
+                verified_approvers.add(approver)
+                verified_key_hashes.add(actual_pk)
+    if len(verified_key_hashes) < min_quorum:
+        raise ValueError(f"Quorum not met: {len(verified_key_hashes)} verified, {min_quorum} required")
+
+    # Bind signed target_epoch to the signed manifests' r4-edge epoch
+    manifests_epoch = _extract_manifests_epoch(manifests_dir)
+    if manifests_epoch != target_epoch:
+        raise ValueError(
+            f"target_epoch mismatch with signed manifests: target_epoch={target_epoch!r}, manifests_epoch={manifests_epoch!r}"
+        )
 
     if init_state and not state_file.is_file():
         state_file.write_text(json.dumps({"last_seq": 0}) + "\n", encoding="utf-8")
@@ -307,66 +358,74 @@ def verify_attestation(
     return target_epoch, seq
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12, ML-DSA-87 + SHA-384).")
+def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None) -> int:
+    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.1, ML-DSA-87 + SHA-384).")
     ap.add_argument("--record", required=True, type=Path)
     ap.add_argument("--artifacts-dir", required=True, type=Path)
     ap.add_argument("--pubkeys-dir", required=True, type=Path)
     ap.add_argument("--trusted-keys", required=True, type=Path)
     ap.add_argument("--state-file", required=True, type=Path)
     ap.add_argument("--manifests-dir", required=True, type=Path)
-    ap.add_argument("--epoch-flip-script", default=None, type=Path)
     ap.add_argument("--min-quorum", default=2, type=int)
     ap.add_argument("--max-ttl-minutes", default=DEFAULT_MAX_TTL_MIN, type=int)
     ap.add_argument("--init-state", action="store_true")
     ap.add_argument("--execute", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     repo = Path(__file__).resolve().parent.parent
-    flip_script = args.epoch_flip_script or (repo / "scripts" / "epoch-flip.sh")
+    flip_script = _flip_script or (repo / "scripts" / "epoch-flip.sh")
+    req_cluster = args.execute if _require_cluster is None else _require_cluster
 
-    # Hold exclusive lock across verify -> validate -> seq-consume -> epoch-flip
     lock_path = args.state_file.with_suffix(".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "w", encoding="utf-8") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            try:
-                epoch, seq = verify_attestation(
-                    args.record, args.artifacts_dir, args.pubkeys_dir,
-                    args.trusted_keys, args.state_file, args.manifests_dir,
-                    args.min_quorum, args.max_ttl_minutes, args.init_state,
-                )
-            except Exception as exc:
-                print(f"GATE BLOCKED: {exc}", file=sys.stderr)
-                return 1
+            with tempfile.TemporaryDirectory(prefix="cutover-manifests-") as snap_root:
+                snap_dir = Path(snap_root) / "manifests"
+                try:
+                    _snapshot_manifests(args.manifests_dir, snap_dir)
+                    epoch, seq = verify_attestation(
+                        args.record, args.artifacts_dir, args.pubkeys_dir,
+                        args.trusted_keys, args.state_file, snap_dir,
+                        args.min_quorum, args.max_ttl_minutes, args.init_state,
+                    )
+                except Exception as exc:
+                    print(f"GATE BLOCKED: {exc}", file=sys.stderr)
+                    return 1
 
-            print(f"ATTESTATION VERIFIED: epoch={epoch} seq={seq} alg={REQUIRED_SIG_ALG}")
+                val_cmd = ["bash", str(repo / "scripts" / "validate-cnp.sh")]
+                if req_cluster:
+                    val_cmd.append("--require-cluster")
+                val_cmd.append(str(snap_dir))
+                val = subprocess.run(val_cmd)
+                if val.returncode != 0:
+                    print("GATE BLOCKED: validate-cnp.sh failed.", file=sys.stderr)
+                    return 2
 
-            val = subprocess.run(["bash", str(repo / "scripts" / "validate-cnp.sh"), str(args.manifests_dir)])
-            if val.returncode != 0:
-                print("GATE BLOCKED: validate-cnp.sh failed.", file=sys.stderr)
-                return 2
+                print(f"ATTESTATION VERIFIED: epoch={epoch} seq={seq} alg={REQUIRED_SIG_ALG}")
 
-            if not args.execute:
-                print("DRY-RUN COMPLETE: pass --execute to invoke epoch-flip.sh.")
+                if not args.execute:
+                    print("DRY-RUN COMPLETE: pass --execute to invoke epoch-flip.sh.")
+                    return 0
+
+                _write_seq_unlocked(args.state_file, seq)
+
+                flip = subprocess.run(["bash", str(flip_script), epoch, str(snap_dir)])
+                if flip.returncode != 0:
+                    print(
+                        f"WARNING: epoch-flip.sh exited {flip.returncode}; cutover_seq={seq} "
+                        "has been consumed (non-replayable). Inspect r2/r0 r4-edge policies before issuing a new seq.",
+                        file=sys.stderr,
+                    )
+                    return flip.returncode
                 return 0
-
-            # Consume cutover_seq BEFORE invoking epoch-flip.sh (under exclusive flock):
-            # prevents concurrent double-flip AND prevents replay after a barrier timeout.
-            _write_seq_unlocked(args.state_file, seq)
-
-            flip = subprocess.run(["bash", str(flip_script), epoch])
-            if flip.returncode != 0:
-                print(
-                    f"WARNING: epoch-flip.sh exited {flip.returncode}; cutover_seq={seq} "
-                    "has been consumed (non-replayable). Inspect r2/r0 r4-edge policies before issuing a new seq.",
-                    file=sys.stderr,
-                )
-                return flip.returncode
-            return 0
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def main() -> int:
+    return run_cli()
 
 
 if __name__ == "__main__":

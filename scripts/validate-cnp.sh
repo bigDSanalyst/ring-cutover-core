@@ -1,34 +1,46 @@
 #!/usr/bin/env bash
-# v12 fail-closed manifest validator:
-#   - Flat directory + exact filename allowlist
-#   - Global Kubernetes kind allowlist (blocks CCNP and unknown CRDs)
-#   - Namespace-keyed (never filename-keyed) SPIFFE, R4<->R1 air-gap, r4-edge epoch/8443
-#   - Strict NetworkPolicy allowlist (only the 5 rN-default-deny policies)
-#   - Strict per-(namespace, direction) entity allowlist (blocks world-ipv4, cluster, all, etc.)
-#   - Mandatory L3 peer selector per CNP rule (blocks L4-only allow-all & empty {} peers & matchExpressions)
-#   - L7 DNS lock: **.svc.cluster.local
-#   - Exact Namespace labels + ValidatingAdmissionPolicy CEL expression verification
+# v12.1 fail-closed manifest validator:
+#   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirs)
+#   - Strict YAML loader rejecting duplicate mapping keys
+#   - Top-level key allowlist (blocks specs: plural on CNPs)
+#   - Exact Namespace labels (blocks pod-security.kubernetes.io/enforce: privileged, etc.)
+#   - Strict ValidatingAdmissionPolicy & Binding checks (blocks matchConditions, matchLabels)
+#   - Strict per-direction CNP rule-key allowlists (blocks fromNodes/toNodes/icmps/etc.)
+#   - Exact (port, protocol) allowlists (blocks endPort & protocol wildcards)
+#   - Strict single-toPorts L7 DNS lock (blocks extra toPorts, matchName, http rules)
+#   - Exact ring-to-ring topology matrix + single-epoch / single-peer r4-edge ingress lock
+#   - --require-cluster fails closed if Section 3 server dry-run cannot reach a cluster
 set -euo pipefail
-DIR="${1:-manifests}"
+
+REQUIRE_CLUSTER=0
+DIR=""
+for arg in "$@"; do
+  case "$arg" in
+    --require-cluster) REQUIRE_CLUSTER=1 ;;
+    *) DIR="$arg" ;;
+  esac
+done
+DIR="${DIR:-manifests}"
+
 fail=0
 bad() { printf '  FAIL: %s\n' "$*" >&2; fail=1; }
 
 echo "== 0. Flat layout & exact filename allowlist =="
-if find "$DIR" -mindepth 1 -maxdepth 1 -type d | grep -q .; then
-  bad "subdirectories are forbidden inside $DIR"
-fi
 EXPECTED_FILES="admission-ring-guard.yaml namespaces.yaml r0-identity.yaml r1-store-ot.yaml r2-inventory.yaml r3-pii.yaml r4-edge.yaml"
 for req in $EXPECTED_FILES; do
-  [ -f "$DIR/$req" ] || bad "missing required manifest: $DIR/$req"
+  [ -f "$DIR/$req" ] && [ ! -L "$DIR/$req" ] || bad "missing or non-regular required manifest: $DIR/$req"
 done
-for f in "$DIR"/*; do
-  [ -e "$f" ] || continue
-  base=$(basename "$f")
+while IFS= read -r -d '' entry; do
+  base=$(basename "$entry")
+  if [ -L "$entry" ] || [ -d "$entry" ] || [ ! -f "$entry" ]; then
+    bad "non-regular entry forbidden in $DIR: $base"
+    continue
+  fi
   case " $EXPECTED_FILES " in
     *" $base "*) ;;
     *) bad "unexpected file in $DIR: $base" ;;
   esac
-done
+done < <(find "$DIR" -mindepth 1 -maxdepth 1 -print0)
 [ "$fail" -eq 0 ] || { echo "FAIL: manifest file set check failed" >&2; exit 1; }
 
 echo "== 1. YAML syntax =="
@@ -48,12 +60,51 @@ def fail_msg(msg: str) -> None:
     print(f"  FAIL: {msg}", file=sys.stderr)
     bad = True
 
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys."""
+
+def _no_dup_mapping(loader, node, deep=False):
+    mapping = {}
+    for k_node, v_node in node.value:
+        k = loader.construct_object(k_node, deep=deep)
+        if k in mapping:
+            raise yaml.constructor.ConstructorError(
+                None, None, f"duplicate key {k!r}", k_node.start_mark
+            )
+        mapping[k] = loader.construct_object(v_node, deep=deep)
+    return mapping
+
+_StrictLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_dup_mapping
+)
+
 ALLOWED_KINDS = {
     "Namespace",
     "NetworkPolicy",
     "CiliumNetworkPolicy",
     "ValidatingAdmissionPolicy",
     "ValidatingAdmissionPolicyBinding",
+}
+ALLOWED_TOP_KEYS = {"apiVersion", "kind", "metadata", "spec"}
+API_VERSION_FOR_KIND = {
+    "Namespace": "v1",
+    "NetworkPolicy": "networking.k8s.io/v1",
+    "CiliumNetworkPolicy": "cilium.io/v2",
+    "ValidatingAdmissionPolicy": "admissionregistration.k8s.io/v1",
+    "ValidatingAdmissionPolicyBinding": "admissionregistration.k8s.io/v1",
+}
+META_KEYS_FOR_KIND = {
+    "Namespace": {"name", "labels"},
+    "NetworkPolicy": {"name", "namespace"},
+    "CiliumNetworkPolicy": {"name", "namespace"},
+    "ValidatingAdmissionPolicy": {"name"},
+    "ValidatingAdmissionPolicyBinding": {"name"},
+}
+seen_objects = set()
+ALLOWED_CNP_SPEC_KEYS = {"endpointSelector", "ingress", "egress"}
+ALLOWED_RULE_KEYS = {
+    "ingress": {"fromEndpoints", "fromEntities", "authentication", "toPorts"},
+    "egress": {"toEndpoints", "toEntities", "authentication", "toPorts"},
 }
 NS_FOR_RING = {
     "r0-identity": "ring0-identity",
@@ -70,15 +121,28 @@ DEFAULT_DENY_FOR_NS = {
     "ring3-pii": "r3-default-deny",
     "ring4-edge": "r4-default-deny",
 }
-# Strict entity allowlist: (namespace, direction) -> {entity: required_exact_port_set}
 ENTITY_ALLOWLIST = {
-    ("ring4-edge", "ingress"): {"world": {"443"}},
-    ("ring0-identity", "ingress"): {"health": {"8081"}},
-    ("ring0-identity", "egress"): {"kube-apiserver": {"6443"}},
+    ("ring4-edge", "ingress"): {"world": {("443", "TCP")}},
+    ("ring0-identity", "ingress"): {"health": {("8081", "TCP")}},
+    ("ring0-identity", "egress"): {"kube-apiserver": {("6443", "TCP")}},
 }
-FORBIDDEN_RULE_KEYS = {
-    "fromCIDR", "toCIDR", "fromCIDRSet", "toCIDRSet",
-    "toFQDNs", "fromGroups", "toGroups", "toServices",
+TOPOLOGY_ALLOWLIST = {
+    ("ring0-identity", "ingress", "r1-store-ot"): {("8443", "TCP")},
+    ("ring0-identity", "ingress", "r2-inventory"): {("8443", "TCP")},
+    ("ring0-identity", "ingress", "r3-pii"): {("8443", "TCP")},
+    ("ring0-identity", "ingress", "r4-edge"): {("8443", "TCP")},
+    ("ring1-store-ot", "ingress", "r2-inventory"): {("8444", "TCP")},
+    ("ring1-store-ot", "egress", "r0-identity"): {("8443", "TCP")},
+    ("ring2-inventory", "ingress", "r3-pii"): {("9443", "TCP")},
+    ("ring2-inventory", "ingress", "r4-edge"): {("8443", "TCP")},
+    ("ring2-inventory", "egress", "r0-identity"): {("8443", "TCP")},
+    ("ring2-inventory", "egress", "r1-store-ot"): {("8444", "TCP")},
+    ("ring2-inventory", "egress", "r3-pii"): {("9443", "TCP")},
+    ("ring3-pii", "ingress", "r2-inventory"): {("9443", "TCP")},
+    ("ring3-pii", "egress", "r0-identity"): {("8443", "TCP")},
+    ("ring3-pii", "egress", "r2-inventory"): {("9443", "TCP")},
+    ("ring4-edge", "egress", "r0-identity"): {("8443", "TCP")},
+    ("ring4-edge", "egress", "r2-inventory"): {("8443", "TCP")},
 }
 KUBE_DNS_LABELS = {
     "k8s:io.kubernetes.pod.namespace": "kube-system",
@@ -96,40 +160,91 @@ EXPECTED_VAP_EXPRS = [
     "object.metadata.namespace == 'ring0-identity' || "
     "(has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false)",
 ]
+EXPECTED_VAP_RULES = [{
+    "apiGroups": [""],
+    "apiVersions": ["v1"],
+    "operations": ["CREATE", "UPDATE"],
+    "resources": ["pods"],
+}]
+R4_INGRESS_POLICY_FOR_NS = {
+    "ring0-identity": "r0-allow-r4-edge",
+    "ring2-inventory": "r2-allow-r4-edge",
+}
 
 def norm(s: str) -> str:
     return " ".join((s or "").split())
 
+def extract_ports(rule: dict, ctx: str, allow_rules: bool = False) -> set:
+    out = set()
+    allowed_tp_keys = {"ports", "rules"} if allow_rules else {"ports"}
+    for tp in (rule.get("toPorts") or []):
+        if not isinstance(tp, dict) or not set(tp.keys()) <= allowed_tp_keys:
+            fail_msg(f"{ctx}: unexpected keys in toPorts entry: {sorted(tp.keys()) if isinstance(tp, dict) else tp!r}")
+            continue
+        if not isinstance(tp.get("ports"), list) or not tp["ports"]:
+            fail_msg(f"{ctx}: every toPorts entry must carry a non-empty ports list")
+            continue
+        for x in (tp.get("ports") or []):
+            if not isinstance(x, dict) or set(x.keys()) != {"port", "protocol"}:
+                fail_msg(f"{ctx}: port entry must contain ONLY 'port' and 'protocol' (no endPort): {x!r}")
+                continue
+            out.add((str(x["port"]), str(x["protocol"])))
+    return out
+
 found_ns = {}
 found_dd = set()
+r4_ingress_epochs = {}
 vap_ok = False
 vapb_ok = False
 
 for p in sorted(DIR.glob("*.yaml")):
-    for doc in yaml.safe_load_all(p.read_text(encoding="utf-8")):
+    raw_text = p.read_text(encoding="utf-8")
+    for ln_no, line in enumerate(raw_text.splitlines(), 1):
+        if line.startswith("---") and line.rstrip() != "---":
+            fail_msg(f"{p.name}:{ln_no}: content on a document separator line is forbidden")
+    try:
+        docs = list(yaml.load_all(raw_text, Loader=_StrictLoader))
+    except yaml.YAMLError as exc:
+        fail_msg(f"{p.name}: strict YAML error: {exc}")
+        continue
+    for doc in docs:
         if not doc:
             continue
         if not isinstance(doc, dict):
             fail_msg(f"{p.name}: non-mapping YAML document")
             continue
+        extra_top = set(doc.keys()) - ALLOWED_TOP_KEYS
+        if extra_top:
+            fail_msg(f"{p.name}: forbidden top-level keys {sorted(extra_top)} (e.g. specs: plural)")
+            continue
         kind = doc.get("kind")
         if kind not in ALLOWED_KINDS:
-            fail_msg(f"{p.name}: forbidden Kubernetes kind {kind!r} (allowed: {sorted(ALLOWED_KINDS)})")
+            fail_msg(f"{p.name}: forbidden Kubernetes kind {kind!r}")
             continue
         meta = doc.get("metadata") or {}
         ns = meta.get("namespace")
         name = meta.get("name")
         spec = doc.get("spec") or {}
+        if doc.get("apiVersion") != API_VERSION_FOR_KIND[kind]:
+            fail_msg(f"{p.name}/{name}: {kind} must use apiVersion {API_VERSION_FOR_KIND[kind]!r} (got {doc.get('apiVersion')!r})")
+            continue
+        if set(meta.keys()) != META_KEYS_FOR_KIND[kind]:
+            fail_msg(f"{p.name}/{name}: {kind} metadata keys must be exactly {sorted(META_KEYS_FOR_KIND[kind])} (got {sorted(meta.keys())})")
+            continue
+        ident = (kind, ns, name)
+        if ident in seen_objects:
+            fail_msg(f"{p.name}: duplicate object {kind} {ns}/{name}")
+            continue
+        seen_objects.add(ident)
 
         if kind == "Namespace":
             if name not in RING_FOR_NS:
                 fail_msg(f"{p.name}: unexpected Namespace {name!r}")
                 continue
             labels = meta.get("labels") or {}
-            if labels.get("ring") != RING_FOR_NS[name]:
-                fail_msg(f"{p.name}: Namespace {name!r} has ring={labels.get('ring')!r}, expected {RING_FOR_NS[name]!r}")
-            if "epoch" in labels:
-                fail_msg(f"{p.name}: Namespace {name!r} must not carry static epoch label")
+            expected_labels = {"ring": RING_FOR_NS[name]}
+            if labels != expected_labels:
+                fail_msg(f"{p.name}: Namespace {name!r} labels must be exact {expected_labels!r} (got {labels!r})")
             found_ns[name] = labels
 
         elif kind == "NetworkPolicy":
@@ -137,56 +252,65 @@ for p in sorted(DIR.glob("*.yaml")):
                 fail_msg(f"{p.name}/{name}: NetworkPolicy must use apiVersion networking.k8s.io/v1")
                 continue
             if ns not in DEFAULT_DENY_FOR_NS or DEFAULT_DENY_FOR_NS[ns] != name:
-                fail_msg(f"{p.name}: unauthorized NetworkPolicy {ns}/{name} (only r0..r4-default-deny allowed)")
+                fail_msg(f"{p.name}: unauthorized NetworkPolicy {ns}/{name}")
                 continue
             if ns in found_dd:
                 fail_msg(f"{p.name}: duplicate default-deny NetworkPolicy for {ns}")
                 continue
             found_dd.add(ns)
             if spec.get("podSelector") != {}:
-                fail_msg(f"{ns}: default-deny podSelector must be {{}} (got {spec.get('podSelector')!r})")
-            pt = set(spec.get("policyTypes") or [])
-            if pt != {"Ingress", "Egress"}:
-                fail_msg(f"{ns}: default-deny policyTypes must be {{Ingress, Egress}} (got {pt!r})")
+                fail_msg(f"{ns}: default-deny podSelector must be {{}}")
+            if set(spec.get("policyTypes") or []) != {"Ingress", "Egress"}:
+                fail_msg(f"{ns}: default-deny policyTypes must be {{Ingress, Egress}}")
             if spec.get("ingress") is not None or spec.get("egress") is not None:
-                fail_msg(f"{ns}: default-deny NetworkPolicy must not carry ingress/egress allow rules")
+                fail_msg(f"{ns}: default-deny NetworkPolicy must not carry allow rules")
 
         elif kind == "ValidatingAdmissionPolicy":
             if name != "ring-label-integrity-guard":
                 fail_msg(f"{p.name}: unexpected ValidatingAdmissionPolicy {name!r}")
                 continue
+            extra_spec = set(spec.keys()) - {"failurePolicy", "matchConstraints", "validations"}
+            if extra_spec:
+                fail_msg(f"{p.name}: ValidatingAdmissionPolicy has forbidden spec keys {sorted(extra_spec)}")
             if spec.get("failurePolicy") != "Fail":
                 fail_msg(f"{p.name}: ValidatingAdmissionPolicy failurePolicy must be 'Fail'")
+            mc = spec.get("matchConstraints") or {}
+            if not isinstance(mc, dict) or set(mc.keys()) != {"resourceRules"} or mc.get("resourceRules") != EXPECTED_VAP_RULES:
+                fail_msg(f"{p.name}: ValidatingAdmissionPolicy matchConstraints must pin pods CREATE/UPDATE only")
             got_exprs = [norm(v.get("expression", "")) for v in (spec.get("validations") or []) if isinstance(v, dict)]
             if got_exprs != EXPECTED_VAP_EXPRS:
-                fail_msg(f"{p.name}: ValidatingAdmissionPolicy CEL expressions do not match required anti-spoofing rules")
+                fail_msg(f"{p.name}: ValidatingAdmissionPolicy CEL expressions do not match required rules")
             vap_ok = True
 
         elif kind == "ValidatingAdmissionPolicyBinding":
             if name != "ring-label-integrity-guard-binding":
                 fail_msg(f"{p.name}: unexpected ValidatingAdmissionPolicyBinding {name!r}")
                 continue
+            if set(spec.keys()) != {"policyName", "validationActions", "matchResources"}:
+                fail_msg(f"{p.name}: Binding spec keys must be exact (got {sorted(spec.keys())})")
             if spec.get("policyName") != "ring-label-integrity-guard":
                 fail_msg(f"{p.name}: Binding must reference ring-label-integrity-guard")
             if spec.get("validationActions") != ["Deny"]:
                 fail_msg(f"{p.name}: Binding must use validationActions: [Deny]")
-            me = ((spec.get("matchResources") or {}).get("namespaceSelector") or {}).get("matchExpressions") or []
-            matched_vals = set()
-            for expr in me:
-                if isinstance(expr, dict) and expr.get("key") == "ring" and expr.get("operator") == "In":
-                    matched_vals.update(expr.get("values") or [])
-            if matched_vals != set(NS_FOR_RING.keys()):
-                fail_msg(f"{p.name}: Binding namespaceSelector must select all 5 rings (got {sorted(matched_vals)})")
+            mr = spec.get("matchResources") or {}
+            ns_sel = mr.get("namespaceSelector") if isinstance(mr, dict) else None
+            if not isinstance(mr, dict) or set(mr.keys()) != {"namespaceSelector"} or not isinstance(ns_sel, dict) or set(ns_sel.keys()) != {"matchExpressions"}:
+                fail_msg(f"{p.name}: Binding matchResources must contain ONLY namespaceSelector.matchExpressions (no matchLabels)")
+            else:
+                me = ns_sel.get("matchExpressions") or []
+                if len(me) != 1 or not isinstance(me[0], dict) or me[0].get("key") != "ring" or me[0].get("operator") != "In" or set(me[0].get("values") or []) != set(NS_FOR_RING.keys()):
+                    fail_msg(f"{p.name}: Binding namespaceSelector must select all 5 rings via single In expression")
             vapb_ok = True
 
         elif kind == "CiliumNetworkPolicy":
             if ns not in RING_FOR_NS:
                 fail_msg(f"{p.name}/{name}: CNP in unknown namespace {ns!r}")
                 continue
-            if spec.get("ingressDeny") is not None or spec.get("egressDeny") is not None:
-                fail_msg(f"{p.name}/{name}: uses forbidden ingressDeny/egressDeny")
-            if spec.get("enableDefaultDeny") is not None and not spec.get("ingress") and not spec.get("egress"):
-                fail_msg(f"{p.name}/{name}: uses empty enableDefaultDeny CNP (use standard NetworkPolicy)")
+            extra_spec = set(spec.keys()) - ALLOWED_CNP_SPEC_KEYS
+            if extra_spec:
+                fail_msg(f"{p.name}/{name}: forbidden CNP spec keys {sorted(extra_spec)}")
+            if spec.get("endpointSelector") != {"matchLabels": {"ring": RING_FOR_NS[ns]}}:
+                fail_msg(f"{p.name}/{name}: endpointSelector must pin ring={RING_FOR_NS[ns]!r}")
 
             for direction, ep_field, ent_field in (
                 ("ingress", "fromEndpoints", "fromEntities"),
@@ -199,84 +323,96 @@ for p in sorted(DIR.glob("*.yaml")):
                     fail_msg(f"{p.name}/{name}: {direction} must be a list")
                     continue
                 for idx, rule in enumerate(rules):
+                    ctx = f"{p.name}/{name} {direction}[{idx}]"
                     if not isinstance(rule, dict) or rule == {}:
-                        fail_msg(f"{p.name}/{name}: contains allow-all empty rule {{}} in {direction}")
+                        fail_msg(f"{ctx}: allow-all empty rule {{}} forbidden")
                         continue
-                    for fk in FORBIDDEN_RULE_KEYS:
-                        if fk in rule:
-                            fail_msg(f"{p.name}/{name}: uses forbidden key {fk!r} in {direction}")
+                    extra_rk = set(rule.keys()) - ALLOWED_RULE_KEYS[direction]
+                    if extra_rk:
+                        fail_msg(f"{ctx}: forbidden rule keys {sorted(extra_rk)}")
                     eps = rule.get(ep_field) or []
                     ents = rule.get(ent_field) or []
                     if not eps and not ents:
-                        fail_msg(f"{p.name}/{name}: {direction}[{idx}] missing L3 peer selector ({ep_field}/{ent_field}); L4-only allow-all forbidden")
+                        fail_msg(f"{ctx}: missing L3 peer selector ({ep_field}/{ent_field}); L4-only allow-all forbidden")
                         continue
 
-                    ports = [
-                        str(x.get("port"))
-                        for tp in (rule.get("toPorts") or [])
-                        for x in (tp.get("ports") or [])
-                    ]
+                    is_dns_rule = (
+                        direction == "egress"
+                        and not ents
+                        and len(eps) == 1
+                        and isinstance(eps[0], dict)
+                        and set(eps[0].keys()) == {"matchLabels"}
+                        and eps[0].get("matchLabels") == KUBE_DNS_LABELS
+                    )
+                    ports = extract_ports(rule, ctx, allow_rules=is_dns_rule)
 
-                    # Strict entity allowlist
                     if ents:
                         allowed_for_dir = ENTITY_ALLOWLIST.get((ns, direction), {})
                         for ent in ents:
                             if ent not in allowed_for_dir:
-                                fail_msg(f"{p.name}/{name}: entity {ent!r} not in allowlist for {ns} {direction}")
-                            elif set(ports) != allowed_for_dir[ent]:
-                                fail_msg(f"{p.name}/{name}: entity {ent!r} in {ns} {direction} ports must be {allowed_for_dir[ent]} (got {ports})")
+                                fail_msg(f"{ctx}: entity {ent!r} not in allowlist for {ns} {direction}")
+                            elif ports != allowed_for_dir[ent]:
+                                fail_msg(f"{ctx}: entity {ent!r} ports must be {allowed_for_dir[ent]} (got {ports})")
 
-                    # Strict endpoint peer checks (namespace-keyed)
+                    if is_dns_rule:
+                        to_ports = rule.get("toPorts") or []
+                        if len(to_ports) != 1:
+                            fail_msg(f"{ctx}: kube-dns egress must have exactly 1 toPorts entry (got {len(to_ports)})")
+                        elif ports != {("53", "UDP"), ("53", "TCP")}:
+                            fail_msg(f"{ctx}: kube-dns egress must allow exactly 53/UDP and 53/TCP (got {ports})")
+                        else:
+                            l7 = to_ports[0].get("rules")
+                            if not isinstance(l7, dict) or set(l7.keys()) != {"dns"} or l7.get("dns") != [{"matchPattern": "**.svc.cluster.local"}]:
+                                fail_msg(f"{ctx}: kube-dns egress L7 rules must be exact dns=[{{matchPattern: '**.svc.cluster.local'}}] (got {l7!r})")
+                        continue
+
                     if eps:
                         for peer in eps:
                             if not isinstance(peer, dict) or set(peer.keys()) != {"matchLabels"}:
-                                fail_msg(f"{p.name}/{name}: {direction}[{idx}] peer must contain ONLY 'matchLabels' (no {{}} or matchExpressions): {peer!r}")
+                                fail_msg(f"{ctx}: peer must contain ONLY 'matchLabels': {peer!r}")
                                 continue
                             labels = peer.get("matchLabels")
                             if not isinstance(labels, dict) or not labels:
-                                fail_msg(f"{p.name}/{name}: {direction}[{idx}] peer matchLabels must be non-empty")
+                                fail_msg(f"{ctx}: peer matchLabels must be non-empty")
                                 continue
 
-                            # kube-dns exception (egress only, L7 DNS lock mandatory)
-                            if direction == "egress" and labels == KUBE_DNS_LABELS:
-                                if set(ports) != {"53"}:
-                                    fail_msg(f"{p.name}/{name}: kube-dns egress must only allow port 53 (got {ports})")
-                                dns_patterns = [
-                                    d.get("matchPattern")
-                                    for tp in (rule.get("toPorts") or [])
-                                    for d in ((tp.get("rules") or {}).get("dns") or [])
-                                ]
-                                if dns_patterns != ["**.svc.cluster.local"]:
-                                    fail_msg(f"{p.name}/{name}: kube-dns egress missing strict L7 DNS lock (**.svc.cluster.local), got {dns_patterns!r}")
-                                continue
-
-                            # All non-DNS endpoint rules MUST enforce SPIFFE auth
-                            if (rule.get("authentication") or {}).get("mode") != "required":
-                                fail_msg(f"{p.name}/{name}: {direction}[{idx}] endpoint rule missing authentication.mode=required")
+                            if rule.get("authentication") != {"mode": "required"}:
+                                fail_msg(f"{ctx}: endpoint rule missing authentication.mode=required")
 
                             ring = labels.get("ring")
                             if ring not in NS_FOR_RING:
-                                fail_msg(f"{p.name}/{name}: {direction}[{idx}] peer missing valid 'ring' label (got {ring!r})")
+                                fail_msg(f"{ctx}: peer missing valid 'ring' label (got {ring!r})")
                                 continue
                             pinned = labels.get("k8s:io.kubernetes.pod.namespace")
                             if pinned != NS_FOR_RING[ring]:
-                                fail_msg(f"{p.name}/{name}: peer ring={ring!r} pins namespace={pinned!r}, expected {NS_FOR_RING[ring]!r}")
+                                fail_msg(f"{ctx}: peer ring={ring!r} pins namespace={pinned!r}, expected {NS_FOR_RING[ring]!r}")
 
-                            # Bidirectional R4 <-> R1 air-gap (keyed by metadata.namespace!)
                             if ns == "ring1-store-ot" and ring == "r4-edge":
-                                fail_msg(f"{p.name}/{name}: ring1-store-ot {direction} must never select r4-edge")
+                                fail_msg(f"{ctx}: ring1-store-ot {direction} must never select r4-edge")
+                                continue
                             if ns == "ring4-edge" and ring == "r1-store-ot":
-                                fail_msg(f"{p.name}/{name}: ring4-edge {direction} must never select r1-store-ot")
+                                fail_msg(f"{ctx}: ring4-edge {direction} must never select r1-store-ot")
+                                continue
 
-                            # Global r4-edge ingress guard (keyed by metadata.namespace!)
+                            edge = (ns, direction, ring)
+                            if edge not in TOPOLOGY_ALLOWLIST:
+                                fail_msg(f"{ctx}: forbidden ring topology edge {ns} {direction} <-> {ring}")
+                                continue
+                            if ports != TOPOLOGY_ALLOWLIST[edge]:
+                                fail_msg(f"{ctx}: edge {edge} ports must be {TOPOLOGY_ALLOWLIST[edge]} (got {ports})")
+
                             if direction == "ingress" and ring == "r4-edge":
-                                if ns not in ("ring0-identity", "ring2-inventory"):
-                                    fail_msg(f"{p.name}/{name}: r4-edge ingress forbidden in namespace {ns!r}")
+                                if R4_INGRESS_POLICY_FOR_NS.get(ns) != name:
+                                    fail_msg(f"{ctx}: r4-edge ingress only allowed in {R4_INGRESS_POLICY_FOR_NS.get(ns)!r}, not {name!r}")
+                                if len(rules) != 1 or len(eps) != 1:
+                                    fail_msg(f"{ctx}: {name} must have exactly 1 ingress rule and 1 r4-edge peer (single-epoch lock)")
                                 ep = labels.get("epoch")
                                 if ep not in ("t", "t-plus-1"):
-                                    fail_msg(f"{p.name}/{name}: r4-edge ingress missing legal epoch ({ep!r})")
-                                if set(ports) != {"8443"}:
-                                    fail_msg(f"{p.name}/{name}: r4-edge ingress ports must be exactly {{'8443'}} (got {ports})")
+                                    fail_msg(f"{ctx}: r4-edge ingress missing legal epoch ({ep!r})")
+                                elif ns in r4_ingress_epochs:
+                                    fail_msg(f"{ctx}: duplicate r4-edge ingress policy in {ns}")
+                                else:
+                                    r4_ingress_epochs[ns] = ep
 
 if set(found_ns.keys()) != set(RING_FOR_NS.keys()):
     fail_msg(f"missing ring Namespace definitions: {sorted(set(RING_FOR_NS.keys()) - set(found_ns.keys()))}")
@@ -284,16 +420,33 @@ if found_dd != set(DEFAULT_DENY_FOR_NS.keys()):
     fail_msg(f"missing standard NetworkPolicy default-deny for: {sorted(set(DEFAULT_DENY_FOR_NS.keys()) - found_dd)}")
 if not (vap_ok and vapb_ok):
     fail_msg("missing ring-label-integrity-guard ValidatingAdmissionPolicy or Binding")
+if set(r4_ingress_epochs.keys()) != set(R4_INGRESS_POLICY_FOR_NS.keys()):
+    fail_msg(f"missing r4-edge ingress policy in: {sorted(set(R4_INGRESS_POLICY_FOR_NS.keys()) - set(r4_ingress_epochs.keys()))}")
+elif len(set(r4_ingress_epochs.values())) != 1:
+    fail_msg(f"r0 and r2 r4-edge ingress policies disagree on epoch: {r4_ingress_epochs}")
 
 sys.exit(1 if bad else 0)
 PY
 
-echo "== 3. kubectl server dry-run (when cluster reachable) =="
+echo "== 3. kubectl server dry-run =="
+CLUSTER_OK=0
 if command -v kubectl >/dev/null 2>&1 && kubectl cluster-info >/dev/null 2>&1; then
+  CLUSTER_OK=1
   kubectl apply --dry-run=server -f "$DIR/" >/dev/null || bad "kubectl server dry-run failed"
+elif [ "$REQUIRE_CLUSTER" -eq 1 ]; then
+  bad "cluster unreachable (--require-cluster set)"
 else
-  echo "  SKIP: no cluster; structural invariants verified in 0-2"
+  echo "  SKIP: no cluster; structural invariants verified in 0-2 (offline only)"
 fi
 
-[ "$fail" -eq 0 ] && { echo "PASS: all CNP & admission invariants verified."; exit 0; } \
-               || { echo "FAIL: validation failed -- DO NOT flip epoch." >&2; exit 1; }
+if [ "$fail" -eq 0 ]; then
+  if [ "$CLUSTER_OK" -eq 1 ]; then
+    echo "PASS: all CNP & admission invariants verified (including live server dry-run)."
+  else
+    echo "PASS (offline only): all CNP & admission invariants verified (server dry-run skipped)."
+  fi
+  exit 0
+else
+  echo "FAIL: validation failed -- DO NOT flip epoch." >&2
+  exit 1
+fi

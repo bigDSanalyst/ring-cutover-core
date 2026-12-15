@@ -35,7 +35,7 @@ nodes:
 EOF
 
 echo "[2/7] Installing Cilium with SPIRE mutual authentication..."
-if ! cilium install \
+if ! cilium install --version 1.20.3 \
   --set authentication.enabled=true \
   --set authentication.mutual.spire.enabled=true \
   --set authentication.mutual.spire.install.enabled=true \
@@ -45,15 +45,13 @@ if ! cilium install \
   --wait --wait-duration 4m; then
   echo "--- DIAGNOSTICS: spire-server-0 logs ---" >&2
   kubectl -n cilium-spire logs spire-server-0 -c spire-server >&2 || true
-  kubectl -n cilium-spire logs spire-server-0 -c spire-server --previous >&2 || true
-  echo "--- DIAGNOSTICS: kube-system pods ---" >&2
   kubectl -n kube-system get pods >&2 || true
   exit 1
 fi
 
 echo "[3/7] Creating ring namespaces & running validate-cnp.sh with live server dry-run..."
 kubectl apply -f manifests/namespaces.yaml
-bash scripts/validate-cnp.sh manifests
+bash scripts/validate-cnp.sh --require-cluster manifests
 
 echo "[4/7] Applying namespaces, ValidatingAdmissionPolicy, and ring policies..."
 kubectl apply -f manifests/namespaces.yaml
@@ -62,14 +60,14 @@ kubectl apply -f manifests/r0-identity.yaml -f manifests/r1-store-ot.yaml \
               -f manifests/r2-inventory.yaml -f manifests/r3-pii.yaml -f manifests/r4-edge.yaml
 
 echo "[5/7] Verifying ValidatingAdmissionPolicy anti-spoofing & token guard..."
-# Wait for API server's ValidatingAdmissionPolicy informer/CEL compiler to sync
+# Wait for API server ValidatingAdmissionPolicy informer/CEL compiler to sync
 for _ in $(seq 1 15); do
   if ! kubectl -n ring4-edge run vap-sync-probe --dry-run=server --image=busybox --labels="ring=r0-identity" --restart=Never -- sleep 1 >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
-if kubectl -n ring4-edge apply -f - >/dev/null 2>&1 <<'EOF'
+if kubectl -n ring4-edge apply -f - >/tmp/adm-spoof.out 2>&1 <<'EOF'
 apiVersion: v1
 kind: Pod
 metadata: { name: spoof-ring, labels: { ring: r0-identity } }
@@ -81,8 +79,13 @@ then
   echo "FAIL: ValidatingAdmissionPolicy allowed ring=r0-identity inside ring4-edge!" >&2
   exit 1
 fi
+if ! grep -q "ring-label-integrity-guard" /tmp/adm-spoof.out; then
+  echo "FAIL: pod was rejected, but not by ring-label-integrity-guard:" >&2
+  cat /tmp/adm-spoof.out >&2
+  exit 1
+fi
 
-if kubectl -n ring4-edge apply -f - >/dev/null 2>&1 <<'EOF'
+if kubectl -n ring4-edge apply -f - >/tmp/adm-token.out 2>&1 <<'EOF'
 apiVersion: v1
 kind: Pod
 metadata: { name: token-leak, labels: { ring: r4-edge, epoch: t-plus-1 } }
@@ -92,6 +95,11 @@ spec:
 EOF
 then
   echo "FAIL: ValidatingAdmissionPolicy allowed automountServiceAccountToken: true in ring4-edge!" >&2
+  exit 1
+fi
+if ! grep -q "ring-label-integrity-guard" /tmp/adm-token.out; then
+  echo "FAIL: pod was rejected, but not by ring-label-integrity-guard:" >&2
+  cat /tmp/adm-token.out >&2
   exit 1
 fi
 echo "  OK: admission guard blocked both label spoofing and token automount."

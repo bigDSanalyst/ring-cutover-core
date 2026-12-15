@@ -1,4 +1,4 @@
-import base64, copy, hashlib, importlib.util, json, shutil, subprocess, sys
+import base64, os, copy, hashlib, importlib.util, json, shutil, subprocess, sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -377,35 +377,31 @@ def test_cli_happy(signed):
 
 @needs_oqs
 @needs_yq
-def test_cli_execute_advances_state_and_blocks_replay(signed):
+def test_cli_execute_advances_state_and_blocks_replay(signed, capsys):
     world, rec = signed; tmp, man = world
     mock_flip = tmp / "mock_flip.sh"
-    mock_flip.write_text("#!/usr/bin/env bash\necho MOCK_FLIP:$1\nexit 0\n")
-    r1 = subprocess.run(_cli_args(tmp, rec, man, ["--execute", "--epoch-flip-script", str(mock_flip)]),
-                        capture_output=True, text=True)
-    assert r1.returncode == 0, r1.stderr
-    assert "MOCK_FLIP:t-plus-1" in r1.stdout
+    mock_flip.write_text("#!/usr/bin/env bash\nexit 0\n")
+    argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
+    rc1 = gate.run_cli(argv, _flip_script=mock_flip, _require_cluster=False)
+    assert rc1 == 0
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
-    # Second execution of the exact same record must fail closed as a replay
-    r2 = subprocess.run(_cli_args(tmp, rec, man, ["--execute", "--epoch-flip-script", str(mock_flip)]),
-                        capture_output=True, text=True)
-    assert r2.returncode == 1
-    assert "Replay detected" in r2.stderr
+    rc2 = gate.run_cli(argv, _flip_script=mock_flip, _require_cluster=False)
+    assert rc2 == 1
+    assert "Replay detected" in capsys.readouterr().err
 
 @needs_oqs
 @needs_yq
-def test_cli_execute_consumes_seq_on_barrier_timeout(signed):
+def test_cli_execute_consumes_seq_on_barrier_timeout(signed, capsys):
     world, rec = signed; tmp, man = world
     mock_timeout = tmp / "mock_timeout.sh"
     mock_timeout.write_text("#!/usr/bin/env bash\nexit 5\n")
-    r1 = subprocess.run(_cli_args(tmp, rec, man, ["--execute", "--epoch-flip-script", str(mock_timeout)]),
-                        capture_output=True, text=True)
-    assert r1.returncode == 5
+    argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
+    rc1 = gate.run_cli(argv, _flip_script=mock_timeout, _require_cluster=False)
+    assert rc1 == 5
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
-    r2 = subprocess.run(_cli_args(tmp, rec, man, ["--execute", "--epoch-flip-script", str(mock_timeout)]),
-                        capture_output=True, text=True)
-    assert r2.returncode == 1
-    assert "Replay detected" in r2.stderr
+    rc2 = gate.run_cli(argv, _flip_script=mock_timeout, _require_cluster=False)
+    assert rc2 == 1
+    assert "Replay detected" in capsys.readouterr().err
 
 @needs_oqs
 @needs_yq
@@ -443,7 +439,6 @@ def test_validator_ignores_comment_r4_mention(tmp_path):
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
 
-@needs_yq
 def _mutant(tmp_path, fname, old, new):
     d = tmp_path / "manifests"; shutil.copytree(MANIFESTS, d)
     p = d/fname
@@ -666,3 +661,435 @@ def test_scripts_ascii_parse(s):
     p = REPO/"scripts"/s
     assert p.read_bytes().isascii()
     assert subprocess.run(["bash", "-n", str(p)], capture_output=True).returncode == 0
+
+
+# ---------- v12.1 audit-hardening tests ----------
+
+def test_degraded_r4_edge_blocked(world):
+    rec = base_record(world[1]); rec["ring"] = "R4-edge"; rec["degraded_or_look"] = ["lag"]
+    blocked(world, rec, "degraded_or_look")
+
+@needs_oqs
+def test_duplicate_pubkey_hash_in_trusted_keys_blocked(signed):
+    world, rec = signed
+    tk = json.loads((world[0]/"trusted_keys.json").read_text())
+    tk["bob"] = tk["alice"]
+    (world[0]/"trusted_keys.json").write_text(json.dumps(tk))
+    with pytest.raises(ValueError, match="Duplicate public key hash"):
+        run(world, rec)
+
+@needs_oqs
+def test_target_epoch_mismatch_with_signed_manifests_blocked(signed):
+    world, rec = signed; tmp, man = world
+    for fname in ("r0-identity.yaml", "r2-inventory.yaml"):
+        p = man / fname
+        p.write_text(p.read_text().replace('epoch: "t-plus-1"', 'epoch: "t"'))
+    rec["manifests_sha384"] = gate.manifests_sha384(man)
+    trusted = json.loads((tmp/"trusted_keys.json").read_text())
+    rec["quorum_signatures"] = [
+        _sign(rec, "alice", tmp/"pubkeys", trusted),
+        _sign(rec, "bob",   tmp/"pubkeys", trusted),
+    ]
+    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+    with pytest.raises(ValueError, match="target_epoch mismatch"):
+        run(world, rec)
+
+@needs_oqs
+@needs_yq
+def test_cli_broken_airgap_does_not_print_verified(signed):
+    world, rec = signed; tmp, man = world
+    p = man/"r1-store-ot.yaml"
+    p.write_text(p.read_text().replace("ring: r2-inventory", "ring: r4-edge"))
+    rec["manifests_sha384"] = gate.manifests_sha384(man)
+    trusted = json.loads((tmp/"trusted_keys.json").read_text())
+    rec["quorum_signatures"] = [
+        _sign(rec, "alice", tmp/"pubkeys", trusted),
+        _sign(rec, "bob",   tmp/"pubkeys", trusted),
+    ]
+    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+    r = subprocess.run(_cli_args(tmp, rec, man), capture_output=True, text=True)
+    assert r.returncode == 2
+    assert "ATTESTATION VERIFIED" not in r.stdout
+
+@needs_yq
+def test_mutant_cnp_specs_plural_blocked(tmp_path):
+    d = tmp_path / "manifests"; shutil.copytree(MANIFESTS, d)
+    p = d/"r1-store-ot.yaml"
+    p.write_text(p.read_text() + "\n---\napiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\nmetadata: { name: sneaky-specs, namespace: ring1-store-ot }\nspecs:\n  - endpointSelector: {}\n    ingress: [{ fromEntities: [ all ] }]\n")
+    r = subprocess.run(["bash", str(REPO/"scripts"/"validate-cnp.sh"), str(d)], capture_output=True, text=True)
+    assert r.returncode != 0
+    assert "specs" in r.stderr
+
+@needs_yq
+def test_mutant_vap_match_conditions_false_blocked(tmp_path):
+    r = _mutant(tmp_path, "admission-ring-guard.yaml",
+        "  failurePolicy: Fail",
+        "  failurePolicy: Fail\n  matchConditions: [{ name: off, expression: 'false' }]")
+    assert r.returncode != 0
+    assert "matchConditions" in r.stderr
+
+@needs_yq
+def test_mutant_vap_wrong_resource_blocked(tmp_path):
+    r = _mutant(tmp_path, "admission-ring-guard.yaml",
+        '        resources: ["pods"]',
+        '        resources: ["configmaps"]')
+    assert r.returncode != 0
+
+@needs_yq
+def test_mutant_vapb_match_labels_blocked(tmp_path):
+    r = _mutant(tmp_path, "admission-ring-guard.yaml",
+        "    namespaceSelector:\n      matchExpressions:",
+        "    namespaceSelector:\n      matchLabels: { no-such: x }\n      matchExpressions:")
+    assert r.returncode != 0
+
+@needs_yq
+def test_mutant_from_nodes_beside_from_endpoints_blocked(tmp_path):
+    r = _mutant(tmp_path, "r1-store-ot.yaml",
+        "    - fromEndpoints:",
+        "    - fromNodes: [{ matchLabels: {} }]\n      fromEndpoints:")
+    assert r.returncode != 0
+    assert "fromNodes" in r.stderr
+
+@needs_yq
+def test_mutant_end_port_blocked(tmp_path):
+    r = _mutant(tmp_path, "r2-inventory.yaml",
+        '        - ports: [{ port: "8443", protocol: TCP }]',
+        '        - ports: [{ port: "8443", endPort: 65535, protocol: TCP }]')
+    assert r.returncode != 0
+    assert "endPort" in r.stderr
+
+@needs_yq
+def test_mutant_protocol_any_blocked(tmp_path):
+    r = _mutant(tmp_path, "r2-inventory.yaml",
+        '        - ports: [{ port: "8443", protocol: TCP }]',
+        '        - ports: [{ port: "8443", protocol: ANY }]')
+    assert r.returncode != 0
+
+@needs_yq
+def test_mutant_dual_epoch_peer_blocked(tmp_path):
+    r = _mutant(tmp_path, "r2-inventory.yaml",
+        '            epoch: "t-plus-1"',
+        '            epoch: "t-plus-1"\n        - matchLabels:\n            k8s:io.kubernetes.pod.namespace: ring4-edge\n            ring: r4-edge\n            epoch: "t"')
+    assert r.returncode != 0
+    assert "single-epoch" in r.stderr
+
+@needs_yq
+def test_mutant_second_r4_edge_cnp_blocked(tmp_path):
+    d = tmp_path / "manifests"; shutil.copytree(MANIFESTS, d)
+    p = d/"r2-inventory.yaml"
+    p.write_text(p.read_text() + '\n---\napiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\nmetadata: { name: r2-allow-r4-edge-old, namespace: ring2-inventory }\nspec:\n  endpointSelector: { matchLabels: { ring: r2-inventory } }\n  ingress:\n    - fromEndpoints:\n        - matchLabels: { k8s:io.kubernetes.pod.namespace: ring4-edge, ring: r4-edge, epoch: "t" }\n      authentication: { mode: required }\n      toPorts: [{ ports: [{ port: "8443", protocol: TCP }] }]\n')
+    r = subprocess.run(["bash", str(REPO/"scripts"/"validate-cnp.sh"), str(d)], capture_output=True, text=True)
+    assert r.returncode != 0
+
+@needs_yq
+def test_mutant_r3_to_r1_topology_blocked(tmp_path):
+    r = _mutant(tmp_path, "r1-store-ot.yaml",
+        "            k8s:io.kubernetes.pod.namespace: ring2-inventory\n            ring: r2-inventory",
+        "            k8s:io.kubernetes.pod.namespace: ring3-pii\n            ring: r3-pii")
+    assert r.returncode != 0
+    assert "forbidden ring topology" in r.stderr
+
+@needs_yq
+def test_mutant_dotfile_in_manifests_blocked(tmp_path):
+    d = tmp_path / "manifests"; shutil.copytree(MANIFESTS, d)
+    (d/".x.yml").write_text("apiVersion: v1\nkind: Namespace\nmetadata: {name: x}\n")
+    r = subprocess.run(["bash", str(REPO/"scripts"/"validate-cnp.sh"), str(d)], capture_output=True, text=True)
+    assert r.returncode != 0
+    with pytest.raises(ValueError, match="Unexpected file"):
+        gate.manifests_sha384(d)
+
+@needs_yq
+def test_mutant_dns_second_toports_unrestricted_blocked(tmp_path):
+    r = _mutant(tmp_path, "r3-pii.yaml",
+        '              - matchPattern: "**.svc.cluster.local"',
+        '              - matchPattern: "**.svc.cluster.local"\n        - ports: [{ port: "53", protocol: UDP }, { port: "53", protocol: TCP }]')
+    assert r.returncode != 0
+    assert "exactly 1 toPorts" in r.stderr
+
+@needs_yq
+def test_mutant_dns_extra_matchname_blocked(tmp_path):
+    r = _mutant(tmp_path, "r3-pii.yaml",
+        '              - matchPattern: "**.svc.cluster.local"',
+        '              - matchPattern: "**.svc.cluster.local"\n                matchName: "evil.example.com"')
+    assert r.returncode != 0
+    assert "L7 rules must be exact" in r.stderr
+
+@needs_yq
+def test_mutant_dns_http_rule_beside_dns_blocked(tmp_path):
+    r = _mutant(tmp_path, "r3-pii.yaml",
+        '              - matchPattern: "**.svc.cluster.local"',
+        '              - matchPattern: "**.svc.cluster.local"\n            http: [{}]')
+    assert r.returncode != 0
+    assert "L7 rules must be exact" in r.stderr
+
+@needs_yq
+def test_mutant_duplicate_yaml_key_in_manifest_blocked(tmp_path):
+    r = _mutant(tmp_path, "r1-store-ot.yaml",
+        "spec:\n  endpointSelector: { matchLabels: { ring: r1-store-ot } }",
+        "spec:\n  endpointSelector: {}\n  ingress: [{ fromEntities: [ all ] }]\nspec:\n  endpointSelector: { matchLabels: { ring: r1-store-ot } }")
+    assert r.returncode != 0
+    assert "duplicate key" in r.stderr
+
+@needs_yq
+def test_mutant_namespace_extra_label_blocked(tmp_path):
+    r = _mutant(tmp_path, "namespaces.yaml",
+        "metadata: { name: ring4-edge,      labels: { ring: r4-edge } }",
+        "metadata: { name: ring4-edge,      labels: { ring: r4-edge, pod-security.kubernetes.io/enforce: privileged } }")
+    assert r.returncode != 0
+    assert "labels must be exact" in r.stderr
+
+@needs_yq
+def test_validator_require_cluster_fails_offline(tmp_path):
+    d = tmp_path / "manifests"; shutil.copytree(MANIFESTS, d)
+    env = dict(os.environ, KUBECONFIG=str(tmp_path / "nonexistent"))
+    r = subprocess.run(["bash", str(REPO/"scripts"/"validate-cnp.sh"), "--require-cluster", str(d)],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode != 0
+    assert "cluster unreachable" in r.stderr
+
+
+# ---- v12.1 round-3: validator strictness ----
+
+def _validate(d):
+    return subprocess.run(["bash", str(REPO/"scripts"/"validate-cnp.sh"), str(d)], capture_output=True, text=True)
+
+@needs_yq
+def test_mutant_empty_toports_entry_blocked(tmp_path):
+    r = _mutant(tmp_path, "r1-store-ot.yaml",
+        '        - ports: [{ port: "8444", protocol: TCP }]',
+        '        - ports: [{ port: "8444", protocol: TCP }]\n        - {}')
+    assert r.returncode != 0
+    assert "non-empty ports list" in r.stderr
+
+@needs_yq
+def test_mutant_inline_separator_document_blocked(tmp_path):
+    d = tmp_path / "manifests"; shutil.copytree(MANIFESTS, d)
+    p = d/"r4-edge.yaml"
+    head, tail = p.read_text().split("\n---\n", 1)
+    p.write_text("--- " + json.dumps(yaml.safe_load(head)) + "\n---\n" + tail)
+    r = _validate(d)
+    assert r.returncode != 0
+    assert "document separator" in r.stderr
+
+@needs_yq
+def test_mutant_namespace_annotations_blocked(tmp_path):
+    r = _mutant(tmp_path, "namespaces.yaml",
+        "metadata: { name: ring4-edge,      labels: { ring: r4-edge } }",
+        "metadata: { name: ring4-edge,      labels: { ring: r4-edge }, annotations: { x: y } }")
+    assert r.returncode != 0
+    assert "metadata keys" in r.stderr
+
+@needs_yq
+def test_mutant_cnp_wrong_api_version_blocked(tmp_path):
+    r = _mutant(tmp_path, "r1-store-ot.yaml", "apiVersion: cilium.io/v2", "apiVersion: example.com/v9")
+    assert r.returncode != 0
+    assert "must use apiVersion" in r.stderr
+
+@needs_yq
+def test_mutant_duplicate_object_identity_blocked(tmp_path):
+    d = tmp_path / "manifests"; shutil.copytree(MANIFESTS, d)
+    p = d/"r1-store-ot.yaml"
+    p.write_text(p.read_text() + "\n---\napiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\nmetadata: { name: r1-allow-inventory-query, namespace: ring1-store-ot }\nspec:\n  endpointSelector: { matchLabels: { ring: r1-store-ot } }\n")
+    r = _validate(d)
+    assert r.returncode != 0
+    assert "duplicate object" in r.stderr
+
+@needs_yq
+def test_mutant_authentication_extra_key_blocked(tmp_path):
+    r = _mutant(tmp_path, "r1-store-ot.yaml",
+        '      authentication: { mode: required }\n      toPorts:\n        - ports: [{ port: "8444", protocol: TCP }]',
+        '      authentication: { mode: required, bogus: 1 }\n      toPorts:\n        - ports: [{ port: "8444", protocol: TCP }]')
+    assert r.returncode != 0
+    assert "authentication.mode=required" in r.stderr
+
+
+# ---- v12.1 round-3: real epoch-flip.sh against a fake kubectl (offline) ----
+
+FAKE_KUBECTL = r"""
+import json, os, sys
+a = sys.argv[1:]
+sp = os.environ["FAKE_KUBE_STATE"]
+with open(sp) as fh:
+    st = json.load(fh)
+def out(o):
+    sys.stdout.write(json.dumps(o)); sys.exit(0)
+def items(table, ns):
+    return {"items": [{"metadata": {"name": k.split("/")[1]}, "spec": v}
+                      for k, v in st[table].items() if k.split("/")[0] == ns]}
+ns = a[a.index("-n") + 1] if "-n" in a else None
+if "exec" in a:
+    cmd = a[a.index("--") + 1:]
+    rev = st["rev0"] if st.get("stale") else st["rev"]
+    if cmd[:3] == ["cilium-dbg", "policy", "get"]:
+        view = st["cnp0"] if st.get("stale") else st["cnp"]
+        sys.stdout.write(json.dumps(view, indent=1) + "\nRevision: %d\n" % rev); sys.exit(0)
+    if cmd[:3] == ["cilium-dbg", "policy", "wait"]:
+        sys.exit(0 if rev >= int(cmd[3]) else 1)
+    sys.exit(64)
+if "patch" in a:
+    with open(a[a.index("--patch-file") + 1]) as fh:
+        ops = json.load(fh)
+    obj = {"spec": st["cnp"][ns + "/" + a[a.index("cnp") + 1]]}
+    for op in ops:
+        parts = op["path"].strip("/").split("/")
+        cur = obj
+        for k in parts[:-1]:
+            cur = cur[int(k)] if isinstance(cur, list) else cur[k]
+        last = int(parts[-1]) if isinstance(cur, list) else parts[-1]
+        if op["op"] == "test":
+            if cur[last] != op["value"]:
+                sys.stderr.write("error: json patch test failed\n"); sys.exit(1)
+        elif op["op"] == "replace":
+            cur[last] = op["value"]
+        else:
+            sys.exit(64)
+    st["rev"] += 1
+    with open(sp, "w") as fh:
+        json.dump(st, fh)
+    sys.exit(0)
+if "get" in a:
+    kind = a[a.index("get") + 1]
+    if kind == "pods":
+        sel = a[a.index("-l") + 1]
+        if ns == "kube-system":
+            sys.stdout.write("".join(p + "\n" for p in st["cilium_pods"]))
+        elif sel.split("epoch=")[1] in st["ready_epochs"]:
+            sys.stdout.write("True\n")
+        sys.exit(0)
+    if kind == "ccnp":
+        out({"items": st["ccnp"]})
+    if kind == "cnp":
+        out(items("cnp", ns))
+    if kind == "networkpolicy":
+        out(items("netpol", ns))
+    name = a[a.index("get") + 2]
+    if kind == "ns":
+        out({"metadata": {"name": name, "labels": st["ns_labels"][name]}})
+    if kind == "validatingadmissionpolicy":
+        out({"spec": st["vap"]})
+    if kind == "validatingadmissionpolicybinding":
+        out({"spec": st["vapb"]})
+sys.exit(64)
+"""
+
+R4_KEYS = ("ring0-identity/r0-allow-r4-edge", "ring2-inventory/r2-allow-r4-edge")
+
+def _fake_cluster(old_epoch="t"):
+    """Live state = repo manifests with the R4 ingress epoch still at old_epoch, plus modelled API-server defaults."""
+    cnp, netpol, vap, vapb = {}, {}, None, None
+    for p in sorted(MANIFESTS.glob("*.yaml")):
+        for doc in yaml.safe_load_all(p.read_text()):
+            if not isinstance(doc, dict):
+                continue
+            kind, meta = doc["kind"], doc["metadata"]
+            if kind == "CiliumNetworkPolicy":
+                cnp[meta["namespace"] + "/" + meta["name"]] = doc["spec"]
+            elif kind == "NetworkPolicy":
+                netpol[meta["namespace"] + "/" + meta["name"]] = doc["spec"]
+            elif kind == "ValidatingAdmissionPolicy":
+                vap = doc["spec"]
+            elif kind == "ValidatingAdmissionPolicyBinding":
+                vapb = doc["spec"]
+    for k in R4_KEYS:
+        cnp[k]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] = old_epoch
+    vap["matchConstraints"].update({"matchPolicy": "Equivalent", "namespaceSelector": {}, "objectSelector": {}})
+    vap["matchConstraints"]["resourceRules"][0]["scope"] = "*"
+    vapb["matchResources"].update({"matchPolicy": "Equivalent", "objectSelector": {}})
+    rings = {"ring0-identity": "r0-identity", "ring1-store-ot": "r1-store-ot", "ring2-inventory": "r2-inventory",
+             "ring3-pii": "r3-pii", "ring4-edge": "r4-edge"}
+    return {
+        "cnp": cnp, "cnp0": copy.deepcopy(cnp), "netpol": netpol, "vap": vap, "vapb": vapb, "ccnp": [],
+        "ns_labels": {ns: {"ring": r, "kubernetes.io/metadata.name": ns} for ns, r in rings.items()},
+        "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10,
+    }
+
+def _install_fake_kubectl(tmp_path, st):
+    bindir = tmp_path / "fakebin"; bindir.mkdir(exist_ok=True)
+    k = bindir / "kubectl"
+    k.write_text("#!" + sys.executable + "\n" + FAKE_KUBECTL)
+    k.chmod(0o755)
+    sf = tmp_path / "kube_state.json"; sf.write_text(json.dumps(st))
+    return bindir, sf
+
+def _run_flip(tmp_path, st, epoch="t-plus-1"):
+    bindir, sf = _install_fake_kubectl(tmp_path, st)
+    env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], FAKE_KUBE_STATE=str(sf))
+    r = subprocess.run(["bash", str(REPO/"scripts"/"epoch-flip.sh"), epoch, str(MANIFESTS)],
+                       capture_output=True, text=True, env=env)
+    return r, json.loads(sf.read_text())
+
+def _live_epochs(st):
+    return [st["cnp"][k]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] for k in R4_KEYS]
+
+def test_flip_clean_cluster_flips_both_policies(tmp_path):
+    r, after = _run_flip(tmp_path, _fake_cluster())
+    assert r.returncode == 0, r.stderr
+    assert _live_epochs(after) == ["t-plus-1", "t-plus-1"]
+
+def test_flip_extra_live_cnp_blocked(tmp_path):
+    st = _fake_cluster()
+    st["cnp"]["ring2-inventory/r2-allow-r4-edge-old"] = copy.deepcopy(st["cnp"]["ring2-inventory/r2-allow-r4-edge"])
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert "inventory drifted" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+def test_flip_extra_peer_in_live_policy_blocked(tmp_path):
+    st = _fake_cluster()
+    peers = st["cnp"]["ring2-inventory/r2-allow-r4-edge"]["ingress"][0]["fromEndpoints"]
+    peers.append({"matchLabels": {"k8s:io.kubernetes.pod.namespace": "ring4-edge", "ring": "r4-edge", "epoch": "t-plus-1"}})
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert "spec drifted" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+def test_flip_ccnp_present_blocked(tmp_path):
+    st = _fake_cluster(); st["ccnp"] = [{"metadata": {"name": "open"}}]
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert "CiliumClusterwideNetworkPolicy" in r.stderr
+
+def test_flip_rogue_networkpolicy_blocked(tmp_path):
+    st = _fake_cluster()
+    st["netpol"]["ring2-inventory/allow-all"] = {"podSelector": {}, "policyTypes": ["Ingress"], "ingress": [{}]}
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert "not a pure default-deny" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+def test_flip_namespace_ring_label_stripped_blocked(tmp_path):
+    st = _fake_cluster(); del st["ns_labels"]["ring4-edge"]["ring"]
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert "admission guard would not bind" in r.stderr
+
+def test_flip_binding_audit_only_blocked(tmp_path):
+    st = _fake_cluster(); st["vapb"]["validationActions"] = ["Audit"]
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert "ValidatingAdmissionPolicyBinding" in r.stderr
+
+def test_flip_vap_match_condition_blocked(tmp_path):
+    st = _fake_cluster(); st["vap"]["matchConditions"] = [{"name": "off", "expression": "false"}]
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert "ValidatingAdmissionPolicy ring-label-integrity-guard drifted" in r.stderr
+
+def test_flip_stale_agent_rolls_back(tmp_path):
+    st = _fake_cluster(); st["stale"] = True
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 5
+    assert "ROLLBACK" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+@needs_oqs
+@needs_yq
+def test_gate_execute_drives_real_flip(signed, monkeypatch):
+    world, rec = signed; tmp, man = world
+    bindir, sf = _install_fake_kubectl(tmp, _fake_cluster())
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("FAKE_KUBE_STATE", str(sf))
+    argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
+    assert gate.run_cli(argv, _require_cluster=False) == 0
+    assert _live_epochs(json.loads(sf.read_text())) == ["t-plus-1", "t-plus-1"]
+    assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
