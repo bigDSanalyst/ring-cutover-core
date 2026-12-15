@@ -413,12 +413,13 @@ def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None)
 
                 flip = subprocess.run(["bash", str(flip_script), epoch, str(snap_dir)])
                 if flip.returncode != 0:
+                    code = 20 + flip.returncode
                     print(
-                        f"WARNING: epoch-flip.sh exited {flip.returncode}; cutover_seq={seq} "
+                        f"WARNING: epoch-flip.sh exited {flip.returncode} (gate exit {code}); cutover_seq={seq} "
                         "has been consumed (non-replayable). Inspect r2/r0 r4-edge policies before issuing a new seq.",
                         file=sys.stderr,
                     )
-                    return flip.returncode
+                    return code
                 return 0
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)

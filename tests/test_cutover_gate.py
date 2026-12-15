@@ -397,7 +397,7 @@ def test_cli_execute_consumes_seq_on_barrier_timeout(signed, capsys):
     mock_timeout.write_text("#!/usr/bin/env bash\nexit 5\n")
     argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
     rc1 = gate.run_cli(argv, _flip_script=mock_timeout, _require_cluster=False)
-    assert rc1 == 5
+    assert rc1 == 25
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
     rc2 = gate.run_cli(argv, _flip_script=mock_timeout, _require_cluster=False)
     assert rc2 == 1
@@ -1092,4 +1092,16 @@ def test_gate_execute_drives_real_flip(signed, monkeypatch):
     argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
     assert gate.run_cli(argv, _require_cluster=False) == 0
     assert _live_epochs(json.loads(sf.read_text())) == ["t-plus-1", "t-plus-1"]
+    assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
+
+
+@needs_oqs
+@needs_yq
+def test_cli_execute_flip_exit_1_distinct_from_gate_blocked(signed):
+    world, rec = signed; tmp, man = world
+    mock_fail1 = tmp / "mock_fail1.sh"
+    mock_fail1.write_text("#!/usr/bin/env bash\nexit 1\n")
+    argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
+    rc = gate.run_cli(argv, _flip_script=mock_fail1, _require_cluster=False)
+    assert rc == 21
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}

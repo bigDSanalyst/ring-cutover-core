@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   offline-pqc-and-mutations:
-    name: Offline PQC (ML-DSA-87 + SHA-384), 80 Mutation Tests & pq-verify
+    name: Offline PQC (ML-DSA-87 + SHA-384), 118 Tests & pq-verify
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -97,6 +97,18 @@ jobs:
           curl -fsSL "https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/cilium-linux-amd64.tar.gz" -o /tmp/cilium.tar.gz
           sudo tar xzvfC /tmp/cilium.tar.gz /usr/local/bin
           rm -f /tmp/cilium.tar.gz
+
+      - name: Install liboqs 0.16.0 (ML-DSA-87) & Python deps for live gate execution
+        run: |
+          pip install -q pyyaml "liboqs-python==0.16.*"
+          git clone -q --depth 1 -b 0.16.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
+          cmake -S /tmp/liboqs -B /tmp/liboqs/build \
+            -DBUILD_SHARED_LIBS=ON -DOQS_USE_OPENSSL=OFF -DOQS_BUILD_ONLY_LIB=ON \
+            -DOQS_MINIMAL_BUILD="SIG_ml_dsa_87" -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build /tmp/liboqs/build -j"$(nproc)" >/dev/null
+          sudo cmake --install /tmp/liboqs/build >/dev/null
+          sudo ldconfig
+          rm -rf /tmp/liboqs
 
       - name: Run live kind + Cilium integration canary
         run: bash scripts/live-kind-test.sh

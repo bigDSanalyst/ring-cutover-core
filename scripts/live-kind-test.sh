@@ -185,7 +185,79 @@ fi
 echo "  OK: pre-flip canary + OT air-gap + default-deny + L7 DNS lock verified."
 
 echo "[7/7] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
-bash scripts/epoch-flip.sh t
+GATE_TMP=$(mktemp -d)
+trap 'rm -rf "$GATE_TMP"; kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
+python3 - "$GATE_TMP" <<'PY'
+import base64, hashlib, importlib.util, json, shutil, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import oqs, yaml
+
+tmp = Path(sys.argv[1])
+man = tmp / "manifests"
+shutil.copytree("manifests", man)
+for fname in ("r0-identity.yaml", "r2-inventory.yaml"):
+    p = man / fname
+    p.write_text(p.read_text(encoding="ascii").replace('epoch: "t-plus-1"', 'epoch: "t"'), encoding="ascii")
+
+art = tmp / "artifacts"; art.mkdir()
+art_file = art / "live_dry_run.txt"
+art_file.write_text("PASS: live server dry-run verified.\n", encoding="ascii")
+
+spec = importlib.util.spec_from_file_location("cutover_gate", "scripts/cutover_gate.py")
+gate = importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
+
+rec = {
+    "ring": "R2-inventory",
+    "target_epoch": "t",
+    "cutover_seq": 1,
+    "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "manifests_sha384": gate.manifests_sha384(man),
+    "degraded_or_look": [],
+    "checks": [{
+        "id": "live-dry-run", "tag": "[run]", "status": "PASS",
+        "artifact_file": "live_dry_run.txt",
+        "artifact_sha384": hashlib.sha384(art_file.read_bytes()).hexdigest(),
+    }],
+    "quorum_signatures": [],
+}
+payload = gate.canonical_payload_bytes(rec)
+pk_dir = tmp / "pubkeys"; pk_dir.mkdir()
+trusted = {}
+for approver in ("alice", "bob"):
+    with oqs.Signature("ML-DSA-87") as s:
+        pk = s.generate_keypair(); sig = s.sign(payload)
+    (pk_dir / f"{approver}.mldsa87.pub").write_bytes(pk)
+    trusted[approver] = hashlib.sha384(pk).hexdigest()
+    rec["quorum_signatures"].append({
+        "approver": approver, "alg": "ML-DSA-87",
+        "sig_b64": base64.b64encode(sig).decode("ascii"),
+    })
+(tmp / "trusted_keys.json").write_text(json.dumps(trusted), encoding="ascii")
+(tmp / "attestation.yaml").write_text(yaml.safe_dump(rec, sort_keys=False), encoding="ascii")
+PY
+
+python3 scripts/cutover_gate.py \
+  --record "$GATE_TMP/attestation.yaml" \
+  --artifacts-dir "$GATE_TMP/artifacts" \
+  --pubkeys-dir "$GATE_TMP/pubkeys" \
+  --trusted-keys "$GATE_TMP/trusted_keys.json" \
+  --state-file "$GATE_TMP/state.json" \
+  --manifests-dir "$GATE_TMP/manifests" \
+  --init-state --execute
+
+if python3 scripts/cutover_gate.py \
+  --record "$GATE_TMP/attestation.yaml" \
+  --artifacts-dir "$GATE_TMP/artifacts" \
+  --pubkeys-dir "$GATE_TMP/pubkeys" \
+  --trusted-keys "$GATE_TMP/trusted_keys.json" \
+  --state-file "$GATE_TMP/state.json" \
+  --manifests-dir "$GATE_TMP/manifests" \
+  --execute >/dev/null 2>&1; then
+  echo "FAIL: replayed ML-DSA-87 attestation was not blocked!" >&2
+  exit 1
+fi
+echo "  OK: live ML-DSA-87 gate --execute flipped epoch and blocked replay."
 
 wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443
 if kubectl -n ring4-edge exec r4-new -- nc -zv -w 3 r2-svc.ring2-inventory.svc.cluster.local 8443 >/dev/null 2>&1; then
