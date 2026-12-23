@@ -104,6 +104,73 @@ if ! grep -q "ring-label-integrity-guard" /tmp/adm-token.out; then
 fi
 echo "  OK: admission guard blocked both label spoofing and token automount."
 
+# Live VAP probe: hostNetwork: true pod must be denied by ring-label-integrity-guard
+if kubectl apply -f - >/tmp/hostnet.out 2>&1 <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hostnet-escape
+  namespace: ring2-inventory
+  labels:
+    ring: r2-inventory
+spec:
+  automountServiceAccountToken: false
+  hostNetwork: true
+  containers:
+  - name: c
+    image: busybox:1.36
+    command: ["sleep", "60"]
+YAML
+then
+  echo "FAIL: hostNetwork: true pod bypassed ValidatingAdmissionPolicy!" >&2
+  exit 1
+fi
+grep -q "ring-label-integrity-guard" /tmp/hostnet.out || { echo "FAIL: hostNetwork pod rejected without VAP deny message:" >&2; cat /tmp/hostnet.out >&2; exit 1; }
+echo "  OK: ValidatingAdmissionPolicy denied hostNetwork: true pod."
+
+# Live VAP probe: omitting automountServiceAccountToken in R2 must be denied (K8s defaults it to true)
+if kubectl apply -f - >/tmp/satoken-omit.out 2>&1 <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: satoken-omit
+  namespace: ring2-inventory
+  labels:
+    ring: r2-inventory
+spec:
+  containers:
+  - name: c
+    image: busybox:1.36
+    command: ["sleep", "60"]
+YAML
+then
+  echo "FAIL: pod omitting automountServiceAccountToken bypassed ValidatingAdmissionPolicy!" >&2
+  exit 1
+fi
+grep -q "ring-label-integrity-guard" /tmp/satoken-omit.out || { echo "FAIL: omitted automountServiceAccountToken rejected without VAP deny message:" >&2; cat /tmp/satoken-omit.out >&2; exit 1; }
+echo "  OK: ValidatingAdmissionPolicy denied omitted automountServiceAccountToken."
+
+# Live VAP probe: pod missing ring label must be denied at admission
+if kubectl apply -f - >/tmp/unlabeled-omit.out 2>&1 <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: unlabeled-omit
+  namespace: ring2-inventory
+spec:
+  automountServiceAccountToken: false
+  containers:
+  - name: c
+    image: busybox:1.36
+    command: ["sleep", "60"]
+YAML
+then
+  echo "FAIL: pod missing ring label bypassed ValidatingAdmissionPolicy!" >&2
+  exit 1
+fi
+grep -q "ring-label-integrity-guard" /tmp/unlabeled-omit.out || { echo "FAIL: missing ring label rejected without VAP deny message:" >&2; cat /tmp/unlabeled-omit.out >&2; exit 1; }
+echo "  OK: ValidatingAdmissionPolicy denied pod missing ring label."
+
 echo "[6/7] Deploying canary pods & verifying pre-flip datapath + L7 DNS lock..."
 kubectl apply -f - <<'EOF'
 apiVersion: v1
@@ -155,16 +222,9 @@ metadata: { name: r4-new, namespace: ring4-edge, labels: { ring: r4-edge, epoch:
 spec:
   automountServiceAccountToken: false
   containers: [{ name: c, image: busybox:1.36, command: ["sleep", "600"] }]
----
-apiVersion: v1
-kind: Pod
-metadata: { name: unlabeled, namespace: ring2-inventory }
-spec:
-  automountServiceAccountToken: false
-  containers: [{ name: c, image: busybox:1.36, command: ["sleep", "600"] }]
 EOF
 
-kubectl -n ring2-inventory wait --for=condition=Ready pod/r2-svc pod/unlabeled --timeout=90s
+kubectl -n ring2-inventory wait --for=condition=Ready pod/r2-svc --timeout=90s
 kubectl -n ring1-store-ot  wait --for=condition=Ready pod/r1-ot --timeout=90s
 kubectl -n ring4-edge      wait --for=condition=Ready pod/r4-old pod/r4-new --timeout=90s
 
@@ -176,13 +236,24 @@ fi
 if kubectl -n ring4-edge exec r4-new -- nc -zv -w 3 r1-ot.ring1-store-ot.svc.cluster.local 8444 >/dev/null 2>&1; then
   echo "FAIL: R4 reached R1 OT:8444 (air-gap broken)!" >&2; exit 1
 fi
-if kubectl -n ring2-inventory exec unlabeled -- nc -zv -w 3 r2-svc.ring2-inventory.svc.cluster.local 8443 >/dev/null 2>&1; then
-  echo "FAIL: unlabeled pod escaped standard NetworkPolicy default-deny!" >&2; exit 1
-fi
 if kubectl -n ring4-edge exec r4-new -- nslookup example.com >/dev/null 2>&1; then
   echo "FAIL: external DNS lookup succeeded (L7 DNS exfiltration lock failed)!" >&2; exit 1
 fi
 echo "  OK: pre-flip canary + OT air-gap + default-deny + L7 DNS lock verified."
+
+
+# Live VAP probe: privileged ephemeralContainer injection on running ring2-inventory pod must be denied
+R2_POD=$(kubectl -n ring2-inventory get pods -o jsonpath='{.items[0].metadata.name}')
+if [ -n "$R2_POD" ]; then
+  if kubectl -n ring2-inventory patch pod "$R2_POD" --subresource=ephemeralcontainers --type=merge \
+    -p '{"spec":{"ephemeralContainers":[{"name":"escape","image":"busybox:1.36","command":["sleep","60"],"securityContext":{"privileged":true}}]}}' \
+    >/tmp/ephem.out 2>&1; then
+    echo "FAIL: privileged ephemeralContainer bypassed ValidatingAdmissionPolicy!" >&2
+    exit 1
+  fi
+  grep -q "ring-label-integrity-guard" /tmp/ephem.out || { echo "FAIL: ephemeralContainer rejected without VAP deny message:" >&2; cat /tmp/ephem.out >&2; exit 1; }
+  echo "  OK: ValidatingAdmissionPolicy denied privileged pods/ephemeralcontainers."
+fi
 
 echo "[7/7] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
 GATE_TMP=$(mktemp -d)
@@ -253,10 +324,11 @@ if python3 scripts/cutover_gate.py \
   --trusted-keys "$GATE_TMP/trusted_keys.json" \
   --state-file "$GATE_TMP/state.json" \
   --manifests-dir "$GATE_TMP/manifests" \
-  --execute >/dev/null 2>&1; then
+  --execute >/tmp/replay.out 2>&1; then
   echo "FAIL: replayed ML-DSA-87 attestation was not blocked!" >&2
   exit 1
 fi
+grep -q "Replay detected" /tmp/replay.out || { echo "FAIL: replay failed without Replay detected:" >&2; cat /tmp/replay.out >&2; exit 1; }
 echo "  OK: live ML-DSA-87 gate --execute flipped epoch and blocked replay."
 
 wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443

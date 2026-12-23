@@ -21,6 +21,24 @@ trap 'rm -rf "$PATCH_TMP"' EXIT
 python3 - "$MANIFESTS_DIR" "$OLD_EPOCH" "$NEW_EPOCH" "$PATCH_TMP" <<'PY'
 import copy, json, pathlib, subprocess, sys, yaml
 
+class _StrictLoader(yaml.SafeLoader):
+    pass
+
+def _strict_mapping(loader, node, deep=False):
+    mapping = {}
+    for k_node, v_node in node.value:
+        k = loader.construct_object(k_node, deep=deep)
+        if k in mapping:
+            raise ValueError(f"Duplicate YAML key: {k!r}")
+        mapping[k] = loader.construct_object(v_node, deep=deep)
+    return mapping
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _strict_mapping)
+
+def _strict_load_all(stream):
+    return yaml.load_all(stream, Loader=_StrictLoader)
+
+
 mdir = pathlib.Path(sys.argv[1])
 old_ep, new_ep = sys.argv[2], sys.argv[3]
 out_dir = pathlib.Path(sys.argv[4])
@@ -38,7 +56,7 @@ if ccnps:
 
 disk_cnps = {}
 for p in sorted(mdir.glob("*.yaml")):
-    for doc in yaml.safe_load_all(p.read_text(encoding="utf-8")):
+    for doc in _strict_load_all(p.read_text(encoding="utf-8")):
         if isinstance(doc, dict) and doc.get("kind") == "CiliumNetworkPolicy":
             ns = doc["metadata"]["namespace"]
             name = doc["metadata"]["name"]
@@ -84,7 +102,7 @@ RING_FOR_NS = {
 }
 disk_np, disk_vap, disk_vapb = set(), None, None
 for p in sorted(mdir.glob("*.yaml")):
-    for doc in yaml.safe_load_all(p.read_text(encoding="utf-8")):
+    for doc in _strict_load_all(p.read_text(encoding="utf-8")):
         if not isinstance(doc, dict):
             continue
         if doc.get("kind") == "NetworkPolicy":
@@ -118,7 +136,7 @@ rr = mc.get("resourceRules") or []
 want_exprs = [norm(v.get("expression")) for v in (disk_vap.get("validations") or [])]
 got_exprs = [norm(v.get("expression")) for v in (vap.get("validations") or [])]
 if (vap.get("failurePolicy") != "Fail" or vap.get("matchConditions") or vap.get("paramKind")
-        or got_exprs != want_exprs or len(rr) != 1 or rr[0].get("resources") != ["pods"]
+        or got_exprs != want_exprs or len(rr) != 1 or sorted(rr[0].get("resources") or []) != ["pods", "pods/ephemeralcontainers"]
         or sorted(rr[0].get("operations") or []) != ["CREATE", "UPDATE"]
         or mc.get("excludeResourceRules") or mc.get("namespaceSelector") or mc.get("objectSelector")):
     drift("live ValidatingAdmissionPolicy ring-label-integrity-guard drifted from signed manifests")
@@ -206,4 +224,14 @@ for pod in "${CILIUM_PODS[@]}"; do
     exit 5
   fi
 done
+# Post-barrier CCNP re-check (fail-closed: narrows race window for late cluster-wide policies)
+if ! LATE_CCNP=$(kubectl get ccnp -o json | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('items', [])))"); then
+  echo "ERROR: Post-barrier CCNP re-check failed (kubectl/JSON error); manual inspection required!" >&2
+  exit 5
+fi
+if [ "$LATE_CCNP" != "0" ]; then
+  echo "ERROR: Post-barrier CCNP drift detected ($LATE_CCNP CCNP(s) present); manual inspection required!" >&2
+  exit 5
+fi
+
 echo "OK: all ${#CILIUM_PODS[@]} Cilium agent(s) converged to >= PRE_REV+2 with epoch=$NEW_EPOCH."

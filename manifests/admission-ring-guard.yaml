@@ -6,27 +6,45 @@ spec:
   failurePolicy: Fail
   matchConstraints:
     resourceRules:
-      - apiGroups: [""]
-        apiVersions: ["v1"]
-        operations: ["CREATE", "UPDATE"]
-        resources: ["pods"]
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - pods
+      - pods/ephemeralcontainers
   validations:
-    - expression: >-
-        !has(object.metadata.labels) || !('ring' in object.metadata.labels) ||
-        (object.metadata.namespace == 'ring0-identity'  && object.metadata.labels['ring'] == 'r0-identity') ||
-        (object.metadata.namespace == 'ring1-store-ot'  && object.metadata.labels['ring'] == 'r1-store-ot') ||
-        (object.metadata.namespace == 'ring2-inventory' && object.metadata.labels['ring'] == 'r2-inventory') ||
-        (object.metadata.namespace == 'ring3-pii'       && object.metadata.labels['ring'] == 'r3-pii') ||
-        (object.metadata.namespace == 'ring4-edge'      && object.metadata.labels['ring'] == 'r4-edge')
-      message: "Pod ring label must match its namespace (anti-label-spoofing)."
-    - expression: >-
-        !has(object.metadata.labels) || !('epoch' in object.metadata.labels) ||
-        (object.metadata.namespace == 'ring4-edge' && object.metadata.labels['epoch'] in ['t', 't-plus-1'])
-      message: "Only ring4-edge pods may carry a legal epoch label (t or t-plus-1)."
-    - expression: >-
-        object.metadata.namespace == 'ring0-identity' ||
-        (has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false)
-      message: "Pods in R1..R4 must set automountServiceAccountToken: false."
+  - expression: has(object.metadata.labels) && 'ring' in object.metadata.labels &&
+      (object.metadata.namespace == 'ring0-identity' && object.metadata.labels['ring']
+      == 'r0-identity') || (object.metadata.namespace == 'ring1-store-ot' && object.metadata.labels['ring']
+      == 'r1-store-ot') || (object.metadata.namespace == 'ring2-inventory' && object.metadata.labels['ring']
+      == 'r2-inventory') || (object.metadata.namespace == 'ring3-pii' && object.metadata.labels['ring']
+      == 'r3-pii') || (object.metadata.namespace == 'ring4-edge' && object.metadata.labels['ring']
+      == 'r4-edge')
+    message: Pod ring label must match its namespace (anti-label-spoofing).
+  - expression: 'object.metadata.namespace == ''ring4-edge'' ? (has(object.metadata.labels)
+      && ''epoch'' in object.metadata.labels && object.metadata.labels[''epoch'']
+      in [''t'', ''t-plus-1'']) : (!has(object.metadata.labels) || !(''epoch'' in
+      object.metadata.labels))'
+    message: 'ring-label-integrity-guard: ring4-edge pods require epoch in [''t'',
+      ''t-plus-1'']; epoch label forbidden outside ring4-edge'
+  - expression: object.metadata.namespace == 'ring0-identity' || (has(object.spec.automountServiceAccountToken)
+      && object.spec.automountServiceAccountToken == false)
+    message: 'ring-label-integrity-guard: pods outside ring0-identity must explicitly
+      set automountServiceAccountToken: false'
+  - expression: '!(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID)
+      && object.spec.hostPID) && !(has(object.spec.hostIPC) && object.spec.hostIPC)
+      && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath)))
+      && object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged)
+      || !c.securityContext.privileged) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c,
+      !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged))
+      && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c,
+      !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged))'
+    message: 'ring-label-integrity-guard: pods and ephemeralContainers must not use
+      hostNetwork, hostPID, hostIPC, hostPath, or privileged securityContext'
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -34,10 +52,16 @@ metadata:
   name: ring-label-integrity-guard-binding
 spec:
   policyName: ring-label-integrity-guard
-  validationActions: [ Deny ]
+  validationActions:
+  - Deny
   matchResources:
     namespaceSelector:
       matchExpressions:
-        - key: ring
-          operator: In
-          values: [ r0-identity, r1-store-ot, r2-inventory, r3-pii, r4-edge ]
+      - key: ring
+        operator: In
+        values:
+        - r0-identity
+        - r1-store-ot
+        - r2-inventory
+        - r3-pii
+        - r4-edge

@@ -5,7 +5,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
 ## Core Components
 
 - **Post-Quantum Quorum Gate (`scripts/cutover_gate.py`):**
-  - Pure hedged FIPS 204 **`ML-DSA-87`** (`liboqs 0.16.0` + `liboqs-python==0.16.*`) with **`SHA-384`** manifest, artifact, and public-key pinning (rejects duplicate public-key hashes across approvers).
+  - Pure hedged **`ML-DSA-87`** (FIPS 204 algorithm via `liboqs 0.16.0` + `liboqs-python==0.16.*`; `liboqs` is not a FIPS 140-3 validated cryptographic module) with **`SHA-384`** manifest, artifact, and public-key pinning (rejects duplicate public-key hashes across approvers).
   - Strictly monotonic `cutover_seq`, 15-minute `expires_at` TTL, unconditional `degraded_or_look: []` enforcement, `target_epoch` binding to signed manifests, duplicate-key-rejecting YAML loader, and `allow_nan=False`.
   - Holds exclusive `fcntl.flock` over a private `0700` TOCTOU-free manifest snapshot across `snapshot -> verify -> validate (--require-cluster under --execute) -> seq-consume -> epoch-flip`.
   - Disjoint post-consumption exit codes (`20 + flip.returncode`) so flip failures after sequence consumption never collide with `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
@@ -21,7 +21,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
 
 ## Verification (`[run]` in CI)
 
-- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py` (**118 passed, 0 skipped**), including 10 offline `epoch-flip.sh` tests against a fake `kubectl` and `pq-verify` ACVP reference checks (1566/1566).
+- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py` (**124 passed, 0 skipped**), including 10 offline `epoch-flip.sh` tests against a fake `kubectl` and `pq-verify` ACVP reference checks (1566/1566).
 - **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, `ValidatingAdmissionPolicy` deny-message probes, live datapath/DNS/air-gap checks, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, and live replay rejection.
 
 ## Honest Limits

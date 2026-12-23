@@ -731,8 +731,8 @@ def test_mutant_vap_match_conditions_false_blocked(tmp_path):
 @needs_yq
 def test_mutant_vap_wrong_resource_blocked(tmp_path):
     r = _mutant(tmp_path, "admission-ring-guard.yaml",
-        '        resources: ["pods"]',
-        '        resources: ["configmaps"]')
+        '      - pods\n      - pods/ephemeralcontainers',
+        '      - configmaps')
     assert r.returncode != 0
 
 @needs_yq
@@ -1105,3 +1105,100 @@ def test_cli_execute_flip_exit_1_distinct_from_gate_blocked(signed):
     rc = gate.run_cli(argv, _flip_script=mock_fail1, _require_cluster=False)
     assert rc == 21
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
+
+
+@needs_oqs
+def test_negative_last_seq_state_file_blocked(signed):
+    world, rec = signed; tmp, man = world
+    (tmp / "state.json").write_text(json.dumps({"last_seq": -1}))
+    with pytest.raises(ValueError, match="(?i)last_seq|negative|non-negative|invalid"):
+        rec_path = tmp / "test_record.yaml"
+        rec_path.write_text(yaml.safe_dump(rec), encoding="ascii")
+        gate.verify_attestation(
+            rec_path, tmp / "artifacts", tmp / "pubkeys", tmp / "trusted_keys.json",
+            tmp / "state.json", man, 2,
+        )
+
+
+@needs_oqs
+def test_symlink_pubkey_rejected_by_nofollow(signed):
+    world, rec = signed; tmp, man = world
+    alice_pk = tmp / "pubkeys" / "alice.mldsa87.pub"
+    real_copy = tmp / "alice_real.pub"
+    real_copy.write_bytes(alice_pk.read_bytes())
+    alice_pk.unlink()
+    alice_pk.symlink_to(real_copy)
+    with pytest.raises((ValueError, OSError)):
+        rec_path = tmp / "test_record.yaml"
+        rec_path.write_text(yaml.safe_dump(rec), encoding="ascii")
+        gate.verify_attestation(
+            rec_path, tmp / "artifacts", tmp / "pubkeys", tmp / "trusted_keys.json",
+            tmp / "state.json", man, 2,
+        )
+
+
+@needs_yq
+def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
+    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
+    p = man / "admission-ring-guard.yaml"
+    docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
+    for d in docs:
+        if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
+            d["spec"]["matchConstraints"]["resourceRules"][0]["resources"] = ["pods"]
+    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
+    res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)
+    assert res.returncode != 0
+
+
+@needs_yq
+def test_mutant_vap_host_escape_rule_removed_blocked(tmp_path):
+    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
+    p = man / "admission-ring-guard.yaml"
+    docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
+    for d in docs:
+        if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
+            d["spec"]["validations"] = [
+                v for v in d["spec"]["validations"]
+                if "hostNetwork" not in v.get("expression", "")
+            ]
+    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
+    res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)
+    assert res.returncode != 0
+
+
+@needs_yq
+def test_mutant_vap_omitted_ring_label_allowed_blocked(tmp_path):
+    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
+    p = man / "admission-ring-guard.yaml"
+    docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
+    for d in docs:
+        if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
+            v0 = d["spec"]["validations"][0]["expression"]
+            assert v0.startswith("has(object.metadata.labels) && 'ring' in object.metadata.labels &&")
+            d["spec"]["validations"][0]["expression"] = v0.replace(
+                "has(object.metadata.labels) && 'ring' in object.metadata.labels &&",
+                "!has(object.metadata.labels) || !('ring' in object.metadata.labels) ||",
+                1,
+            )
+    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
+    res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)
+    assert res.returncode != 0
+
+
+@needs_yq
+def test_flip_duplicate_yaml_key_manifest_blocked(tmp_path):
+    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
+    p = man / "r2-inventory.yaml"
+    txt = p.read_text(encoding="ascii")
+    assert 'epoch: "t-plus-1"' in txt
+    p.write_text(txt.replace('epoch: "t-plus-1"', 'epoch: "t"\n            epoch: "t-plus-1"', 1), encoding="ascii")
+
+    bindir, sf = _install_fake_kubectl(tmp_path, _fake_cluster())
+    env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], FAKE_KUBE_STATE=str(sf))
+
+    res = subprocess.run(
+        ["bash", str(REPO / "scripts/epoch-flip.sh"), "t", str(man)],
+        capture_output=True, text=True, env=env,
+    )
+    assert res.returncode != 0
+    assert "Duplicate YAML key" in (res.stdout + res.stderr)

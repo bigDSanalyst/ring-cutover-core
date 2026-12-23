@@ -49,8 +49,26 @@ for f in "$DIR"/*.yaml; do yq -e '.' "$f" >/dev/null || bad "parse error: $f"; d
 echo "== 2. Structural & security invariants (strict allowlist, namespace-keyed) =="
 python3 - "$DIR" <<'PY' || fail=1
 import pathlib
+import stat
+import os
 import sys
 import yaml
+
+def _read_text_nofollow(path):
+    fd = os.open(str(path), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f'Non-regular manifest rejected: {path}')
+        chunks = []
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            chunks.append(b)
+        return b''.join(chunks).decode('ascii')
+    finally:
+        os.close(fd)
+
 
 DIR = pathlib.Path(sys.argv[1])
 bad = False
@@ -149,22 +167,16 @@ KUBE_DNS_LABELS = {
     "k8s:k8s-app": "kube-dns",
 }
 EXPECTED_VAP_EXPRS = [
-    "!has(object.metadata.labels) || !('ring' in object.metadata.labels) || "
-    "(object.metadata.namespace == 'ring0-identity' && object.metadata.labels['ring'] == 'r0-identity') || "
-    "(object.metadata.namespace == 'ring1-store-ot' && object.metadata.labels['ring'] == 'r1-store-ot') || "
-    "(object.metadata.namespace == 'ring2-inventory' && object.metadata.labels['ring'] == 'r2-inventory') || "
-    "(object.metadata.namespace == 'ring3-pii' && object.metadata.labels['ring'] == 'r3-pii') || "
-    "(object.metadata.namespace == 'ring4-edge' && object.metadata.labels['ring'] == 'r4-edge')",
-    "!has(object.metadata.labels) || !('epoch' in object.metadata.labels) || "
-    "(object.metadata.namespace == 'ring4-edge' && object.metadata.labels['epoch'] in ['t', 't-plus-1'])",
-    "object.metadata.namespace == 'ring0-identity' || "
-    "(has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false)",
+    "has(object.metadata.labels) && 'ring' in object.metadata.labels && (object.metadata.namespace == 'ring0-identity' && object.metadata.labels['ring'] == 'r0-identity') || (object.metadata.namespace == 'ring1-store-ot' && object.metadata.labels['ring'] == 'r1-store-ot') || (object.metadata.namespace == 'ring2-inventory' && object.metadata.labels['ring'] == 'r2-inventory') || (object.metadata.namespace == 'ring3-pii' && object.metadata.labels['ring'] == 'r3-pii') || (object.metadata.namespace == 'ring4-edge' && object.metadata.labels['ring'] == 'r4-edge')",
+    "object.metadata.namespace == 'ring4-edge' ? (has(object.metadata.labels) && 'epoch' in object.metadata.labels && object.metadata.labels['epoch'] in ['t', 't-plus-1']) : (!has(object.metadata.labels) || !('epoch' in object.metadata.labels))",
+    "object.metadata.namespace == 'ring0-identity' || (has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false)",
+    '!(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID) && object.spec.hostPID) && !(has(object.spec.hostIPC) && object.spec.hostIPC) && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))) && object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged))',
 ]
 EXPECTED_VAP_RULES = [{
     "apiGroups": [""],
     "apiVersions": ["v1"],
     "operations": ["CREATE", "UPDATE"],
-    "resources": ["pods"],
+    "resources": ["pods", "pods/ephemeralcontainers"],
 }]
 R4_INGRESS_POLICY_FOR_NS = {
     "ring0-identity": "r0-allow-r4-edge",
@@ -198,7 +210,7 @@ vap_ok = False
 vapb_ok = False
 
 for p in sorted(DIR.glob("*.yaml")):
-    raw_text = p.read_text(encoding="utf-8")
+    raw_text = _read_text_nofollow(p)
     for ln_no, line in enumerate(raw_text.splitlines(), 1):
         if line.startswith("---") and line.rstrip() != "---":
             fail_msg(f"{p.name}:{ln_no}: content on a document separator line is forbidden")

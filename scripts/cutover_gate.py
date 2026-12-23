@@ -5,6 +5,7 @@ ASD ISM (post-2030) & NSA CNSA 2.0 aligned: ML-DSA-87 + SHA-384.
 Holds exclusive flock across private manifest snapshot -> verify -> validate -> seq-consume -> epoch-flip.
 """
 import argparse
+import stat
 import base64
 import fcntl
 import hashlib
@@ -59,12 +60,29 @@ def _load_yaml_strict(text: str) -> dict:
     return yaml.load(text, Loader=_StrictLoader)
 
 
+def _read_regular_nofollow(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ValueError(f"Cannot open regular file without following symlinks ({path}): {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Non-regular file rejected: {path}")
+        chunks = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def sha384_file(path: Path) -> str:
-    h = hashlib.sha384()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return hashlib.sha384(_read_regular_nofollow(path)).hexdigest()
 
 
 def manifests_sha384(root: Path) -> str:
@@ -127,7 +145,7 @@ def load_oqs():
 def _read_last_seq(state_file: Path) -> int:
     data = json.loads(state_file.read_text(encoding="utf-8"))
     v = data.get("last_seq") if isinstance(data, dict) else None
-    if not isinstance(v, int) or isinstance(v, bool):
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
         raise ValueError(f"Corrupted state file {state_file}: last_seq missing or not int")
     return v
 
@@ -333,12 +351,14 @@ def verify_attestation(
                 pk_path = pubkeys_dir / f"{approver}.mldsa87.pub"
                 if not pk_path.is_file():
                     raise ValueError(f"Trusted pubkey missing for {approver}")
-                actual_pk = sha384_file(pk_path)
+                pk_bytes = _read_regular_nofollow(pk_path)
+
+                actual_pk = hashlib.sha384(pk_bytes).hexdigest()
                 if actual_pk != trusted[approver]:
                     raise ValueError(f"pubkey SHA-384 mismatch for {approver}")
                 if actual_pk in verified_key_hashes:
                     raise ValueError(f"Duplicate public key hash used by {approver}")
-                if not verifier.verify(payload, base64.b64decode(sig_b64, validate=True), pk_path.read_bytes()):
+                if not verifier.verify(payload, base64.b64decode(sig_b64, validate=True), pk_bytes):
                     raise ValueError(f"Invalid {REQUIRED_SIG_ALG} signature for {approver}")
                 verified_approvers.add(approver)
                 verified_key_hashes.add(actual_pk)
