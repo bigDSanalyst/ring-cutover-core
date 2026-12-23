@@ -2,7 +2,7 @@
 # Build and independently re-check the Lean model of the ring policy and cutover gate.
 #
 #   verify_lean.sh          re-check the transitive closure of our theorems with all six kernels (~1 min)
-#   verify_lean.sh --full   re-check the whole project, which includes all of Lean's Init (~10 min)
+#   verify_lean.sh --full   re-check the whole project, which includes all of Lean's Init (5-15 min)
 #
 # Exit codes: 0 verified; 1 rejected; 2 could not run; 3 inconclusive. See check_kernels.sh, also for
 # containers without user namespaces.

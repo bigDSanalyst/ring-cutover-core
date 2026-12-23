@@ -92,7 +92,7 @@ jobs:
 
       # Pull requests check our theorems and all they depend on; main re-checks all of Lean's Init too.
       - name: Build & re-check the Lean model with every bundled kernel
-        run: bash formal/verify_lean.sh --full  # TEMPORARY on this branch: proves --full on a runner
+        run: bash formal/verify_lean.sh ${{ github.event_name == 'push' && '--full' || '' }}
 
       - name: Compare the model with the manifests, CEL, gate and flip script
         run: pytest -v tests/test_formal.py
