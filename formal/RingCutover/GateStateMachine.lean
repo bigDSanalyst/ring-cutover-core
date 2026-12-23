@@ -2,7 +2,7 @@ import RingCutover.PolicyGraph
 
 /-!
 `scripts/cutover_gate.py` (acceptance, sequence consumption, exit codes) and
-`scripts/epoch-flip.sh` (two sequential patches, barrier, rollback).
+`scripts/epoch-flip.sh` (two sequential patches, barrier, rollback with read-back).
 
 Hashing and ML-DSA-87 are abstracted to Boolean outcomes per artifact or signature. The
 arithmetic, ordering and counting around them is modelled on the actual values.
@@ -115,31 +115,87 @@ theorem accepts_evidence (env : Env) (lastSeq : Nat) (r : Record)
 
 /-! ## epoch-flip.sh -/
 
+/-- One `kubectl patch`. A failed call does not say whether the API server applied the patch: it
+may have been refused, or applied with the reply lost on the way back. -/
+inductive Patch where
+  | ok
+  | refused
+  | lost
+
+def Patch.applied : Patch -> Bool
+  | .refused => false
+  | _ => true
+
+def Patch.reported : Patch -> Bool
+  | .ok => true
+  | _ => false
+
 /-- What the cluster does to one run of the script. -/
 structure Faults where
   /-- Ready R4 pods, no drift, live policies on the old epoch, Cilium revisions readable. -/
   preflight : Bool
   /-- The script's own exit code when `preflight` is false; never 0. -/
   preflightExit : Nat
-  patchR2 : Bool
-  patchR0 : Bool
+  patchR2 : Patch
+  patchR0 : Patch
   barrier : Bool
-  undoR0 : Bool
-  undoR2 : Bool
+  undoR0 : Patch
+  undoR2 : Patch
+  /-- The live specs can be read back after a rollback. -/
+  readBack : Bool
   /-- No cluster-wide policy appeared during the flip. -/
   noLateCcnp : Bool
 
+/-- Undo both policies, then report `code` only if both are seen to be back on the old epoch.
+Undoing a policy that never changed is refused by the patch's `test` and leaves it as it is. -/
+def rollback (old now : Live) (f : Faults) (code : Nat) : Prod Live Nat :=
+  let l : Live := {
+    r0 := if f.undoR0.applied then old.r0 else now.r0
+    r2 := if f.undoR2.applied then old.r2 else now.r2 }
+  (l, if f.readBack && decide (l = old) then code else 6)
+
 /-- Result: live epochs and the script's exit code. -/
 def flip (l : Live) (target : Epoch) (f : Faults) : Prod Live Nat :=
-  let both : Live := { r0 := target, r2 := target }
+  let one : Live := if f.patchR2.applied then { l with r2 := target } else l
+  let two : Live := if f.patchR0.applied then { one with r0 := target } else one
   if !f.preflight then (l, max 1 f.preflightExit)
-  else if !f.patchR2 then (l, 1)
-  else if !f.patchR0 then
-    if f.undoR2 then (l, 4) else ({ l with r2 := target }, 6)
-  else if !f.barrier then
-    ({ r0 := if f.undoR0 then l.r0 else target, r2 := if f.undoR2 then l.r2 else target },
-      if f.undoR0 && f.undoR2 then 5 else 6)
-  else (both, if f.noLateCcnp then 0 else 7)
+  else if !f.patchR2.reported then rollback l one f 4
+  else if !f.patchR0.reported then rollback l two f 4
+  else if !f.barrier then rollback l two f 5
+  else (two, if f.noLateCcnp then 0 else 7)
+
+theorem rollback_outcome (old now : Live) (f : Faults) (code : Nat) :
+    (rollback old now f code).2 = 6 \/ rollback old now f code = (old, code) := by
+  grind [rollback]
+
+/-- The script ends in one of three ways: it admits not knowing, nothing changed, or both changed. -/
+theorem flip_outcome (l : Live) (target : Epoch) (f : Faults) :
+    (flip l target f).2 = 6 \/
+    ((flip l target f).1 = l /\ 1 <= (flip l target f).2 /\
+      (flip l target f).2 <= max 5 f.preflightExit) \/
+    ((flip l target f).1 = { r0 := target, r2 := target } /\
+      ((flip l target f).2 = 0 \/ (flip l target f).2 = 7)) := by
+  have undone : forall now code, 1 <= code -> code <= 5 ->
+      (rollback l now f code).2 = 6 \/
+      ((rollback l now f code).1 = l /\ 1 <= (rollback l now f code).2 /\
+        (rollback l now f code).2 <= max 5 f.preflightExit) := by
+    intro now code h1 h5
+    cases rollback_outcome l now f code with
+    | inl h => exact Or.inl h
+    | inr h => rw [h]; exact Or.inr (And.intro rfl (And.intro h1 (by omega)))
+  have weaken : forall {a b c : Prop}, a \/ b -> a \/ b \/ c := by grind
+  unfold flip
+  cases f.preflight
+  case false => exact Or.inr (Or.inl (And.intro rfl (by simp; omega)))
+  cases h2 : f.patchR2
+  case refused => exact weaken (undone _ 4 (by omega) (by omega))
+  case lost => exact weaken (undone _ 4 (by omega) (by omega))
+  cases h0 : f.patchR0
+  case refused => exact weaken (undone _ 4 (by omega) (by omega))
+  case lost => exact weaken (undone _ 4 (by omega) (by omega))
+  cases f.barrier
+  case false => exact weaken (undone _ 5 (by omega) (by omega))
+  cases f.noLateCcnp <;> simp [Patch.applied, Patch.reported]
 
 /-! ## The gate as a transition system -/
 
@@ -214,20 +270,11 @@ theorem exit_code_determines_epochs (s : State) (a : Attempt) (hexec : a.execute
     (step s a).1.live =
       if (step s a).2 = 0 \/ (step s a).2 = 27
       then { r0 := a.record.manifests.r0, r2 := a.record.manifests.r0 } else s.live := by
-  revert h26 hpre
+  revert h26
   unfold step
   cases accepts a.env s.lastSeq a.record <;> cases a.validatorOk <;> simp [hexec]
-  cases a.faults with
-  | mk pre code p2 p0 bar u0 u2 late =>
-    intro h26 (hpre : code <= 5)
-    revert h26
-    cases pre with
-    | false =>
-      have : code = 0 \/ code = 1 \/ code = 2 \/ code = 3 \/ code = 4 \/ code = 5 := by omega
-      rcases this with h | h | h | h | h | h <;> subst h <;> simp [flip, gateExit]
-    | true =>
-      cases p2 <;> cases p0 <;> cases bar <;> cases u0 <;> cases u2 <;> cases late <;>
-        simp [flip, gateExit]
+  have := flip_outcome s.live a.record.manifests.r0 a.faults
+  grind [gateExit]
 
 /-- R0 and R2 agree after any run that never reported 26. -/
 theorem run_coherent {s s' : State} {codes : List Nat} (h : Run s codes s')
@@ -241,18 +288,16 @@ theorem run_coherent {s s' : State} {codes : List Nat} (h : Run s codes s')
     unfold step
     cases accepts a.env s.lastSeq a.record <;> cases a.validatorOk <;> cases a.execute <;>
       simp [hs]
-    cases a.faults with
-    | mk pre code p2 p0 bar u0 u2 late =>
-      simp only [Live.coherent] at hs |-
-      cases pre <;> cases p2 <;> cases p0 <;> cases bar <;> cases u0 <;> cases u2 <;>
-        cases late <;> simp [flip, gateExit, hs]
+    have := flip_outcome s.live a.record.manifests.r0 a.faults
+    simp only [Live.coherent] at hs |-
+    grind [gateExit]
 
 /-- The exception is real: if the undo of R2 fails, the two policies disagree. The air gap
 theorems quantify over all `Live`, so they still hold there; `r4_single_epoch` does not. -/
 theorem failed_rollback_splits_epochs :
     flip { r0 := .t, r2 := .t } .tPlus1
-      { preflight := true, preflightExit := 0, patchR2 := true, patchR0 := false, barrier := true,
-        undoR0 := true, undoR2 := false, noLateCcnp := true }
+      { preflight := true, preflightExit := 0, patchR2 := .ok, patchR0 := .refused, barrier := true,
+        undoR0 := .refused, undoR2 := .refused, readBack := true, noLateCcnp := true }
       = ({ r0 := .t, r2 := .tPlus1 }, 6) := by
   decide
 

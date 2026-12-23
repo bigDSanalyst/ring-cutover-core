@@ -7,6 +7,7 @@ Holds exclusive flock across private manifest snapshot -> verify -> validate -> 
 import argparse
 import stat
 import base64
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -436,7 +437,8 @@ def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None)
                     print("GATE BLOCKED: validate-cnp.sh failed.", file=sys.stderr)
                     return 2
 
-                print(f"ATTESTATION VERIFIED: epoch={epoch} seq={seq} alg={REQUIRED_SIG_ALG}")
+                # Flushed, so that a full log disk stops the gate here, before anything has changed.
+                print(f"ATTESTATION VERIFIED: epoch={epoch} seq={seq} alg={REQUIRED_SIG_ALG}", flush=True)
 
                 if not args.execute:
                     print("DRY-RUN COMPLETE: pass --execute to invoke epoch-flip.sh.")
@@ -447,11 +449,13 @@ def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None)
                 flip = subprocess.run(["bash", str(flip_script), epoch, str(snap_dir)])
                 if flip.returncode != 0:
                     code = _post_consume_exit(flip.returncode)
-                    print(
+                    warning = (
                         f"WARNING: epoch-flip.sh exited {flip.returncode} (gate exit {code}); cutover_seq={seq} "
-                        "has been consumed (non-replayable). Inspect r2/r0 r4-edge policies before issuing a new seq.",
-                        file=sys.stderr,
+                        "has been consumed (non-replayable). Inspect r2/r0 r4-edge policies before issuing a new seq.\n"
                     )
+                    # Unbuffered: if this cannot be written, print() would replace the exit code with 1 or 120.
+                    with contextlib.suppress(OSError):
+                        os.write(2, warning.encode())
                     return code
                 return 0
         finally:

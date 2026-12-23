@@ -37,6 +37,7 @@ RING_OF_NS = {
     "ring4-edge": "r4-edge",
 }
 EPOCHS = ("t", "t-plus-1")
+EPOCH_PAIRS = tuple(itertools.product(EPOCHS, repeat=2))  # epochs pinned by the r0 and r2 manifests
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 ARTIFACT = b"evidence\n"
 
@@ -182,17 +183,17 @@ def site(tmp_path):
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts/a.txt").write_bytes(ARTIFACT)
     (tmp_path / "pubkeys").mkdir()
-    for epoch in EPOCHS:
-        shutil.copytree(MANIFESTS, tmp_path / epoch)
-        for name in ("r0-identity.yaml", "r2-inventory.yaml"):
-            p = tmp_path / epoch / name
+    for epochs in EPOCH_PAIRS:
+        shutil.copytree(MANIFESTS, tmp_path / "+".join(epochs))
+        for name, epoch in zip(("r0-identity.yaml", "r2-inventory.yaml"), epochs, strict=True):
+            p = tmp_path / "+".join(epochs) / name
             p.write_text(p.read_text().replace('epoch: "t-plus-1"', f'epoch: "{epoch}"'))
     return tmp_path
 
 
 def clean_case():
     return {
-        "last_seq": 4, "min_quorum": 2, "max_ttl": 15, "manifests": "t-plus-1",
+        "last_seq": 4, "min_quorum": 2, "max_ttl": 15, "manifests": ("t-plus-1", "t-plus-1"),
         "trusted": {"alice": "ka", "bob": "kb", "carol": "kc"},
         "pubkeys": {"alice": "ka", "bob": "kb", "carol": "kc"},
         "record": {
@@ -218,7 +219,7 @@ def single_changes():
         ("last_seq",): (0, 3, 4, 5, 6),
         ("min_quorum",): (-1, 0, 1, 2, 3),
         ("max_ttl",): (-1, 0, 1, 9, 10, 59, 60, 61),
-        ("manifests",): EPOCHS,
+        ("manifests",): EPOCH_PAIRS,
         ("record", "ring"): ("r4-edge", "ring3-pii", "R9-rogue"),
         ("record", "target_epoch"): (*EPOCHS, "t-plus-2"),
         ("record", "cutover_seq"): (-1, 0, 1, 3, 4, 5, 6, 2**70),
@@ -229,6 +230,9 @@ def single_changes():
         ("record", "sigs"): ([], [("alice", True)]),
     }
     yield from (setter(path, v) for path, vs in values.items() for v in vs)
+    # Exactly at the TTL cap and one second past it, for caps in and just outside the allowed range.
+    for minutes, past in itertools.product((0, 1, 60, 61), (0, 1)):
+        yield lambda case, m=minutes, s=60 * minutes + past: (case.update(max_ttl=m), case["record"].update(ttl_seconds=s))
     for who in ("alice", "bob", "carol"):
         for table in ("trusted", "pubkeys"):
             yield from (setter((table, who), key) for key in ("ka", "kb", "kx"))
@@ -243,7 +247,7 @@ def single_changes():
 
 def gate_accepts(site, case):
     """Write the case to disk and run the real verify_attestation on it."""
-    rec, man = case["record"], site / case["manifests"]
+    rec, man = case["record"], site / "+".join(case["manifests"])
     for f in (site / "pubkeys").iterdir():
         f.unlink()
     for who, key in case["pubkeys"].items():
@@ -281,7 +285,7 @@ def model_fields(case):
     return [
         case["last_seq"], case["min_quorum"], case["max_ttl"], 0, rec["ttl_seconds"],
         bits(rec["ring"] != "R9-rogue"), rec["target_epoch"], rec["cutover_seq"], bits(rec["hash_ok"]),
-        case["manifests"], case["manifests"], len(rec["degraded_or_look"]),
+        *case["manifests"], len(rec["degraded_or_look"]),
         rows(f"{w}:{k}" for w, k in case["trusted"].items()),
         rows(f"{c['id']}:{bits(c['status'] == 'PASS', c['tag'] == '[run]', c['artifact_ok'])}" for c in rec["checks"]),
         # An approver without a public key file is presented as holding a key nobody pinned.
@@ -309,38 +313,49 @@ def test_gate_acceptance_matches_model(site, stub_oqs):
 # ---------- Gate transitions through the real epoch-flip.sh ----------
 
 def fault_cases():
-    """Every distinguishable path through epoch-flip.sh, as (faults, flags for the model)."""
-    ok = dict(preflight=True, patch_r2=True, patch_r0=True, barrier=True, undo_r0=True, undo_r2=True, late_ok=True)
-    undo = list(itertools.product((True, False), repeat=2))
-    yield ok
-    yield {**ok, "preflight": False}
-    yield {**ok, "patch_r2": False}
-    yield from ({**ok, "patch_r0": False, "undo_r2": u2} for u2 in (True, False))
-    yield from ({**ok, "barrier": False, "undo_r0": u0, "undo_r2": u2} for u0, u2 in undo)
-    yield {**ok, "late_ok": False}
+    """Every distinguishable path through epoch-flip.sh, as the model's `Faults`. A patch is applied (1),
+    refused (0), or applied but reported as failed because the reply was lost (?)."""
+    ok = {"preflight": "1", "barrier": "1", "read_back": "1", "late_ok": "1",
+          "patch_r2": "1", "patch_r0": "1", "undo_r0": "1", "undo_r2": "1"}
+
+    def rollback(cause, *undone):
+        yield {**ok, **cause, "read_back": "0"}
+        for how in itertools.product("10?", repeat=len(undone)):
+            yield {**ok, **cause, **dict(zip(undone, how, strict=True))}
+
+    yield from (ok, {**ok, "preflight": "0"}, {**ok, "late_ok": "0"})
+    yield from rollback({"patch_r2": "0"})
+    yield from rollback({"patch_r2": "?"}, "undo_r2")
+    yield from rollback({"patch_r0": "0"}, "undo_r2")
+    yield from rollback({"patch_r0": "?"}, "undo_r0", "undo_r2")
+    yield from rollback({"barrier": "0"}, "undo_r0", "undo_r2")
+
+
+def fault_id(faults):
+    return "+".join(k + {"0": "", "?": "_lost"}[v] for k, v in faults.items() if v != "1") or "clean"
 
 
 @pytest.mark.skipif(shutil.which("yq") is None, reason="yq v4 not installed")
 @pytest.mark.parametrize("target", EPOCHS)
-@pytest.mark.parametrize("faults", list(fault_cases()), ids=lambda f: "+".join(k for k, v in f.items() if not v) or "clean")
+@pytest.mark.parametrize("faults", list(fault_cases()), ids=fault_id)
 def test_gate_step_matches_model(site, stub_oqs, monkeypatch, faults, target):
     """Real run_cli -> validate-cnp.sh -> epoch-flip.sh against a fault-injecting kubectl."""
     old = EPOCHS[target == "t"]
     case = clean_case()
-    case["manifests"] = case["record"]["target_epoch"] = target
+    case["record"]["target_epoch"], case["manifests"] = target, (target, target)
     assert gate_accepts(site, case)  # also writes the files that run_cli reads
 
     cluster = _fake_cluster(old_epoch=old)
-    if not faults["preflight"]:
+    if faults["preflight"] == "0":
         cluster["ccnp"] = [{"metadata": {"name": "rogue"}}]
-    cluster["stale"] = not faults["barrier"]
-    cluster["late_ccnp"] = not faults["late_ok"]
-    # Patches run in the order R2, R0, then the undo steps; each is identified by (policy, new epoch).
-    cluster["fail_patches"] = [
-        [policy, epoch] for name, policy, epoch in (
-            ("patch_r2", R4_KEYS[1], target), ("patch_r0", R4_KEYS[0], target),
-            ("undo_r0", R4_KEYS[0], old), ("undo_r2", R4_KEYS[1], old))
-        if not faults[name]]
+    cluster["stale"] = faults["barrier"] == "0"
+    cluster["late_ccnp"] = faults["late_ok"] == "0"
+    cluster["fail_read_back"] = faults["read_back"] == "0"
+    # A patch is identified by the policy and the epoch it sets.
+    patches = {"patch_r2": [R4_KEYS[1], target], "patch_r0": [R4_KEYS[0], target],
+               "undo_r0": [R4_KEYS[0], old], "undo_r2": [R4_KEYS[1], old]}
+    cluster["fail_patches"] = [patch for name, patch in patches.items() if faults[name] == "0"]
+    cluster["lost_replies"] = [patch for name, patch in patches.items() if faults[name] == "?"]
     bindir, state_file = _install_fake_kubectl(site, cluster)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_KUBE_STATE", str(state_file))
@@ -348,11 +363,12 @@ def test_gate_step_matches_model(site, stub_oqs, monkeypatch, faults, target):
 
     argv = ["--record", site / "record.yaml", "--artifacts-dir", site / "artifacts", "--pubkeys-dir", site / "pubkeys",
             "--trusted-keys", site / "trusted.json", "--state-file", site / "state.json",
-            "--manifests-dir", site / target, "--execute"]
+            "--manifests-dir", site / f"{target}+{target}", "--execute"]
     live = (old, old)
     for attempt in ("first", "replay"):
         case["last_seq"] = json.loads((site / "state.json").read_text())["last_seq"]
-        [answer] = lean([["STEP", *model_fields(case), *live, 1, 1, bits(*faults.values()), 4]])
+        outcome = "".join(faults.values())
+        [answer] = lean([["STEP", *model_fields(case), *live, 1, 1, outcome[:4], outcome[4:], 4]])
         code = gate.run_cli([str(a) for a in argv], _require_cluster=False)
         live = tuple(_live_epochs(json.loads(state_file.read_text())))
         seq = json.loads((site / "state.json").read_text())["last_seq"]
@@ -371,12 +387,12 @@ def test_flip_failure_exit_codes_stay_disjoint():
     assert gate._post_consume_exit(-signal.SIGKILL) == 20 + 128 + 9
 
 
-@pytest.mark.parametrize("name", ["record.yaml", "trusted.json", "state.json", "t-plus-1/r4-edge.yaml"])
+@pytest.mark.parametrize("name", ["record.yaml", "trusted.json", "state.json", "t-plus-1+t-plus-1/r4-edge.yaml"])
 def test_gate_inputs_must_be_regular_files(site, stub_oqs, name):
     case = clean_case()
     assert gate_accepts(site, case)
     args = (site / "record.yaml", site / "artifacts", site / "pubkeys", site / "trusted.json",
-            site / "state.json", site / "t-plus-1", 2)
+            site / "state.json", site / "t-plus-1+t-plus-1", 2)
     real = site / "real"
     (site / name).rename(real)
     (site / name).symlink_to(real)
@@ -390,6 +406,59 @@ def test_fifo_is_rejected_without_blocking(tmp_path):
            f"g._read_regular_nofollow(pathlib.Path({str(tmp_path / 'record')!r}))"
     res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=10)
     assert "Non-regular file rejected" in res.stderr
+
+
+# ---------- What verify_lean.sh makes of the kernels' answers ----------
+
+BWRAP = shutil.which("bwrap")
+needs_sandbox = pytest.mark.skipif(
+    not BWRAP or subprocess.run([BWRAP, "--ro-bind", "/", "/", "--unshare-all", "true"]).returncode != 0,
+    reason="bubblewrap cannot create namespaces here")
+
+
+@pytest.fixture(scope="module")
+def small_export(tmp_path_factory):
+    """One theorem and what it depends on, so that all six kernels are done in under a second."""
+    prefix = subprocess.check_output(["lean", "--print-prefix"], cwd=REPO / "formal", text=True).strip()
+    path = tmp_path_factory.mktemp("export") / "export.ndjson"
+    with path.open("w") as out:
+        subprocess.run(["lake", "env", f"{prefix}/bin/leanexport", "RingCutover", "--", "RingCutover.r2_cuts_r1"],
+                       cwd=REPO / "formal", stdout=out, check=True)
+    return path
+
+
+def check_kernels(export, bindir=None):
+    env = {k: v for k, v in os.environ.items() if k != "LEAN_CHECK_NO_SANDBOX"}
+    if bindir:
+        env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
+    return subprocess.run(["bash", REPO / "formal/check_kernels.sh", export], capture_output=True, text=True, env=env)
+
+
+@needs_sandbox
+@pytest.mark.parametrize("fault, code", [
+    ("", 0),
+    ("[[ $* == */nanoda_bin* ]] && kill -KILL $$", 3),
+    ("[[ $* == */lean4lean* ]] && exit 134", 1),  # an abort is how lean4lean rejects a proof
+    ("[[ $* == */nanoda_bin* ]] && kill -KILL $$; [[ $* == */con-ron* ]] && exit 1", 1),
+    ("exit 1", 2),  # no user namespaces, as in Colab
+], ids=["accepted", "killed", "aborted", "killed-and-rejected", "no-sandbox"])
+def test_kernel_outcomes_are_told_apart(small_export, tmp_path, fault, code):
+    """The real `lake check --paranoid`, with a fault injected where it starts a kernel in the sandbox."""
+    (tmp_path / "bwrap").write_text(f'#!/bin/bash\n{fault}\nexec {BWRAP} "$@"\n')
+    (tmp_path / "bwrap").chmod(0o755)
+    res = check_kernels(small_export, tmp_path)
+    assert res.returncode == code, res.stdout + res.stderr
+
+
+@needs_sandbox
+def test_every_kernel_rejects_a_forged_proof(small_export, tmp_path):
+    records = [json.loads(line) for line in small_export.read_text().splitlines()]
+    *_, other, last = (r["thm"] for r in records if "thm" in r)
+    last["type"] = other["type"]  # the old proof now claims a different statement
+    forged = tmp_path / "forged.ndjson"
+    forged.write_text("".join(json.dumps(r) + "\n" for r in records))
+    res = check_kernels(forged)
+    assert (res.returncode, res.stdout.count("kernel rejected the solution")) == (1, 6), res.stdout + res.stderr
 
 
 # ---------- Release bundle ----------

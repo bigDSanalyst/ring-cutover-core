@@ -4,11 +4,8 @@
 #   verify_lean.sh          re-check the transitive closure of our theorems with all six kernels (~1 min)
 #   verify_lean.sh --full   re-check the whole project, which includes all of Lean's Init (~10 min)
 #
-# Exit codes: 0 verified; 1 rejected; 2 could not run; 3 inconclusive (a checker was killed or ran
-# out of resources, so nothing was rejected but nothing was established either).
-#
-# LEAN_CHECK_NO_SANDBOX=1 drops the bubblewrap sandbox, for containers without user namespaces.
-# Only use it on sources you trust.
+# Exit codes: 0 verified; 1 rejected; 2 could not run; 3 inconclusive. See check_kernels.sh, also for
+# containers without user namespaces.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -34,26 +31,20 @@ echo "== 3. Environment audit (axioms, vacuity, compiled overrides) =="
 lake env lean Audit.lean | tee "$TMP/audit"
 
 echo "== 4. Independent kernels (lake check --paranoid) =="
-CHECK=(lake check --paranoid)
-if [ "${LEAN_CHECK_NO_SANDBOX:-0}" = 1 ]; then CHECK+=(--inadvisably-no-sandbox); fi
 mapfile -t THEOREMS < <(sed -n 's/^  \(RingCutover\..*\): \[.*/\1/p' "$TMP/audit")
-if [ "$MODE" != --full ]; then
-  echo "  exporting ${#THEOREMS[@]} theorems with everything they depend on"
-  lake env "$(lean --print-prefix)/bin/leanexport" RingCutover -- "${THEOREMS[@]}" > "$TMP/export.ndjson"
-  CHECK+=(--from-export "$TMP/export.ndjson")
-fi
-RC=0
-"${CHECK[@]}" 2>&1 | tee "$TMP/check" || RC="${PIPESTATUS[0]}"
-
-if [ "$RC" -eq 0 ]; then
-  echo "PASS: ${#THEOREMS[@]} theorems accepted by every kernel."
-elif [ "$RC" -eq 2 ]; then
-  echo "COULD NOT RUN: see the message above (bubblewrap missing?)." >&2
+COUNT="$(sed -n 's/^AUDIT PASS: \([0-9]*\) theorems.*/\1/p' "$TMP/audit")"
+# The kernels accept an empty export, so every audited theorem has to be accounted for.
+if [ "${#THEOREMS[@]}" != "$COUNT" ]; then
+  echo "ERROR: read ${#THEOREMS[@]} theorem names but the audit counted ${COUNT:-none}" >&2
   exit 2
-elif ! grep -q "rejected the solution" "$TMP/check" && { [ "$RC" -gt 128 ] || grep -qE "exited with 1[2-9][0-9]" "$TMP/check"; }; then
-  echo "INCONCLUSIVE (lake check exit $RC): a checker was killed; none of them rejected anything." >&2
-  exit 3
-else
-  echo "REJECTED (lake check exit $RC): a build, a kernel or the axiom policy failed." >&2
-  exit 1
 fi
+if [ "$MODE" = --full ]; then
+  bash check_kernels.sh
+else
+  echo "  exporting $COUNT theorems with everything they depend on"
+  # On an unknown name leanexport panics, but exits 0 unless told to abort.
+  LEAN_ABORT_ON_PANIC=1 lake env "$(lean --print-prefix)/bin/leanexport" \
+    RingCutover -- "${THEOREMS[@]}" > "$TMP/export.ndjson" || { echo "ERROR: export failed" >&2; exit 2; }
+  bash check_kernels.sh "$TMP/export.ndjson"
+fi
+echo "PASS: $COUNT theorems accepted by every kernel."

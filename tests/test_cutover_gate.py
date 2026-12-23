@@ -172,6 +172,71 @@ def test_quorum_below_two_blocked(world):
     with pytest.raises(ValueError, match="min_quorum"):
         run(world, rec, min_quorum=1)
 
+def _check(**fields):
+    return {"checks": [{"id": "c", "tag": "[run]", "status": "PASS", "artifact_file": "cnp_validate.txt",
+                        "artifact_sha384": "0" * 96, **fields}]}
+
+@pytest.mark.parametrize("edit, reason", [
+    ({"ring": " "}, "missing 'ring'"),
+    ({"cutover_seq": True}, "positive integer"),
+    ({"expires_at": " "}, "expires_at is required"),
+    ({"expires_at": "soon"}, "Invalid expires_at"),
+    ({"expires_at": "2099-01-01T00:00:00"}, "tz-aware"),
+    ({"manifests_sha384": "AB" * 48}, "96 lowercase hex"),
+    ({"checks": ["PASS"]}, "Malformed check"),
+    (_check(id=None), "without id"),
+    (_check(id=" "), "without id"),
+    (_check(artifact_file=None), "missing artifact_file"),
+    (_check(artifact_file=""), "missing artifact_file"),
+    (_check(artifact_sha384=""), "missing artifact_file or artifact_sha384"),
+    (_check(artifact_file="nope.txt"), "Artifact not found"),
+], ids=str)
+def test_malformed_record_blocked(world, edit, reason):
+    blocked(world, {**base_record(world[1]), **edit}, reason)
+
+@pytest.mark.parametrize("state", [[], {}, {"last_seq": True}, {"last_seq": "0"}, {"last_seq": -1}], ids=str)
+def test_corrupted_state_blocked(world, state):
+    (world[0]/"state.json").write_text(json.dumps(state))
+    blocked(world, base_record(world[1]), "Corrupted state file")
+
+@pytest.mark.parametrize("keys, reason", [
+    ([], "non-empty"), ({}, "non-empty"), ({"alice": 1}, "Invalid SHA-384"), ({"alice": "AB" * 48}, "Invalid SHA-384"),
+], ids=str)
+def test_invalid_trusted_keys_blocked(world, keys, reason):
+    (world[0]/"trusted_keys.json").write_text(json.dumps(keys))
+    blocked(world, base_record(world[1]), reason)
+
+@pytest.mark.parametrize("old, new, reason", [
+    ('epoch: "t-plus-1"', 'epoch: "t"', "disagree on epoch"),
+    ('epoch: "t-plus-1"', 'other: "t-plus-1"', "Cannot extract epoch"),
+    ("name: r2-allow-r4-edge", "name: other", "Missing r4-edge ingress policies"),
+])
+def test_unusable_manifest_epoch_blocked(world, old, new, reason):
+    p = world[1]/"r2-inventory.yaml"
+    assert p.read_text().count(old) == 1
+    p.write_text(p.read_text().replace(old, new))
+    with pytest.raises(ValueError, match=reason):
+        gate._extract_manifests_epoch(world[1])
+
+@pytest.mark.parametrize("entry, reason", [
+    ("directory", "Non-regular entry"), ("symlink", "Non-regular entry"),
+    (".hidden.yaml", "Unexpected file"), ("notes.txt", "Unexpected file"),
+])
+@pytest.mark.parametrize("read", ["hash", "snapshot"])
+def test_unexpected_manifest_entry_blocked(world, read, entry, reason):
+    tmp, man = world
+    if entry == "directory":
+        (man/"extra.yaml").mkdir()
+    elif entry == "symlink":
+        (man/"extra.yaml").symlink_to(man/"r4-edge.yaml")
+    else:
+        (man/entry).write_text("")
+    with pytest.raises(ValueError, match=reason):
+        if read == "hash":
+            gate.manifests_sha384(man)
+        else:
+            gate._snapshot_manifests(man, tmp/"snapshot")
+
 def test_non_mapping_record_blocked(world):
     tmp, man = world
     p = tmp / "attestation.yaml"; p.write_text("- a\n- b\n")
@@ -862,6 +927,12 @@ def test_mutant_empty_toports_entry_blocked(tmp_path):
     assert "non-empty ports list" in r.stderr
 
 @needs_yq
+def test_mutant_split_r4_epochs_blocked(tmp_path):
+    r = _mutant(tmp_path, "r2-inventory.yaml", 'epoch: "t-plus-1"', 'epoch: "t"')
+    assert r.returncode != 0
+    assert "disagree on epoch" in r.stderr
+
+@needs_yq
 def test_mutant_inline_separator_document_blocked(tmp_path):
     d = tmp_path / "manifests"; shutil.copytree(MANIFESTS, d)
     p = d/"r4-edge.yaml"
@@ -917,6 +988,8 @@ def items(table, ns):
     return {"items": [{"metadata": {"name": k.split("/")[1]}, "spec": v}
                       for k, v in st[table].items() if k.split("/")[0] == ns]}
 ns = a[a.index("-n") + 1] if "-n" in a else None
+if a[0] in ("cluster-info", "apply"):
+    sys.exit(0)
 if "exec" in a:
     cmd = a[a.index("--") + 1:]
     rev = st["rev0"] if st.get("stale") else st["rev"]
@@ -949,6 +1022,8 @@ if "patch" in a:
     st["rev"] += 1
     with open(sp, "w") as fh:
         json.dump(st, fh)
+    if [key, ops[-1]["value"]] in st.get("lost_replies", []):
+        sys.stderr.write("Unable to connect to the server: EOF\n"); sys.exit(1)
     sys.exit(0)
 if "get" in a:
     kind = a[a.index("get") + 1]
@@ -962,11 +1037,15 @@ if "get" in a:
     if kind == "ccnp":
         late = [{"metadata": {"name": "late"}}] if st.get("late_ccnp") and st["rev"] > st["rev0"] else []
         out({"items": st["ccnp"] + late})
+    name = a[a.index("get") + 2]
+    if kind == "cnp" and name != "-o":
+        if st.get("fail_read_back"):
+            sys.exit(1)
+        out({"spec": st["cnp"][ns + "/" + name]})
     if kind == "cnp":
         out(items("cnp", ns))
     if kind == "networkpolicy":
         out(items("netpol", ns))
-    name = a[a.index("get") + 2]
     if kind == "ns":
         out({"metadata": {"name": name, "labels": st["ns_labels"][name]}})
     if kind == "validatingadmissionpolicy":
@@ -1015,12 +1094,15 @@ def _install_fake_kubectl(tmp_path, st):
     sf = tmp_path / "kube_state.json"; sf.write_text(json.dumps(st))
     return bindir, sf
 
-def _run_flip(tmp_path, st, epoch="t-plus-1"):
+def _run_with_cluster(tmp_path, st, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
     bindir, sf = _install_fake_kubectl(tmp_path, st)
     env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], FAKE_KUBE_STATE=str(sf))
-    r = subprocess.run(["bash", str(REPO/"scripts"/"epoch-flip.sh"), epoch, str(MANIFESTS)],
-                       capture_output=True, text=True, env=env)
+    env.pop("PYTHONUNBUFFERED", None)
+    r = subprocess.run(cmd, stdout=stdout, stderr=stderr, text=True, env=env)
     return r, json.loads(sf.read_text())
+
+def _run_flip(tmp_path, st, epoch="t-plus-1", **log):
+    return _run_with_cluster(tmp_path, st, ["bash", str(REPO/"scripts"/"epoch-flip.sh"), epoch, str(MANIFESTS)], **log)
 
 def _live_epochs(st):
     return [st["cnp"][k]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] for k in R4_KEYS]
@@ -1086,17 +1168,43 @@ def test_flip_stale_agent_rolls_back(tmp_path):
     assert "ROLLBACK" in r.stderr
     assert _live_epochs(after) == ["t", "t"]
 
+@pytest.fixture(params=["disk-full", "reader-gone"])
+def dead_log(request):
+    """A log that can no longer be written to."""
+    if request.param == "disk-full":
+        fd = os.open("/dev/full", os.O_WRONLY)
+    else:
+        reader, fd = os.pipe()
+        os.close(reader)
+    yield fd
+    os.close(fd)
+
+@pytest.mark.parametrize("refused, code, epoch", [([], 0, "t-plus-1"), ([[R4_KEYS[0], "t-plus-1"]], 4, "t")],
+                         ids=["flips", "rolls-back"])
+def test_flip_finishes_without_a_log(tmp_path, dead_log, refused, code, epoch):
+    st = _fake_cluster(); st["fail_patches"] = refused
+    r, after = _run_flip(tmp_path, st, stdout=dead_log, stderr=dead_log)
+    assert (r.returncode, _live_epochs(after)) == (code, [epoch, epoch])
+
 @needs_oqs
 @needs_yq
-def test_gate_execute_drives_real_flip(signed, monkeypatch):
+def test_gate_execute_drives_real_flip(signed):
+    """The unmodified command line, validator and flip script included."""
     world, rec = signed; tmp, man = world
-    bindir, sf = _install_fake_kubectl(tmp, _fake_cluster())
-    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("FAKE_KUBE_STATE", str(sf))
-    argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
-    assert gate.run_cli(argv, _require_cluster=False) == 0
-    assert _live_epochs(json.loads(sf.read_text())) == ["t-plus-1", "t-plus-1"]
+    r, after = _run_with_cluster(tmp, _fake_cluster(), _cli_args(tmp, rec, man, ["--execute"]))
+    assert r.returncode == 0, r.stderr
+    assert _live_epochs(after) == ["t-plus-1", "t-plus-1"]
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
+    assert r.stdout.index("ATTESTATION VERIFIED") < r.stdout.index("PATCHED")
+
+@needs_oqs
+@needs_yq
+def test_gate_exit_code_survives_a_dead_log(signed, dead_log):
+    """Python itself would exit with 1 or 120 when it cannot write the final warning."""
+    world, rec = signed; tmp, man = world
+    st = _fake_cluster(); st["fail_patches"] = [[R4_KEYS[0], "t-plus-1"]]
+    r, after = _run_with_cluster(tmp, st, _cli_args(tmp, rec, man, ["--execute"]), stderr=dead_log)
+    assert (r.returncode, _live_epochs(after)) == (24, ["t", "t"])
 
 
 @needs_oqs

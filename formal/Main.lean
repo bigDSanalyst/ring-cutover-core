@@ -27,6 +27,12 @@ def parseBool (s : String) : Option Bool :=
   | some [b] => some b
   | _ => none
 
+def parsePatch : Char -> Option Patch
+  | '1' => some .ok
+  | '0' => some .refused
+  | '?' => some .lost
+  | _ => none
+
 def parseLabel (s : String) : Option String := if s == "-" then none else some s
 
 /-- Rows of `width` fields. -/
@@ -92,13 +98,15 @@ def evalAccepts (fields : List String) : Option String := do
 
 def evalStep (fields : List String) : Option String := do
   let (env, lastSeq, record) <- parseAttempt (fields.take 15)
-  let [liveR0, liveR2, validatorOk, execute, faults, preflightExit] := fields.drop 15 | none
-  let [preflight, patchR2, patchR0, barrier, undoR0, undoR2, noLateCcnp] <- parseBits faults | none
+  let [liveR0, liveR2, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 15
+    | none
+  let [preflight, barrier, readBack, noLateCcnp] <- parseBits conditions | none
+  let [patchR2, patchR0, undoR0, undoR2] <- patches.toList.mapM parsePatch | none
   let state : State := { lastSeq, live := { r0 := (<- parseEpoch liveR0), r2 := (<- parseEpoch liveR2) } }
   let (next, code) := step state {
     env, record, validatorOk := (<- parseBool validatorOk), execute := (<- parseBool execute),
     faults := { preflight, preflightExit := (<- preflightExit.toNat?), patchR2, patchR0, barrier,
-                undoR0, undoR2, noLateCcnp } }
+                undoR0, undoR2, readBack, noLateCcnp } }
   some s!"{next.lastSeq}\t{next.live.r0.label}\t{next.live.r2.label}\t{code}"
 
 def evalLine (line : String) : Option String :=
