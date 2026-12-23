@@ -245,8 +245,8 @@ echo "  OK: pre-flip canary + OT air-gap + default-deny + L7 DNS lock verified."
 # Live VAP probe: privileged ephemeralContainer injection on running ring2-inventory pod must be denied
 R2_POD=$(kubectl -n ring2-inventory get pods -o jsonpath='{.items[0].metadata.name}')
 if [ -n "$R2_POD" ]; then
-  if kubectl -n ring2-inventory patch pod "$R2_POD" --subresource=ephemeralcontainers --type=merge \
-    -p '{"spec":{"ephemeralContainers":[{"name":"escape","image":"busybox:1.36","command":["sleep","60"],"securityContext":{"privileged":true}}]}}' \
+  if kubectl -n ring2-inventory debug "pod/$R2_POD" --image=busybox:1.36 \
+    --profile=sysadmin --attach=false -- sleep 60 \
     >/tmp/ephem.out 2>&1; then
     echo "FAIL: privileged ephemeralContainer bypassed ValidatingAdmissionPolicy!" >&2
     exit 1
