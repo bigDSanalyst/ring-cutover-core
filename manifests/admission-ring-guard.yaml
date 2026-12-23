@@ -18,12 +18,12 @@ spec:
       - pods/ephemeralcontainers
   validations:
   - expression: has(object.metadata.labels) && 'ring' in object.metadata.labels &&
-      (object.metadata.namespace == 'ring0-identity' && object.metadata.labels['ring']
+      ((object.metadata.namespace == 'ring0-identity' && object.metadata.labels['ring']
       == 'r0-identity') || (object.metadata.namespace == 'ring1-store-ot' && object.metadata.labels['ring']
       == 'r1-store-ot') || (object.metadata.namespace == 'ring2-inventory' && object.metadata.labels['ring']
       == 'r2-inventory') || (object.metadata.namespace == 'ring3-pii' && object.metadata.labels['ring']
       == 'r3-pii') || (object.metadata.namespace == 'ring4-edge' && object.metadata.labels['ring']
-      == 'r4-edge')
+      == 'r4-edge'))
     message: Pod ring label must match its namespace (anti-label-spoofing).
   - expression: 'object.metadata.namespace == ''ring4-edge'' ? (has(object.metadata.labels)
       && ''epoch'' in object.metadata.labels && object.metadata.labels[''epoch'']

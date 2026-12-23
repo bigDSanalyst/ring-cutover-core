@@ -1,0 +1,15 @@
+name = "ring_cutover_formal"
+version = "0.2.0"
+defaultTargets = ["RingCutover", "ring_cutover_check"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "RingCutover"
+
+[[lean_exe]]
+name = "ring_cutover_check"
+root = "Main"

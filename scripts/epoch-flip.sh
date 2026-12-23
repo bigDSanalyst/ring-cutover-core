@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # v12.1: full-cluster live-vs-disk CNP/CCNP drift check + atomic full-/spec JSON-patch
 #        epoch flip + rollback on patch or barrier failure + per-node cilium-dbg barrier.
+# Exit codes (cutover_gate.py adds 20):
+#   0    flipped, all agents converged
+#   1-5  epochs unchanged: preflight or patch failed, or the flip was rolled back
+#   6    rollback failed: r0 and r2 may be on different epochs
+#   7    flipped, but the post-barrier CCNP re-check failed: a cluster-wide policy may be overriding it
 set -euo pipefail
 NEW_EPOCH="${1:?usage: epoch-flip.sh <t|t-plus-1> [manifests_dir]}"
 MANIFESTS_DIR="${2:-manifests}"
@@ -226,12 +231,12 @@ for pod in "${CILIUM_PODS[@]}"; do
 done
 # Post-barrier CCNP re-check (fail-closed: narrows race window for late cluster-wide policies)
 if ! LATE_CCNP=$(kubectl get ccnp -o json | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('items', [])))"); then
-  echo "ERROR: Post-barrier CCNP re-check failed (kubectl/JSON error); manual inspection required!" >&2
-  exit 5
+  echo "ERROR: Post-barrier CCNP re-check failed (kubectl/JSON error); epoch=$NEW_EPOCH is live, manual inspection required!" >&2
+  exit 7
 fi
 if [ "$LATE_CCNP" != "0" ]; then
-  echo "ERROR: Post-barrier CCNP drift detected ($LATE_CCNP CCNP(s) present); manual inspection required!" >&2
-  exit 5
+  echo "ERROR: Post-barrier CCNP drift detected ($LATE_CCNP CCNP(s) present); epoch=$NEW_EPOCH is live, manual inspection required!" >&2
+  exit 7
 fi
 
 echo "OK: all ${#CILIUM_PODS[@]} Cilium agent(s) converged to >= PRE_REV+2 with epoch=$NEW_EPOCH."

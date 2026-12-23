@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cutover_gate.py -- v12.1 fail-closed DFIR ring cutover gate.
+cutover_gate.py -- v12.3 fail-closed DFIR ring cutover gate.
 ASD ISM (post-2030) & NSA CNSA 2.0 aligned: ML-DSA-87 + SHA-384.
 Holds exclusive flock across private manifest snapshot -> verify -> validate -> seq-consume -> epoch-flip.
 """
@@ -12,7 +12,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,7 +60,8 @@ def _load_yaml_strict(text: str) -> dict:
 
 
 def _read_regular_nofollow(path: Path) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    # O_NONBLOCK: opening a FIFO must fail the S_ISREG check below, not hang while the lock is held.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
@@ -100,7 +100,7 @@ def manifests_sha384(root: Path) -> str:
     for p in files:
         h.update(p.name.encode("utf-8"))
         h.update(b"\x00")
-        h.update(p.read_bytes())
+        h.update(_read_regular_nofollow(p))
         h.update(b"\x00")
     return h.hexdigest()
 
@@ -112,7 +112,7 @@ def _extract_manifests_epoch(root: Path) -> str:
         p = root / fname
         if not p.is_file():
             raise ValueError(f"Missing required manifest for epoch binding: {fname}")
-        for doc in yaml.load_all(p.read_text(encoding="utf-8"), Loader=_StrictLoader):
+        for doc in yaml.load_all(_read_regular_nofollow(p).decode("utf-8"), Loader=_StrictLoader):
             if isinstance(doc, dict) and doc.get("kind") == "CiliumNetworkPolicy" and (doc.get("metadata") or {}).get("name") == pol_name:
                 try:
                     ep = doc["spec"]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"]
@@ -143,7 +143,7 @@ def load_oqs():
 
 
 def _read_last_seq(state_file: Path) -> int:
-    data = json.loads(state_file.read_text(encoding="utf-8"))
+    data = json.loads(_read_regular_nofollow(state_file).decode("utf-8"))
     v = data.get("last_seq") if isinstance(data, dict) else None
     if not isinstance(v, int) or isinstance(v, bool) or v < 0:
         raise ValueError(f"Corrupted state file {state_file}: last_seq missing or not int")
@@ -176,7 +176,7 @@ def _advance_state_atomic(state_file: Path, seq: int) -> None:
 def _load_trusted_keys(p: Path) -> dict:
     if not p.is_file():
         raise ValueError(f"Trusted key manifest not found: {p}")
-    data = json.loads(p.read_text(encoding="utf-8"))
+    data = json.loads(_read_regular_nofollow(p).decode("utf-8"))
     if not isinstance(data, dict) or not data:
         raise ValueError("trusted_keys must be a non-empty approver->sha384 object")
     seen_hashes = {}
@@ -199,7 +199,7 @@ def _snapshot_manifests(src: Path, dst: Path) -> None:
             raise ValueError(f"Non-regular entry not allowed in manifests_dir: {p.name}")
         if p.name.startswith(".") or not p.name.endswith(".yaml"):
             raise ValueError(f"Unexpected file in manifests_dir: {p.name}")
-        (dst / p.name).write_bytes(p.read_bytes())
+        (dst / p.name).write_bytes(_read_regular_nofollow(p))
 
 
 def verify_attestation(
@@ -219,7 +219,7 @@ def verify_attestation(
     if max_ttl_minutes < 1 or max_ttl_minutes > 60:
         raise ValueError(f"max_ttl_minutes must be in [1, 60] (got {max_ttl_minutes})")
 
-    record = _load_yaml_strict(record_path.read_text(encoding="utf-8"))
+    record = _load_yaml_strict(_read_regular_nofollow(record_path).decode("utf-8"))
     if not isinstance(record, dict):
         raise ValueError("Attestation YAML must be a mapping.")
 
@@ -378,8 +378,21 @@ def verify_attestation(
     return target_epoch, seq
 
 
+def _post_consume_exit(flip_returncode: int) -> int:
+    """Exit code once cutover_seq is consumed: 0, or 21..255 for any flip failure.
+
+    subprocess reports death by signal N as -N, and the OS truncates exit codes to 8 bits, so a
+    plain `20 + returncode` could come out as 0, 1 or 2. Signals are mapped to 128+N as in bash.
+    Modelled by `gateExit` in formal/RingCutover/GateStateMachine.lean.
+    """
+    if flip_returncode == 0:
+        return 0
+    code = flip_returncode if flip_returncode > 0 else 128 - flip_returncode
+    return min(20 + code, 255)
+
+
 def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None) -> int:
-    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.1, ML-DSA-87 + SHA-384).")
+    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.3, ML-DSA-87 + SHA-384).")
     ap.add_argument("--record", required=True, type=Path)
     ap.add_argument("--artifacts-dir", required=True, type=Path)
     ap.add_argument("--pubkeys-dir", required=True, type=Path)
@@ -433,7 +446,7 @@ def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None)
 
                 flip = subprocess.run(["bash", str(flip_script), epoch, str(snap_dir)])
                 if flip.returncode != 0:
-                    code = 20 + flip.returncode
+                    code = _post_consume_exit(flip.returncode)
                     print(
                         f"WARNING: epoch-flip.sh exited {flip.returncode} (gate exit {code}); cutover_seq={seq} "
                         "has been consumed (non-replayable). Inspect r2/r0 r4-edge policies before issuing a new seq.",

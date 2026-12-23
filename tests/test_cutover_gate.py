@@ -929,7 +929,10 @@ if "exec" in a:
 if "patch" in a:
     with open(a[a.index("--patch-file") + 1]) as fh:
         ops = json.load(fh)
-    obj = {"spec": st["cnp"][ns + "/" + a[a.index("cnp") + 1]]}
+    key = ns + "/" + a[a.index("cnp") + 1]
+    if [key, ops[-1]["value"]] in st.get("fail_patches", []):
+        sys.stderr.write("error: injected patch failure\n"); sys.exit(1)
+    obj = {"spec": st["cnp"][key]}
     for op in ops:
         parts = op["path"].strip("/").split("/")
         cur = obj
@@ -957,7 +960,8 @@ if "get" in a:
             sys.stdout.write("True\n")
         sys.exit(0)
     if kind == "ccnp":
-        out({"items": st["ccnp"]})
+        late = [{"metadata": {"name": "late"}}] if st.get("late_ccnp") and st["rev"] > st["rev0"] else []
+        out({"items": st["ccnp"] + late})
     if kind == "cnp":
         out(items("cnp", ns))
     if kind == "networkpolicy":

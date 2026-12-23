@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.1.0)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.3.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -8,7 +8,8 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - Pure hedged **`ML-DSA-87`** (FIPS 204 algorithm via `liboqs 0.16.0` + `liboqs-python==0.16.*`; `liboqs` is not a FIPS 140-3 validated cryptographic module) with **`SHA-384`** manifest, artifact, and public-key pinning (rejects duplicate public-key hashes across approvers).
   - Strictly monotonic `cutover_seq`, 15-minute `expires_at` TTL, unconditional `degraded_or_look: []` enforcement, `target_epoch` binding to signed manifests, duplicate-key-rejecting YAML loader, and `allow_nan=False`.
   - Holds exclusive `fcntl.flock` over a private `0700` TOCTOU-free manifest snapshot across `snapshot -> verify -> validate (--require-cluster under --execute) -> seq-consume -> epoch-flip`.
-  - Disjoint post-consumption exit codes (`20 + flip.returncode`) so flip failures after sequence consumption never collide with `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
+  - Disjoint post-consumption exit codes (`20 + flip exit`, capped at 255, signals as `128 + N`) so flip failures after sequence consumption never collide with `0`, `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
+  - Every input is read through `O_NOFOLLOW` and must be a regular file.
 - **Strict Allowlist Validator (`scripts/validate-cnp.sh`):**
   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirectories, and non-regular files).
   - Strict YAML loader (rejects duplicate mapping keys and content on `---` separator lines), top-level key allowlist (blocks `specs:` plural), pinned `apiVersion` and `metadata` keys per kind, and unique `(kind, namespace, name)` identity.
@@ -17,17 +18,56 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - `--require-cluster` fails closed if `kubectl apply --dry-run=server` cannot reach a cluster.
 - **Live Drift Check & Atomic Epoch Flip (`scripts/epoch-flip.sh`):**
   - Full-cluster live-vs-disk drift check across all 5 ring namespaces: `CiliumNetworkPolicy` specs, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `Namespace` `ring` labels, and `ValidatingAdmissionPolicy` / `Binding`.
-  - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure (exits `6` if rollback fails).
+  - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure.
+  - The exit code says which epoch is live:
+
+    | flip | gate | R0/R2 epochs |
+    |---|---|---|
+    | `0` | `0` | both on the new epoch |
+    | `1`-`5` | `21`-`25` | unchanged (never patched, or rolled back) |
+    | `6` | `26` | **indeterminate**: rollback failed, R0 and R2 may differ |
+    | `7` | `27` | both on the new epoch, but a `CiliumClusterwideNetworkPolicy` appeared during the flip (or could not be ruled out) |
+    | killed by signal `N` | `148 + N` | **indeterminate** |
+
+## Formal Model (`formal/`)
+
+A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-flip.sh`, using only Lean's `Init` library. Main results:
+
+| Theorem | Statement |
+|---|---|
+| `admits_iff` | exactly which pods the admission guard admits |
+| `edge_iff` | the eight permitted ring-to-ring edges; every other pair is blocked |
+| `r4_r1_airgap` | R4 never reaches R1 directly, whatever epochs are live, so also mid-flip and after a failed rollback |
+| `r2_cuts_r1` | every multi-hop path into R1 goes through R2 |
+| `flip_revokes_old_epoch` | a completed flip cuts off every R4 pod that had access before |
+| `accepts_quorum` | acceptance needs two valid, pinned signatures by distinct approvers with distinct keys |
+| `replay_impossible` | once a flip is attempted, that `cutover_seq` and all lower ones are rejected for good |
+| `exit_code_determines_epochs` | the table above, except the signal row, which is not modelled |
+| `run_coherent` | R0 and R2 stay on the same epoch unless some run exited `26` |
+
+`formal/verify_lean.sh` scans the source, audits the axioms of everything in the compiled environment, and has six independent kernels re-check the theorems (`lake check --paranoid`). It needs `bubblewrap`.
+
+`tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation`, and transitions against `cutover_gate.py` driving `epoch-flip.sh` through each of its failure paths.
+
+```bash
+export PATH="$(bash formal/install_lean.sh)/bin:$PATH"
+bash formal/verify_lean.sh          # --full also re-checks all of Lean's Init
+pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
+```
+
+`notebooks/ring_cutover_formal.ipynb` runs all of this in Colab.
 
 ## Verification (`[run]` in CI)
 
-- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py` (**124 passed, 0 skipped**), including 10 offline `epoch-flip.sh` tests against a fake `kubectl` and `pq-verify` ACVP reference checks (1566/1566).
+- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including offline `epoch-flip.sh` tests against a fake `kubectl` and `pq-verify` ACVP reference checks (1566/1566).
 - **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, `ValidatingAdmissionPolicy` deny-message probes, live datapath/DNS/air-gap checks, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, and live replay rejection.
 
 ## Honest Limits
 
+- The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. ML-DSA-87, SHA-384, Cilium's datapath and a flip killed part-way are outside the model.
+- The admission guard rejects host namespaces, `hostPath` and `privileged`, but not added Linux capabilities (e.g. `SYS_ADMIN`), `hostPort`, or a service-account token mounted through an explicit `projected` volume.
 - Attestation signatures bind the `manifests/` directory and `[run]` artifacts, not the repository scripts (`validate-cnp.sh`, `epoch-flip.sh`) themselves.
-- `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository; for out-of-band verification, pin a release commit or tag (`v12.1.0`).
+- `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository; for out-of-band verification, pin a release commit or tag (`v12.3.0`).
 - Live drift check and JSON-patch are atomic per policy object, not across the full cluster inventory.
 
 ## Verify Bundle Integrity
