@@ -4,8 +4,8 @@
 # Flips the remaining [LOOK] items to [run]:
 #   1. kubectl apply --dry-run=server against real Cilium CRDs
 #   2. Pod Security levels baseline (R0) and restricted (R1-R4) and, each on its own, the policies of the admission
-#      guard (spoofing, tokens, hostPort, capabilities, token Secrets) in all 5 rings
-#   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed, OLD_EPOCH / R4->R1 / unlabeled / external DNS dropped)
+#      guard (spoofing, tokens, node access, hostPort, capabilities, token Secrets) in all 5 rings
+#   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed, OLD_EPOCH / R4->R1 / unlabeled / external DNS / internet dropped)
 #   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion
 set -euo pipefail
 
@@ -120,6 +120,10 @@ RINGS="r0-identity r1-store-ot r2-inventory r3-pii r4-edge"
 AUTOMOUNT='.spec.automountServiceAccountToken = true'
 PROJECT='.spec.volumes += [{"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]'
 TOKEN_SECRET=kubernetes.io/service-account-token
+PRIVILEGED='.spec.containers[1].securityContext = {"privileged": true}'
+NODE_FILES='.spec.volumes += [{"name": "node", "hostPath": {"path": "/"}}]'
+# Like the pod with which ARTEX-Harvester took over a node (see the README), and with a token of its own.
+ARTEX="$PRIVILEGED | $NODE_FILES | $AUTOMOUNT"
 # A pod as many are written: fields left out or empty, and a harmless capability.
 PLAIN='del(.spec.securityContext) | .spec.containers[0].securityContext.capabilities.add = ["CHOWN"]
   | .spec.initContainers += [{"name": "a", "image": "x"}, {"name": "b", "image": "x", "securityContext": {}}]
@@ -136,6 +140,7 @@ for ring in $RINGS; do
   for cap in SYS_MODULE BPF; do
     expect_refused "violates PodSecurity \"$level:latest\"" pod "$ring" "$(adds "$cap")"
   done
+  expect_refused "violates PodSecurity \"$level:latest\"" pod "$ring" "$ARTEX"
   for field in '.spec.securityContext.runAsNonRoot' '.spec.securityContext.seccompProfile' \
       '.spec.containers[1].securityContext.allowPrivilegeEscalation' '.spec.containers[1].securityContext.capabilities'; do
     if [ "$level" = baseline ]; then
@@ -282,6 +287,15 @@ for ring in $RINGS; do
 done
 echo "  OK: ValidatingAdmissionPolicy denied hostPort and dangerous capabilities in all 5 rings."
 
+# The guard has to refuse the whole pod, and every way to the node by itself.
+for ring in $RINGS; do
+  for change in "$ARTEX" "$PRIVILEGED" "$NODE_FILES" '.spec.hostPID = true' '.spec.hostIPC = true' \
+      '.spec.initContainers[0].securityContext = {"privileged": true}'; do
+    expect_refused ring-label-integrity-guard pod "$ring" "$change"
+  done
+done
+echo "  OK: ValidatingAdmissionPolicy denied the pod of ARTEX-Harvester, and each of its settings alone, in all 5 rings."
+
 # R0 needs a token to reach the API server, whether Kubernetes mounts it (as a projected volume) or the pod does.
 expect_admitted pod r0-identity "$AUTOMOUNT"
 expect_admitted pod r0-identity "$PROJECT"
@@ -389,6 +403,17 @@ if kubectl -n ring4-edge exec r4-new -- nslookup example.com >/dev/null 2>&1; th
   echo "FAIL: external DNS lookup succeeded (L7 DNS exfiltration lock failed)!" >&2; exit 1
 fi
 echo "  OK: pre-flip canary + OT air-gap + default-deny + L7 DNS lock verified."
+
+# Nor do the rings reach an address on the internet. A pod outside them does, so the address answers.
+kubectl run outside --image=busybox:1.36 --restart=Never -- sleep 600
+kubectl wait --for=condition=Ready pod/outside --timeout=90s
+wait_tcp_allow default outside 1.1.1.1 443
+for source in "ring1-store-ot r1-ot" "ring2-inventory r2-svc" "ring4-edge r4-new"; do
+  read -r ns name <<<"$source"
+  got=$(kubectl -n "$ns" exec "$name" -- sh -c 'nc -zv -w 3 1.1.1.1 443 2>/dev/null && echo open || echo closed')
+  [ "$got" = closed ] || { echo "FAIL: $ns/$name reached the internet!" >&2; exit 1; }
+done
+echo "  OK: pods in R1, R2 and R4 cannot reach the internet, a pod outside the rings can."
 
 # What the runtime left them: nothing, or for r2-svc the NET_BIND_SERVICE it asks for (bit 10).
 for expected in "ring1-store-ot r1-ot 0000000000000000" "ring2-inventory r2-svc 0000000000000400" \

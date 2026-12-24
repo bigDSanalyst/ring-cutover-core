@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.4.0)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.4.1)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -71,9 +71,11 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, live datapath/DNS/air-gap checks, the capabilities that the runtime leaves to the canary pods, a flip refused because the Pod Security labels are missing, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, live replay rejection, and a flip that reports a policy added meanwhile.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026"), live datapath/DNS/internet/air-gap checks, the capabilities that the runtime leaves to the canary pods, a flip refused because the Pod Security labels are missing, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, live replay rejection, and a flip that reports a policy added meanwhile.
 
 ## Upgrade from v12.3.0
+
+From v12.4.0, there is nothing to do: v12.4.1 changes only this README and the tests, and accepts the same records.
 
 1. In R1-R4, every pod now needs the settings below, or Kubernetes refuses it the next time it is created. It also refuses some types of volumes there, such as `nfs`. Change the workloads first. The next section shows how to find running pods that lack something; a `CronJob` or a workload scaled to zero has no pod to find.
 
@@ -118,8 +120,21 @@ done
 
 None of them changes anything. Whether to delete the pods, to drain their nodes or to accept the risk is up to the operator. A deleted pod of a `Job` stops, but stays listed as `Terminating` if it breaks `ring-label-integrity-guard`: Kubernetes has to update the pod to release it, and the guard refuses that.
 
+## Threats of 2026
+
+What this bundle does against five attacks and CVEs of this year. As of 24 December 2026.
+
+| Threat | Covered | Why |
+|---|---|---|
+| **ARTEX-Harvester** (October and November). With a stolen service account token, the attackers started a privileged pod that had all files of its node. It collected the tokens of the other pods there, and one of them led to cluster admin rights ([Wiz](https://www.wiz.io/blog/agentic-attacks-artex-offensive-ai-frameworks)). | partly | Kubernetes gives pods in R1-R4 no token that could be stolen, and no ring admits such a pod, whoever creates it. The live test tries it. Outside the five ring namespaces, nothing here refuses it. Nor does anything here check where an image comes from. |
+| **Woolworths** (December). Customer data was stolen ([ABC News](https://www.abc.net.au/news/2026-12-07/woolworths-hack-customer-data-on-dark-web/107468870)). | unknown | It is not public how the attackers got in. Pods in the rings cannot open connections to the internet or look up outside names; the live test tries both. But R4 answers requests from the internet, and whoever controls a pod there can put into the answers what that pod can reach. |
+| **CVE-2026-134857** (OpenShift AI). A logged-in user can have the `trustyai-service-operator` start a pod in any namespace, with volumes and containers of their choice, and become cluster admin that way ([CVE record](https://www.cve.org/CVERecord?id=CVE-2026-134857)). | no | This operator is not part of the bundle, and nothing here limits the rights of an operator. The guard also checks the pods that operators start in a ring, but not which `Secrets` they mount. |
+| **CVE-2026-154656** (OpenTelemetry Operator). An annotation on a pod is enough to have the settings of a collector in another namespace copied into it, including any passwords in them ([CVE record](https://www.cve.org/CVERecord?id=CVE-2026-154656)). | no | This operator is not part of the bundle, and the guard does not look at annotations. |
+| **CVE-2026-33726** (Cilium before 1.17.14, 1.18.8 and 1.19.2). Ingress policies do not apply to traffic to L7 services on the same node if per-endpoint routing is on and BPF host routing is off ([advisory](https://github.com/cilium/cilium/security/advisories/GHSA-hxv8-4j4r-cqgv)). | not affected | The live test uses Cilium 1.20.3, which has the fix, and the manifests define no L7 services. But nothing here checks which version of Cilium a cluster runs. The live test could not notice the flaw either: per-endpoint routing is off in its `kind` cluster, as usual in tunnel mode. |
+
 ## Honest Limits
 
+- The guard, the Pod Security levels and the network policies cover the five ring namespaces, not the rest of the cluster. A privileged pod in another namespace can read the files of all pods on its node, also those of the rings.
 - The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
 - R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
 - R1-R4 are on `restricted`. It still allows the capability `NET_BIND_SERVICE` and, from Kubernetes 1.35 on, containers that run as root if their pod has a user namespace of its own (`hostUsers: false`).
@@ -135,7 +150,7 @@ None of them changes anything. Whether to delete the pods, to drain their nodes 
 ```bash
 # Is this the SHA384SUMS that was published with the release? (Use gh 2.93.0 or later: older versions leak your GitHub
 # token, CVE-2026-48501.)
-gh release verify-asset v12.4.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+gh release verify-asset v12.4.1 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 # Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```
