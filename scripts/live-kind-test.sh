@@ -188,6 +188,7 @@ metadata: { name: probe, namespace: ring${ring#r}, labels: { ring: $ring$epoch }
 spec:
   automountServiceAccountToken: $2
   volumes: [{ name: empty, projected: {} }${3:+, $3}]
+  initContainers: [{ name: init, image: busybox:1.36 }]
   containers:
     - { name: plain, image: busybox:1.36, securityContext: {} }
     - { name: harmless, image: busybox:1.36, ports: [{ containerPort: 81, hostPort: 0 }], securityContext: { capabilities: { add: [CHOWN], drop: [ALL] } } }
@@ -305,7 +306,9 @@ if [ -n "$R2_POD" ]; then
     fi
     grep -q "ring-label-integrity-guard" /tmp/ephem.out || { echo "FAIL: ephemeralContainer rejected without VAP deny message:" >&2; cat /tmp/ephem.out >&2; exit 1; }
   done
-  echo "  OK: ValidatingAdmissionPolicy denied privileged and NET_ADMIN pods/ephemeralcontainers."
+  kubectl -n ring2-inventory debug "pod/$R2_POD" --image=busybox:1.36 --profile=baseline --attach=false -- sleep 60 \
+    >/tmp/ephem.out 2>&1 || { echo "FAIL: refused a harmless ephemeralContainer:" >&2; cat /tmp/ephem.out >&2; exit 1; }
+  echo "  OK: ValidatingAdmissionPolicy denied privileged and NET_ADMIN pods/ephemeralcontainers, admitted a harmless one."
 fi
 
 echo "[7/7] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
