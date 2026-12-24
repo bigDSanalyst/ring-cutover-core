@@ -7,6 +7,8 @@ import pytest, yaml
 REPO = Path(__file__).resolve().parents[1]
 GATE = REPO / "scripts" / "cutover_gate.py"
 MANIFESTS = REPO / "manifests"
+RINGS = ["r0-identity", "r1-store-ot", "r2-inventory", "r3-pii", "r4-edge"]
+ENFORCE = "pod-security.kubernetes.io/enforce"
 
 _spec = importlib.util.spec_from_file_location("cutover_gate", GATE)
 gate = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(gate)
@@ -629,13 +631,6 @@ def test_mutant_vap_trivial_true_expression_blocked(tmp_path):
     assert "CEL expressions" in r.stderr
 
 @needs_yq
-def test_mutant_namespace_missing_ring_label_blocked(tmp_path):
-    r = _mutant(tmp_path, "namespaces.yaml",
-        "metadata: { name: ring3-pii,       labels: { ring: r3-pii } }",
-        "metadata: { name: ring3-pii }")
-    assert r.returncode != 0
-
-@needs_yq
 def test_mutant_world_ipv4_entity_blocked(tmp_path):
     r = _mutant(tmp_path, "r1-store-ot.yaml",
         "    - fromEndpoints:",
@@ -896,10 +891,15 @@ def test_mutant_duplicate_yaml_key_in_manifest_blocked(tmp_path):
     assert "duplicate key" in r.stderr
 
 @needs_yq
-def test_mutant_namespace_extra_label_blocked(tmp_path):
-    r = _mutant(tmp_path, "namespaces.yaml",
-        "metadata: { name: ring4-edge,      labels: { ring: r4-edge } }",
-        "metadata: { name: ring4-edge,      labels: { ring: r4-edge, pod-security.kubernetes.io/enforce: privileged } }")
+@pytest.mark.parametrize("old, new", [
+    ("ring: r3-pii, ", ""),
+    *[(f"{ring}, {ENFORCE}: baseline", ring) for ring in RINGS],
+    (f"{ENFORCE}: baseline", f"{ENFORCE}: privileged"),
+    (f"{ENFORCE}: baseline", f"{ENFORCE}: baseline, {ENFORCE}-version: v1.18"),
+    (f"{ENFORCE}: baseline", f"{ENFORCE}: baseline, team: x"),
+])
+def test_mutant_namespace_labels_blocked(tmp_path, old, new):
+    r = _mutant(tmp_path, "namespaces.yaml", old, new)
     assert r.returncode != 0
     assert "labels must be exact" in r.stderr
 
@@ -944,9 +944,7 @@ def test_mutant_inline_separator_document_blocked(tmp_path):
 
 @needs_yq
 def test_mutant_namespace_annotations_blocked(tmp_path):
-    r = _mutant(tmp_path, "namespaces.yaml",
-        "metadata: { name: ring4-edge,      labels: { ring: r4-edge } }",
-        "metadata: { name: ring4-edge,      labels: { ring: r4-edge }, annotations: { x: y } }")
+    r = _mutant(tmp_path, "namespaces.yaml", "baseline } }", "baseline }, annotations: { x: y } }")
     assert r.returncode != 0
     assert "metadata keys" in r.stderr
 
@@ -1059,7 +1057,7 @@ R4_KEYS = ("ring0-identity/r0-allow-r4-edge", "ring2-inventory/r2-allow-r4-edge"
 
 def _fake_cluster(old_epoch="t"):
     """Live state = repo manifests with the R4 ingress epoch still at old_epoch, plus modelled API-server defaults."""
-    cnp, netpol, vap, vapb = {}, {}, None, None
+    cnp, netpol, ns_labels, vap, vapb = {}, {}, {}, None, None
     for p in sorted(MANIFESTS.glob("*.yaml")):
         for doc in yaml.safe_load_all(p.read_text()):
             if not isinstance(doc, dict):
@@ -1069,6 +1067,8 @@ def _fake_cluster(old_epoch="t"):
                 cnp[meta["namespace"] + "/" + meta["name"]] = doc["spec"]
             elif kind == "NetworkPolicy":
                 netpol[meta["namespace"] + "/" + meta["name"]] = doc["spec"]
+            elif kind == "Namespace":
+                ns_labels[meta["name"]] = {**meta["labels"], "kubernetes.io/metadata.name": meta["name"]}
             elif kind == "ValidatingAdmissionPolicy":
                 vap = doc["spec"]
             elif kind == "ValidatingAdmissionPolicyBinding":
@@ -1078,11 +1078,9 @@ def _fake_cluster(old_epoch="t"):
     vap["matchConstraints"].update({"matchPolicy": "Equivalent", "namespaceSelector": {}, "objectSelector": {}})
     vap["matchConstraints"]["resourceRules"][0]["scope"] = "*"
     vapb["matchResources"].update({"matchPolicy": "Equivalent", "objectSelector": {}})
-    rings = {"ring0-identity": "r0-identity", "ring1-store-ot": "r1-store-ot", "ring2-inventory": "r2-inventory",
-             "ring3-pii": "r3-pii", "ring4-edge": "r4-edge"}
     return {
         "cnp": cnp, "cnp0": copy.deepcopy(cnp), "netpol": netpol, "vap": vap, "vapb": vapb, "ccnp": [],
-        "ns_labels": {ns: {"ring": r, "kubernetes.io/metadata.name": ns} for ns, r in rings.items()},
+        "ns_labels": ns_labels,
         "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10,
     }
 
@@ -1143,11 +1141,23 @@ def test_flip_rogue_networkpolicy_blocked(tmp_path):
     assert "not a pure default-deny" in r.stderr
     assert _live_epochs(after) == ["t", "t"]
 
-def test_flip_namespace_ring_label_stripped_blocked(tmp_path):
-    st = _fake_cluster(); del st["ns_labels"]["ring4-edge"]["ring"]
+@pytest.mark.parametrize("ring, label, value", [
+    ("r4-edge", "ring", None),
+    *[(ring, ENFORCE, None) for ring in RINGS],
+    ("r2-inventory", ENFORCE, "privileged"),
+    ("r2-inventory", ENFORCE + "-version", "v1.18"),
+])
+def test_flip_namespace_label_drift_blocked(tmp_path, ring, label, value):
+    ns = "ring" + ring[1:]
+    st = _fake_cluster(); labels = st["ns_labels"][ns]
+    if value is None:
+        del labels[label]
+    else:
+        labels[label] = value
     r, after = _run_flip(tmp_path, st)
     assert r.returncode == 4
-    assert "admission guard would not bind" in r.stderr
+    assert f"live Namespace {ns} labels drifted" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
 
 def test_flip_binding_audit_only_blocked(tmp_path):
     st = _fake_cluster(); st["vapb"]["validationActions"] = ["Audit"]
