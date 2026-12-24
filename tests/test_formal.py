@@ -26,7 +26,8 @@ import pytest
 import yaml
 from celpy.adapter import json_to_cel
 
-from test_cutover_gate import MANIFESTS, R4_KEYS, REPO, _fake_cluster, _install_fake_kubectl, _live_epochs, gate
+from test_cutover_gate import (
+    MANIFESTS, R4_KEYS, REPO, SCRIPTS, _fake_cluster, _install_fake_kubectl, _live_epochs, gate)
 
 EVALUATOR = REPO / "formal/.lake/build/bin/ring_cutover_check"
 RING_OF_NS = {
@@ -89,6 +90,7 @@ def test_edge_tables_match_manifests(direction, peers):
 
 # ---------- Admission ----------
 
+POD_GUARD, CAPABILITY_GUARD = "ring-label-integrity-guard", "ring-capability-guard"
 GROUPS = ("containers", "initContainers", "ephemeralContainers")
 # Everything the guard looks for in the spec of a pod.
 FAULTS = ("projectedToken", "hostNetwork", "hostPID", "hostIPC", "hostPath",
@@ -106,6 +108,8 @@ ADMITTED_CAPS = (*"""CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGI
 BLOCKED_CAPS = sorted({prefix + name for cap in ("ALL", "SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE")
                        for name in (cap, cap.lower(), cap.title(), cap.replace("S", "\u017f"), cap.replace("I", "\u0131"))
                        for prefix in ("", "CAP_", "cap_")} | {"SYS_ADMIN ", "SYS-ADMIN", "CHOWN1"})
+# The capability guard looks for "ALL" here, in capitals.
+DROPS = ([], ["ALL"], ["KILL", "ALL"], ["all"], ["CAP_ALL"], ["KILL"])
 
 
 def mix(rng, harmless, *faults):
@@ -126,7 +130,7 @@ def container_object(rng, fault=None, cap=None):
             (context, "privileged", privileged, privileged),
             (context, "capabilities", capabilities, caps),
             (capabilities, "add", mix(rng, ADMITTED_CAPS, *caps), caps),
-            (capabilities, "drop", ["ALL"], False)):
+            (capabilities, "drop", rng.choice(DROPS), False)):
         if needed or rng.random() < 0.5:
             parent[key] = value
     return container
@@ -163,8 +167,9 @@ def admit_query(pod):
     def row(container):
         context = container.get("securityContext", {})
         host_port = any(p.get("hostPort", 0) for p in container.get("ports", []))
-        caps = context.get("capabilities", {}).get("add", [])
-        return f"{bits(context.get('privileged', False))}:{bits(host_port)}:{'+'.join(caps) or '-'}"
+        caps = context.get("capabilities", {})
+        added, dropped = ("+".join(caps.get(key, [])) or "-" for key in ("add", "drop"))
+        return f"{bits(context.get('privileged', False))}:{bits(host_port)}:{added}:{dropped}"
 
     return ["ADMIT", pod["metadata"]["namespace"], labels.get("ring", "-"), labels.get("epoch", "-"),
             {None: "-", True: "1", False: "0"}[spec.get("automountServiceAccountToken")],
@@ -176,16 +181,18 @@ def admit_query(pod):
 
 @pytest.fixture(scope="module")
 def cel_admits():
-    """Evaluates the CEL shipped in the manifest. An evaluation error denies (failurePolicy: Fail)."""
-    [vap] = manifest_docs("ValidatingAdmissionPolicy")
-    assert vap["spec"]["failurePolicy"] == "Fail"
-    env = celpy.Environment()
-    programs = [env.program(env.compile(v["expression"])) for v in vap["spec"]["validations"]]
+    """Evaluates the CEL shipped in the manifest, per policy. An evaluation error denies (failurePolicy: Fail)."""
+    env, programs = celpy.Environment(), {}
+    for vap in manifest_docs("ValidatingAdmissionPolicy"):
+        assert vap["spec"]["failurePolicy"] == "Fail"
+        programs[vap["metadata"]["name"]] = [
+            env.program(env.compile(v["expression"])) for v in vap["spec"]["validations"]]
 
-    def admits(pod):
-        activation = {"object": json_to_cel(pod)}
+    def admits(policy, new, old=None):
+        activation = {"object": json_to_cel(new), "oldObject": json_to_cel(old),
+                      "request": json_to_cel({"operation": "UPDATE" if old else "CREATE"})}
         try:
-            return all(bool(p.evaluate(activation)) for p in programs)
+            return all(bool(p.evaluate(activation)) for p in programs[policy])
         except celpy.CELEvalError:
             return False
     return admits
@@ -204,11 +211,12 @@ def test_admission_model_matches_real_cel(cel_admits):
     pods += [pod_object(rng, ns, ring, valid_epoch(ring), faults=faults) for ns, ring in RING_OF_NS.items()
              for n in range(3) for faults in itertools.combinations(FAULTS, n)]
     model = lean([admit_query(pod) for pod in pods])
-    for pod, verdict in zip(pods, model, strict=True):
-        assert (verdict == "true") == cel_admits(pod), pod
-    # First sweep: R0 with any token setting, three inner rings, R4 with either epoch.
+    for pod, verdicts in zip(pods, model, strict=True):
+        for policy, verdict in zip((POD_GUARD, CAPABILITY_GUARD), verdicts.split(), strict=True):
+            assert (verdict == "true") == cel_admits(policy, pod), (policy, pod)
+    # What the pod guard admits. First sweep: R0 with any token setting, three inner rings, R4 with either epoch.
     # Second sweep: each ring without a fault, and R0 with a projected token.
-    assert model.count("true") == (3 + 3 + 2) + (5 + 1)
+    assert sum(verdicts.startswith("true ") for verdicts in model) == (3 + 3 + 2) + (5 + 1)
 
 
 @pytest.mark.parametrize("group", GROUPS)
@@ -217,8 +225,43 @@ def test_capabilities_are_blocked_in_any_spelling(cel_admits, group):
     for names, admitted in ((BLOCKED_CAPS, False), (ADMITTED_CAPS, True)):
         pods = [pod_object(rng, ns, ring, valid_epoch(ring), faults=[(group, "capability")], cap=name)
                 for name in names for ns, ring in [rng.choice(list(RING_OF_NS.items()))]]
-        for name, pod, verdict in zip(names, pods, lean([admit_query(pod) for pod in pods]), strict=True):
-            assert (verdict == "true", cel_admits(pod)) == (admitted, admitted), name
+        for name, pod, verdicts in zip(names, pods, lean([admit_query(pod) for pod in pods]), strict=True):
+            assert (verdicts.startswith("true "), cel_admits(POD_GUARD, pod)) == (admitted, admitted), name
+
+
+def test_capability_guard_model_matches_real_cel(cel_admits):
+    """Every mix of dropped and added capabilities, on one container of a pod whose other containers, if any, are fine."""
+    adds = ([], ["NET_BIND_SERVICE"], ["net_bind_service"], ["CAP_NET_BIND_SERVICE"], ["NET_BIND_SERVICE", "CHOWN"], ["ALL"])
+    capabilities = [{k: v for k, v in (("drop", drop), ("add", add)) if v is not None}
+                    for drop in (None, *DROPS) for add in (None, *adds)]
+    containers = [{}, {"securityContext": {}}, *({"securityContext": {"capabilities": c}} for c in capabilities)]
+    fine = {"securityContext": {"capabilities": {"drop": ["ALL"]}}}
+    pods = [{"metadata": {"name": "x", "namespace": ns}, "spec": {g: [fine, *[container] * (g == group)] for g in present}}
+            for ns in RING_OF_NS for group in GROUPS for present in (GROUPS, {"containers", group}) for container in containers]
+    model = [verdicts.split()[1] for verdicts in lean([admit_query(pod) for pod in pods])]
+    for pod, verdict in zip(pods, model, strict=True):
+        assert (verdict == "true") == cel_admits(CAPABILITY_GUARD, pod), pod
+    # Outside R0: two ways to drop ALL, and three to add nothing else than NET_BIND_SERVICE.
+    assert model.count("true") == len(GROUPS) * 2 * (len(containers) + 4 * 2 * 3)
+
+
+def secret_object(ns, secret_type, account):
+    annotations = {} if account is None else {"kubernetes.io/service-account.name": account}
+    return {"metadata": {"name": "s", "namespace": ns, "annotations": annotations}, "type": secret_type}
+
+
+def test_secret_model_matches_real_cel(cel_admits):
+    """Every new Secret and every update. Kubernetes itself refuses a token Secret without an account."""
+    token = "kubernetes.io/service-account-token"
+    others = ("Opaque", "kubernetes.io/dockercfg", "", token + " ", token.upper())
+    cases = [*itertools.product(RING_OF_NS, (token,), "ab", (False, *"ab")),
+             *itertools.product(RING_OF_NS, others, (None, *"ab"), (False, None, *"ab"))]
+    model = lean([["SECRET", ns, kind, account or "", "-" if old is False else old or ""] for ns, kind, account, old in cases])
+    for (ns, kind, account, old), verdict in zip(cases, model, strict=True):
+        before = None if old is False else secret_object(ns, kind, old)
+        assert (verdict == "true") == cel_admits("ring-secret-guard", secret_object(ns, kind, account), before), (ns, kind, account, old)
+    # Refused: in each of the four rings, two new token Secrets and two that change their account.
+    assert model.count("false") == 4 * (2 + 2)
 
 
 # ---------- Gate acceptance ----------
@@ -246,6 +289,7 @@ def site(tmp_path):
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts/a.txt").write_bytes(ARTIFACT)
     (tmp_path / "pubkeys").mkdir()
+    shutil.copytree(SCRIPTS, tmp_path / "scripts")
     for epochs in EPOCH_PAIRS:
         shutil.copytree(MANIFESTS, tmp_path / "+".join(epochs))
         for name, epoch in zip(("r0-identity.yaml", "r2-inventory.yaml"), epochs, strict=True):
@@ -261,7 +305,7 @@ def clean_case():
         "pubkeys": {"alice": "ka", "bob": "kb", "carol": "kc"},
         "record": {
             "ring": "R2-inventory", "target_epoch": "t-plus-1", "cutover_seq": 5, "ttl_seconds": 600,
-            "hash_ok": True, "degraded_or_look": [],
+            "manifests_ok": True, "scripts_ok": True, "degraded_or_look": [],
             "checks": [{"id": "c0", "tag": "[run]", "status": "PASS", "artifact_ok": True}],
             "sigs": [("alice", True), ("bob", True)],
         },
@@ -287,7 +331,8 @@ def single_changes():
         ("record", "target_epoch"): (*EPOCHS, "t-plus-2"),
         ("record", "cutover_seq"): (-1, 0, 1, 3, 4, 5, 6, 2**70),
         ("record", "ttl_seconds"): (-1, 0, 1, 899, 900, 901, 3600, 3601),
-        ("record", "hash_ok"): (False,),
+        ("record", "manifests_ok"): (False,),
+        ("record", "scripts_ok"): (False,),
         ("record", "degraded_or_look"): (["lag"],),
         ("record", "checks"): ([],),
         ("record", "sigs"): ([], [("alice", True)]),
@@ -310,7 +355,7 @@ def single_changes():
 
 def gate_accepts(site, case):
     """Write the case to disk and run the real verify_attestation on it."""
-    rec, man = case["record"], site / "+".join(case["manifests"])
+    rec, man, scripts = case["record"], site / "+".join(case["manifests"]), site / "scripts"
     for f in (site / "pubkeys").iterdir():
         f.unlink()
     for who, key in case["pubkeys"].items():
@@ -321,7 +366,8 @@ def gate_accepts(site, case):
     (site / "record.yaml").write_text(yaml.safe_dump({
         "ring": rec["ring"], "target_epoch": rec["target_epoch"], "cutover_seq": rec["cutover_seq"],
         "expires_at": (NOW + timedelta(seconds=rec["ttl_seconds"])).isoformat(),
-        "manifests_sha384": gate.manifests_sha384(man) if rec["hash_ok"] else "0" * 96,
+        "manifests_sha384": gate.manifests_sha384(man) if rec["manifests_ok"] else "0" * 96,
+        "scripts_sha384": gate.scripts_sha384(scripts) | ({} if rec["scripts_ok"] else {"epoch-flip.sh": "0" * 96}),
         "degraded_or_look": rec["degraded_or_look"],
         "checks": [{"id": c["id"], "tag": c["tag"], "status": c["status"], "artifact_file": "a.txt",
                     "artifact_sha384": good if c["artifact_ok"] else "0" * 96} for c in rec["checks"]],
@@ -332,14 +378,14 @@ def gate_accepts(site, case):
     try:
         gate.verify_attestation(
             site / "record.yaml", site / "artifacts", site / "pubkeys", site / "trusted.json",
-            site / "state.json", man, case["min_quorum"], case["max_ttl"], now_utc=NOW)
+            site / "state.json", man, scripts, case["min_quorum"], case["max_ttl"], now_utc=NOW)
     except ValueError:  # Anything else is a crash, not a verdict, and should fail the test.
         return False
     return True
 
 
 def model_fields(case):
-    """The same case in the evaluator's line format (first 15 fields of STEP)."""
+    """The same case in the evaluator's line format (first 16 fields of STEP)."""
     rec = case["record"]
 
     def rows(items):
@@ -347,8 +393,8 @@ def model_fields(case):
 
     return [
         case["last_seq"], case["min_quorum"], case["max_ttl"], 0, rec["ttl_seconds"],
-        bits(rec["ring"] != "R9-rogue"), rec["target_epoch"], rec["cutover_seq"], bits(rec["hash_ok"]),
-        *case["manifests"], len(rec["degraded_or_look"]),
+        bits(rec["ring"] != "R9-rogue"), rec["target_epoch"], rec["cutover_seq"], bits(rec["manifests_ok"]),
+        bits(rec["scripts_ok"]), *case["manifests"], len(rec["degraded_or_look"]),
         rows(f"{w}:{k}" for w, k in case["trusted"].items()),
         rows(f"{c['id']}:{bits(c['status'] == 'PASS', c['tag'] == '[run]', c['artifact_ok'])}" for c in rec["checks"]),
         # An approver without a public key file is presented as holding a key nobody pinned.
@@ -451,12 +497,13 @@ def test_flip_failure_exit_codes_stay_disjoint():
     assert gate._post_consume_exit(-signal.SIGKILL) == 20 + 128 + 9
 
 
-@pytest.mark.parametrize("name", ["record.yaml", "trusted.json", "state.json", "t-plus-1+t-plus-1/r4-edge.yaml"])
+@pytest.mark.parametrize("name", ["record.yaml", "trusted.json", "state.json", "t-plus-1+t-plus-1/r4-edge.yaml",
+                                  "scripts/epoch-flip.sh"])
 def test_gate_inputs_must_be_regular_files(site, stub_oqs, name):
     case = clean_case()
     assert gate_accepts(site, case)
     args = (site / "record.yaml", site / "artifacts", site / "pubkeys", site / "trusted.json",
-            site / "state.json", site / "t-plus-1+t-plus-1", 2)
+            site / "state.json", site / "t-plus-1+t-plus-1", site / "scripts", 2)
     real = site / "real"
     (site / name).rename(real)
     (site / name).symlink_to(real)

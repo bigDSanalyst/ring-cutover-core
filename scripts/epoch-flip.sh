@@ -24,7 +24,9 @@ READY=$(kubectl -n ring4-edge get pods -l "ring=r4-edge,epoch=$NEW_EPOCH" \
 # With $2 and $3, also write the patches to epoch $2 and back into directory $3.
 drift_check() {
   python3 - "$MANIFESTS_DIR" "$@" <<'PY'
-import copy, json, pathlib, subprocess, sys, yaml
+import sys
+sys.path = [p for p in sys.path if p]  # no imports from the current directory: nobody has signed a yaml.py there
+import copy, json, pathlib, subprocess, yaml
 
 class _StrictLoader(yaml.SafeLoader):
     pass
@@ -100,22 +102,20 @@ def kget(*args):
 def norm(s):
     return " ".join((s or "").split())
 
-RING_FOR_NS = {
-    "ring0-identity": "r0-identity", "ring1-store-ot": "r1-store-ot", "ring2-inventory": "r2-inventory",
-    "ring3-pii": "r3-pii", "ring4-edge": "r4-edge",
-}
-disk_np, disk_vap, disk_vapb = set(), None, None
+disk_np, disk_ns, disk_vaps, disk_vapbs = set(), {}, {}, {}
 for p in sorted(mdir.glob("*.yaml")):
     for doc in _strict_load_all(p.read_text(encoding="utf-8")):
         if not isinstance(doc, dict):
             continue
         if doc.get("kind") == "NetworkPolicy":
             disk_np.add((doc["metadata"]["namespace"], doc["metadata"]["name"]))
+        elif doc.get("kind") == "Namespace":
+            disk_ns[doc["metadata"]["name"]] = doc["metadata"]["labels"]
         elif doc.get("kind") == "ValidatingAdmissionPolicy":
-            disk_vap = doc["spec"]
+            disk_vaps[doc["metadata"]["name"]] = doc["spec"]
         elif doc.get("kind") == "ValidatingAdmissionPolicyBinding":
-            disk_vapb = doc["spec"]
-if disk_vap is None or disk_vapb is None:
+            disk_vapbs[doc["metadata"]["name"]] = doc["spec"]
+if not disk_vaps or not disk_vapbs:
     drift("signed manifests carry no ValidatingAdmissionPolicy/Binding")
 
 live_np = set()
@@ -129,32 +129,32 @@ for ns in RING_NS:
 if live_np != disk_np:
     drift(f"live NetworkPolicy inventory drifted! extra={sorted(live_np - disk_np)}, missing={sorted(disk_np - live_np)}")
 
-for ns, ring in RING_FOR_NS.items():
+for ns in RING_NS:
     labels = (kget("get", "ns", ns).get("metadata") or {}).get("labels") or {}
     # Kubernetes and other tools add labels of their own. Only these decide what is enforced: `ring` binds the guard,
-    # and an old enforce-version would weaken baseline.
+    # and an old enforce-version would weaken the Pod Security level.
     got = {k: v for k, v in labels.items() if k == "ring" or k.startswith("pod-security.kubernetes.io/")}
-    want = {"ring": ring, "pod-security.kubernetes.io/enforce": "baseline"}
-    if got != want:
-        drift(f"live Namespace {ns} labels drifted: got {got}, expected {want}")
+    if got != disk_ns.get(ns):
+        drift(f"live Namespace {ns} labels drifted: got {got}, expected {disk_ns.get(ns)}")
 
-vap = kget("get", "validatingadmissionpolicy", "ring-label-integrity-guard").get("spec") or {}
-mc = vap.get("matchConstraints") or {}
-rr = mc.get("resourceRules") or []
-want_exprs = [norm(v.get("expression")) for v in (disk_vap.get("validations") or [])]
-got_exprs = [norm(v.get("expression")) for v in (vap.get("validations") or [])]
-if (vap.get("failurePolicy") != "Fail" or vap.get("matchConditions") or vap.get("paramKind")
-        or got_exprs != want_exprs or len(rr) != 1 or sorted(rr[0].get("resources") or []) != ["pods", "pods/ephemeralcontainers"]
-        or sorted(rr[0].get("operations") or []) != ["CREATE", "UPDATE"]
-        or mc.get("excludeResourceRules") or mc.get("namespaceSelector") or mc.get("objectSelector")):
-    drift("live ValidatingAdmissionPolicy ring-label-integrity-guard drifted from signed manifests")
+for name, disk in disk_vaps.items():
+    live = kget("get", "validatingadmissionpolicy", name).get("spec") or {}
+    mc = live.get("matchConstraints") or {}
+    want_exprs = [norm(v.get("expression")) for v in disk["validations"]]
+    got_exprs = [norm(v.get("expression")) for v in (live.get("validations") or [])]
+    want_rules = [{**r, "scope": "*"} for r in disk["matchConstraints"]["resourceRules"]]  # "*" is what Kubernetes adds
+    if (live.get("failurePolicy") != "Fail" or live.get("matchConditions") or live.get("paramKind")
+            or got_exprs != want_exprs or mc.get("resourceRules") != want_rules
+            or mc.get("excludeResourceRules") or mc.get("namespaceSelector") or mc.get("objectSelector")):
+        drift(f"live ValidatingAdmissionPolicy {name} drifted from signed manifests")
 
-vapb = kget("get", "validatingadmissionpolicybinding", "ring-label-integrity-guard-binding").get("spec") or {}
-mr = vapb.get("matchResources") or {}
-if (vapb.get("policyName") != "ring-label-integrity-guard" or vapb.get("validationActions") != ["Deny"]
-        or vapb.get("paramRef") or mr.get("resourceRules") or mr.get("excludeResourceRules") or mr.get("objectSelector")
-        or mr.get("namespaceSelector") != disk_vapb["matchResources"]["namespaceSelector"]):
-    drift("live ValidatingAdmissionPolicyBinding ring-label-integrity-guard-binding drifted from signed manifests")
+for name, disk in disk_vapbs.items():
+    live = kget("get", "validatingadmissionpolicybinding", name).get("spec") or {}
+    mr = live.get("matchResources") or {}
+    if (live.get("policyName") != disk["policyName"] or live.get("validationActions") != ["Deny"]
+            or live.get("paramRef") or mr.get("resourceRules") or mr.get("excludeResourceRules") or mr.get("objectSelector")
+            or mr.get("namespaceSelector") != disk["matchResources"]["namespaceSelector"]):
+        drift(f"live ValidatingAdmissionPolicyBinding {name} drifted from signed manifests")
 
 if len(sys.argv) == 3:
     sys.exit()
@@ -204,7 +204,7 @@ apply_patch_file() {
 undo() {
   local ns="$1" name="$2"
   apply_patch_file "$ns" "$name" "$PATCH_TMP/$name.rev.json" || true
-  kubectl -n "$ns" get cnp "$name" -o json | python3 -c '
+  kubectl -n "$ns" get cnp "$name" -o json | python3 -I -c '
 import json, sys
 old_spec = json.load(open(sys.argv[1]))[0]["value"]
 sys.exit(json.load(sys.stdin)["spec"] != old_spec)' "$PATCH_TMP/$name.fwd.json"

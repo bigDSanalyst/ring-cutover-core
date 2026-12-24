@@ -1,21 +1,22 @@
-# baseline is a built-in Pod Security level of Kubernetes. It has no enforce-version here, on purpose: an old one
-# weakens it (v1.18 lets seccomp Unconfined pass), and without one the API server uses its newest rules by default.
+# restricted and baseline are built-in Pod Security levels of Kubernetes. R0 stays on baseline, which lets an identity
+# service run as root. There is no enforce-version here, on purpose: an old one weakens the level (v1.18 lets seccomp
+# Unconfined pass), and without one the API server uses its newest rules by default.
 apiVersion: v1
 kind: Namespace
 metadata: { name: ring0-identity,  labels: { ring: r0-identity, pod-security.kubernetes.io/enforce: baseline } }
 ---
 apiVersion: v1
 kind: Namespace
-metadata: { name: ring1-store-ot,  labels: { ring: r1-store-ot, pod-security.kubernetes.io/enforce: baseline } }
+metadata: { name: ring1-store-ot,  labels: { ring: r1-store-ot, pod-security.kubernetes.io/enforce: restricted } }
 ---
 apiVersion: v1
 kind: Namespace
-metadata: { name: ring2-inventory, labels: { ring: r2-inventory, pod-security.kubernetes.io/enforce: baseline } }
+metadata: { name: ring2-inventory, labels: { ring: r2-inventory, pod-security.kubernetes.io/enforce: restricted } }
 ---
 apiVersion: v1
 kind: Namespace
-metadata: { name: ring3-pii,       labels: { ring: r3-pii, pod-security.kubernetes.io/enforce: baseline } }
+metadata: { name: ring3-pii,       labels: { ring: r3-pii, pod-security.kubernetes.io/enforce: restricted } }
 ---
 apiVersion: v1
 kind: Namespace
-metadata: { name: ring4-edge,      labels: { ring: r4-edge, pod-security.kubernetes.io/enforce: baseline } }
+metadata: { name: ring4-edge,      labels: { ring: r4-edge, pod-security.kubernetes.io/enforce: restricted } }

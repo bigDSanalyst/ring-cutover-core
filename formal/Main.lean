@@ -64,12 +64,13 @@ def showEdge (e : Edge) : String :=
 
 def showEdges (es : List Edge) : String := ",".intercalate (es.map showEdge)
 
-/-- `privileged:hostPort:capabilities`, with the added capabilities joined by `+`. -/
+/-- `privileged:hostPort:added:dropped`, with the names of the capabilities joined by `+`. -/
 def parseContainers (s : String) : Option (List Container) := do
-  (<- parseRows 3 s).mapM fun
-    | [privileged, hostPort, caps] => do
+  let caps (s : String) : List String := if s == "-" then [] else s.splitOn "+"
+  (<- parseRows 4 s).mapM fun
+    | [privileged, hostPort, added, dropped] => do
       some { privileged := (<- parseBool privileged), hostPort := (<- parseBool hostPort),
-             addedCaps := if caps == "-" then [] else caps.splitOn "+" }
+             addedCaps := caps added, droppedCaps := caps dropped }
     | _ => none
 
 def evalAdmit : List String -> Option String
@@ -82,19 +83,27 @@ def evalAdmit : List String -> Option String
       hostNetwork, hostPID, hostIPC, hostPath, containers := (<- parseContainers containers),
       initContainers := (<- parseContainers initContainers),
       ephemeralContainers := (<- parseContainers ephemeralContainers) }
-    some s!"{admits pod}"
+    some s!"{admits pod} {admitsCaps pod}"
   | _ => none
 
-/-- The first 15 fields of `STEP`: environment, stored sequence number and record. -/
+/-- `oldAccount` is absent for a new Secret. -/
+def evalSecret : List String -> Option String
+  | [ring, type, account, oldAccount] => do
+    let secret (account : String) : Secret := { name := "s", type, account }
+    some s!"{admitsSecret (<- parseRing ring) ((parseLabel oldAccount).map secret) (secret account)}"
+  | _ => none
+
+/-- The first 16 fields of `STEP`: environment, stored sequence number and record. -/
 def parseAttempt : List String -> Option (Prod Env (Prod Nat Record))
-  | [lastSeq, minQuorum, maxTtl, now, expires, ringKnown, target, seq, hashOk, manR0, manR2,
-     degraded, trusted, checks, sigs] => do
+  | [lastSeq, minQuorum, maxTtl, now, expires, ringKnown, target, seq, manifestHashOk, scriptsHashOk,
+     manR0, manR2, degraded, trusted, checks, sigs] => do
     let env : Env := {
       now := (<- now.toInt?), minQuorum := (<- minQuorum.toInt?),
       maxTtlMinutes := (<- maxTtl.toInt?), trusted := (<- parseTrusted trusted) }
     let record : Record := {
       ringKnown := (<- parseBool ringKnown), target := parseEpoch target, seq := (<- seq.toInt?),
-      expires := (<- expires.toInt?), manifestHashOk := (<- parseBool hashOk),
+      expires := (<- expires.toInt?), manifestHashOk := (<- parseBool manifestHashOk),
+      scriptsHashOk := (<- parseBool scriptsHashOk),
       manifests := { r0 := (<- parseEpoch manR0), r2 := (<- parseEpoch manR2) },
       degraded := (<- degraded.toNat?), checks := (<- parseChecks checks),
       sigs := (<- parseSigs sigs) }
@@ -106,8 +115,8 @@ def evalAccepts (fields : List String) : Option String := do
   some s!"{accepts env lastSeq record}"
 
 def evalStep (fields : List String) : Option String := do
-  let (env, lastSeq, record) <- parseAttempt (fields.take 15)
-  let [liveR0, liveR2, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 15
+  let (env, lastSeq, record) <- parseAttempt (fields.take 16)
+  let [liveR0, liveR2, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 16
     | none
   let [preflight, barrier, readBack, noPostDrift] <- parseBits conditions | none
   let [patchR2, patchR0, undoR0, undoR2] <- patches.toList.mapM parsePatch | none
@@ -123,6 +132,7 @@ def evalLine (line : String) : Option String :=
   | ["EGRESS"] => some (showEdges egress)
   | ["INGRESS"] => some (showEdges ingress)
   | "ADMIT" :: fields => evalAdmit fields
+  | "SECRET" :: fields => evalSecret fields
   | "ACCEPTS" :: fields => evalAccepts fields
   | "STEP" :: fields => evalStep fields
   | _ => none

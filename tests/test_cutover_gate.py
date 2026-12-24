@@ -7,8 +7,12 @@ import pytest, yaml
 REPO = Path(__file__).resolve().parents[1]
 GATE = REPO / "scripts" / "cutover_gate.py"
 MANIFESTS = REPO / "manifests"
+SCRIPTS = REPO / "scripts"
 RINGS = ["r0-identity", "r1-store-ot", "r2-inventory", "r3-pii", "r4-edge"]
+LEVELS = {ring: "baseline" if ring == "r0-identity" else "restricted" for ring in RINGS}
 ENFORCE = "pod-security.kubernetes.io/enforce"
+POD_GUARD, SECRET_GUARD, CAPABILITY_GUARD = GUARDS = (
+    "ring-label-integrity-guard", "ring-secret-guard", "ring-capability-guard")
 
 _spec = importlib.util.spec_from_file_location("cutover_gate", GATE)
 gate = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(gate)
@@ -34,6 +38,7 @@ def base_record(man_dir: Path):
         "cutover_seq": 1,
         "expires_at": future_utc(10),
         "manifests_sha384": gate.manifests_sha384(man_dir),
+        "scripts_sha384": gate.scripts_sha384(SCRIPTS),
         "degraded_or_look": [],
         "checks": [{
             "id": "cnp-validate", "tag": "[run]", "status": "PASS",
@@ -64,7 +69,7 @@ def run(world, record, min_quorum=2, init_state=False, max_ttl=15):
     tmp, man = world
     return gate.verify_attestation(
         write_record(tmp, record), tmp/"artifacts", tmp/"pubkeys",
-        tmp/"trusted_keys.json", tmp/"state.json", man,
+        tmp/"trusted_keys.json", tmp/"state.json", man, SCRIPTS,
         min_quorum, max_ttl, init_state,
     )
 
@@ -244,7 +249,7 @@ def test_non_mapping_record_blocked(world):
     p = tmp / "attestation.yaml"; p.write_text("- a\n- b\n")
     with pytest.raises(ValueError, match="mapping"):
         gate.verify_attestation(p, tmp/"artifacts", tmp/"pubkeys",
-            tmp/"trusted_keys.json", tmp/"state.json", man, 2)
+            tmp/"trusted_keys.json", tmp/"state.json", man, SCRIPTS, 2)
 
 def test_clean_record_reaches_quorum(world):
     rec = base_record(world[1])
@@ -291,6 +296,22 @@ def test_missing_manifests_hash_blocked(world):
     rec = base_record(world[1]); del rec["manifests_sha384"]
     blocked(world, rec, "manifests_sha384")
 
+_SIGNED = gate.scripts_sha384(SCRIPTS)
+
+@pytest.mark.parametrize("value", [
+    pytest.param(None, id="none"), pytest.param(list(_SIGNED.values()), id="list"), pytest.param({}, id="empty"),
+    pytest.param({**_SIGNED, "other.sh": "0" * 96}, id="extra"),
+    *[pytest.param({**_SIGNED, name: "0" * 96}, id=f"wrong-{name}") for name in _SIGNED],
+    *[pytest.param({n: _SIGNED[n] for n in _SIGNED if n != name}, id=f"without-{name}") for name in _SIGNED],
+])
+def test_wrong_scripts_hash_blocked(world, value):
+    blocked(world, {**base_record(world[1]), "scripts_sha384": value}, "scripts_sha384 mismatch")
+
+def test_missing_scripts_hash_blocked(world):
+    """Every record that was made for v12.3."""
+    rec = base_record(world[1]); del rec["scripts_sha384"]
+    blocked(world, rec, "scripts_sha384 mismatch: signed=None")
+
 def test_duplicate_yaml_key_blocked(world):
     tmp, _ = world
     rec = base_record(world[1])
@@ -299,7 +320,7 @@ def test_duplicate_yaml_key_blocked(world):
     p = tmp / "attestation.yaml"; p.write_text(body)
     with pytest.raises(Exception, match="duplicate key"):
         gate.verify_attestation(p, tmp/"artifacts", tmp/"pubkeys",
-            tmp/"trusted_keys.json", tmp/"state.json", world[1], 2)
+            tmp/"trusted_keys.json", tmp/"state.json", world[1], SCRIPTS, 2)
 
 def test_nan_in_record_blocked(world):
     rec = base_record(world[1])
@@ -324,16 +345,35 @@ def _sign(record, approver, keys_dir, trusted_map):
             "sig_b64": base64.b64encode(sig).decode("ascii")}
 
 
+def _sign_all(tmp, rec):
+    """Alice and Bob sign the record as it is now, with new keys."""
+    trusted = {}
+    rec["quorum_signatures"] = [_sign(rec, approver, tmp/"pubkeys", trusted) for approver in ("alice", "bob")]
+    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+
+
 @pytest.fixture
 def signed(world):
     tmp, man = world
-    rec = base_record(man); trusted = {}
-    rec["quorum_signatures"] = [
-        _sign(rec, "alice", tmp/"pubkeys", trusted),
-        _sign(rec, "bob",   tmp/"pubkeys", trusted),
-    ]
-    (tmp / "trusted_keys.json").write_text(json.dumps(trusted))
+    rec = base_record(man)
+    _sign_all(tmp, rec)
     return world, rec
+
+
+def _copy_scripts(tmp, changes=()):
+    """A copy of the scripts, some with another content."""
+    scripts = tmp / "scripts"; shutil.copytree(SCRIPTS, scripts)
+    for name, content in dict(changes).items():
+        (scripts / name).write_text(content)
+    return scripts
+
+
+def _sign_scripts(tmp, rec, changes):
+    """The same, but this is what Alice and Bob have signed."""
+    scripts = _copy_scripts(tmp, changes)
+    rec["scripts_sha384"] = gate.scripts_sha384(scripts)
+    _sign_all(tmp, rec)
+    return scripts
 
 
 @needs_oqs
@@ -420,9 +460,9 @@ def test_manifests_swap_after_signing_blocked(signed):
 
 # ---------- Tier C: CLI + execute replay lock + validator bypass mutants ----------
 
-def _cli_args(tmp, rec, man, extra=None):
+def _cli_args(tmp, rec, man, extra=None, script=GATE):
     cmd = [
-        sys.executable, str(GATE),
+        sys.executable, str(script),
         "--record", str(write_record(tmp, rec)),
         "--artifacts-dir", str(tmp/"artifacts"),
         "--pubkeys-dir", str(tmp/"pubkeys"),
@@ -446,13 +486,12 @@ def test_cli_happy(signed):
 @needs_yq
 def test_cli_execute_advances_state_and_blocks_replay(signed, capsys):
     world, rec = signed; tmp, man = world
-    mock_flip = tmp / "mock_flip.sh"
-    mock_flip.write_text("#!/usr/bin/env bash\nexit 0\n")
+    scripts = _sign_scripts(tmp, rec, {"epoch-flip.sh": "exit 0\n"})
     argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
-    rc1 = gate.run_cli(argv, _flip_script=mock_flip, _require_cluster=False)
+    rc1 = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc1 == 0
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
-    rc2 = gate.run_cli(argv, _flip_script=mock_flip, _require_cluster=False)
+    rc2 = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc2 == 1
     assert "Replay detected" in capsys.readouterr().err
 
@@ -460,13 +499,12 @@ def test_cli_execute_advances_state_and_blocks_replay(signed, capsys):
 @needs_yq
 def test_cli_execute_consumes_seq_on_barrier_timeout(signed, capsys):
     world, rec = signed; tmp, man = world
-    mock_timeout = tmp / "mock_timeout.sh"
-    mock_timeout.write_text("#!/usr/bin/env bash\nexit 5\n")
+    scripts = _sign_scripts(tmp, rec, {"epoch-flip.sh": "exit 5\n"})
     argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
-    rc1 = gate.run_cli(argv, _flip_script=mock_timeout, _require_cluster=False)
+    rc1 = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc1 == 25
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
-    rc2 = gate.run_cli(argv, _flip_script=mock_timeout, _require_cluster=False)
+    rc2 = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc2 == 1
     assert "Replay detected" in capsys.readouterr().err
 
@@ -477,12 +515,7 @@ def test_cli_broken_airgap_blocks(signed):
     p = man/"r1-store-ot.yaml"
     p.write_text(p.read_text().replace("ring: r2-inventory", "ring: r4-edge"))
     rec["manifests_sha384"] = gate.manifests_sha384(man)
-    trusted = json.loads((tmp/"trusted_keys.json").read_text())
-    rec["quorum_signatures"] = [
-        _sign(rec, "alice", tmp/"pubkeys", trusted),
-        _sign(rec, "bob",   tmp/"pubkeys", trusted),
-    ]
-    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+    _sign_all(tmp, rec)
     r = subprocess.run(_cli_args(tmp, rec, man), capture_output=True, text=True)
     assert r.returncode == 2
     assert "validate-cnp.sh failed" in r.stderr
@@ -745,12 +778,7 @@ def test_target_epoch_mismatch_with_signed_manifests_blocked(signed):
         p = man / fname
         p.write_text(p.read_text().replace('epoch: "t-plus-1"', 'epoch: "t"'))
     rec["manifests_sha384"] = gate.manifests_sha384(man)
-    trusted = json.loads((tmp/"trusted_keys.json").read_text())
-    rec["quorum_signatures"] = [
-        _sign(rec, "alice", tmp/"pubkeys", trusted),
-        _sign(rec, "bob",   tmp/"pubkeys", trusted),
-    ]
-    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+    _sign_all(tmp, rec)
     with pytest.raises(ValueError, match="target_epoch mismatch"):
         run(world, rec)
 
@@ -761,12 +789,7 @@ def test_cli_broken_airgap_does_not_print_verified(signed):
     p = man/"r1-store-ot.yaml"
     p.write_text(p.read_text().replace("ring: r2-inventory", "ring: r4-edge"))
     rec["manifests_sha384"] = gate.manifests_sha384(man)
-    trusted = json.loads((tmp/"trusted_keys.json").read_text())
-    rec["quorum_signatures"] = [
-        _sign(rec, "alice", tmp/"pubkeys", trusted),
-        _sign(rec, "bob",   tmp/"pubkeys", trusted),
-    ]
-    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+    _sign_all(tmp, rec)
     r = subprocess.run(_cli_args(tmp, rec, man), capture_output=True, text=True)
     assert r.returncode == 2
     assert "ATTESTATION VERIFIED" not in r.stdout
@@ -893,10 +916,10 @@ def test_mutant_duplicate_yaml_key_in_manifest_blocked(tmp_path):
 @needs_yq
 @pytest.mark.parametrize("old, new", [
     ("ring: r3-pii, ", ""),
-    *[(f"{ring}, {ENFORCE}: baseline", ring) for ring in RINGS],
-    (f"{ENFORCE}: baseline", f"{ENFORCE}: privileged"),
-    (f"{ENFORCE}: baseline", f"{ENFORCE}: baseline, {ENFORCE}-version: v1.18"),
-    (f"{ENFORCE}: baseline", f"{ENFORCE}: baseline, team: x"),
+    *[(f"{ring}, {ENFORCE}: {level}", f"{ring}{weaker}") for ring, level in LEVELS.items()
+      for weaker in ("", f", {ENFORCE}: {'privileged' if level == 'baseline' else 'baseline'}")],
+    (f"{ENFORCE}: restricted", f"{ENFORCE}: restricted, {ENFORCE}-version: v1.18"),
+    (f"{ENFORCE}: restricted", f"{ENFORCE}: restricted, team: x"),
 ])
 def test_mutant_namespace_labels_blocked(tmp_path, old, new):
     r = _mutant(tmp_path, "namespaces.yaml", old, new)
@@ -1053,10 +1076,8 @@ if "get" in a:
         out(items("netpol", ns))
     if kind == "ns":
         out({"metadata": {"name": name, "labels": st["ns_labels"][name]}})
-    if kind == "validatingadmissionpolicy":
-        out({"spec": st["vap"]})
-    if kind == "validatingadmissionpolicybinding":
-        out({"spec": st["vapb"]})
+    if kind in ("validatingadmissionpolicy", "validatingadmissionpolicybinding"):
+        out({"spec": st["guards"][name]})
 sys.exit(64)
 """
 
@@ -1064,7 +1085,7 @@ R4_KEYS = ("ring0-identity/r0-allow-r4-edge", "ring2-inventory/r2-allow-r4-edge"
 
 def _fake_cluster(old_epoch="t"):
     """Live state = repo manifests with the R4 ingress epoch still at old_epoch, plus modelled API-server defaults."""
-    cnp, netpol, ns_labels, vap, vapb = {}, {}, {}, None, None
+    cnp, netpol, ns_labels, guards = {}, {}, {}, {}
     for p in sorted(MANIFESTS.glob("*.yaml")):
         for doc in yaml.safe_load_all(p.read_text()):
             if not isinstance(doc, dict):
@@ -1076,17 +1097,20 @@ def _fake_cluster(old_epoch="t"):
                 netpol[meta["namespace"] + "/" + meta["name"]] = doc["spec"]
             elif kind == "Namespace":
                 ns_labels[meta["name"]] = {**meta["labels"], "kubernetes.io/metadata.name": meta["name"]}
-            elif kind == "ValidatingAdmissionPolicy":
-                vap = doc["spec"]
-            elif kind == "ValidatingAdmissionPolicyBinding":
-                vapb = doc["spec"]
+            else:
+                spec = guards[meta["name"]] = doc["spec"]
+                if kind == "ValidatingAdmissionPolicy":
+                    match = spec["matchConstraints"]
+                    match["namespaceSelector"] = {}
+                    for rule in match["resourceRules"]:
+                        rule["scope"] = "*"
+                else:
+                    match = spec["matchResources"]
+                match.update({"matchPolicy": "Equivalent", "objectSelector": {}})
     for k in R4_KEYS:
         cnp[k]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] = old_epoch
-    vap["matchConstraints"].update({"matchPolicy": "Equivalent", "namespaceSelector": {}, "objectSelector": {}})
-    vap["matchConstraints"]["resourceRules"][0]["scope"] = "*"
-    vapb["matchResources"].update({"matchPolicy": "Equivalent", "objectSelector": {}})
     return {
-        "cnp": cnp, "cnp0": copy.deepcopy(cnp), "store": ["cnp"], "netpol": netpol, "vap": vap, "vapb": vapb, "ccnp": [],
+        "cnp": cnp, "cnp0": copy.deepcopy(cnp), "store": ["cnp"], "netpol": netpol, "guards": guards, "ccnp": [],
         "ns_labels": ns_labels,
         "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10,
     }
@@ -1099,11 +1123,11 @@ def _install_fake_kubectl(tmp_path, st):
     sf = tmp_path / "kube_state.json"; sf.write_text(json.dumps(st))
     return bindir, sf
 
-def _run_with_cluster(tmp_path, st, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
+def _run_with_cluster(tmp_path, st, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=None):
     bindir, sf = _install_fake_kubectl(tmp_path, st)
     env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], FAKE_KUBE_STATE=str(sf))
     env.pop("PYTHONUNBUFFERED", None)
-    r = subprocess.run(cmd, stdout=stdout, stderr=stderr, text=True, env=env)
+    r = subprocess.run(cmd, stdout=stdout, stderr=stderr, text=True, env=env, cwd=cwd)
     return r, json.loads(sf.read_text())
 
 def _run_flip(tmp_path, st, epoch="t-plus-1", man=MANIFESTS, **log):
@@ -1151,7 +1175,8 @@ def test_flip_rogue_networkpolicy_blocked(tmp_path):
 @pytest.mark.parametrize("ring, label, value", [
     ("r4-edge", "ring", None),
     *[(ring, ENFORCE, None) for ring in RINGS],
-    ("r2-inventory", ENFORCE, "privileged"),
+    ("r0-identity", ENFORCE, "privileged"),
+    *[(ring, ENFORCE, "baseline") for ring in RINGS[1:]],
     ("r2-inventory", ENFORCE + "-version", "v1.18"),
 ])
 def test_flip_namespace_label_drift_blocked(tmp_path, ring, label, value):
@@ -1166,17 +1191,53 @@ def test_flip_namespace_label_drift_blocked(tmp_path, ring, label, value):
     assert f"live Namespace {ns} labels drifted" in r.stderr
     assert _live_epochs(after) == ["t", "t"]
 
-def test_flip_binding_audit_only_blocked(tmp_path):
-    st = _fake_cluster(); st["vapb"]["validationActions"] = ["Audit"]
-    r, after = _run_flip(tmp_path, st)
-    assert r.returncode == 4
-    assert "ValidatingAdmissionPolicyBinding" in r.stderr
+def _set(*path):
+    """A change that puts the last argument where the others lead."""
+    *parents, key, value = path
+    def change(spec):
+        for k in parents:
+            spec = spec[k]
+        spec[key] = value
+    return change
 
-def test_flip_vap_match_condition_blocked(tmp_path):
-    st = _fake_cluster(); st["vap"]["matchConditions"] = [{"name": "off", "expression": "false"}]
+WEAKER_POLICY = {
+    "fails-open": _set("failurePolicy", "Ignore"),
+    "conditions": _set("matchConditions", [{"name": "off", "expression": "false"}]),
+    "expression": _set("validations", 0, "expression", "true"),
+    "no-rules": _set("validations", []),
+    "fewer-objects": lambda spec: spec["matchConstraints"]["resourceRules"].pop(),
+    "operations": _set("matchConstraints", "resourceRules", 0, "operations", ["DELETE"]),
+    "resources": _set("matchConstraints", "resourceRules", 0, "resources", ["configmaps"]),
+    "api-version": _set("matchConstraints", "resourceRules", 0, "apiVersions", ["v2"]),
+    "scope": _set("matchConstraints", "resourceRules", 0, "scope", "Cluster"),
+    "exceptions": _set("matchConstraints", "excludeResourceRules", [{"operations": ["*"]}]),
+    "selector": _set("matchConstraints", "objectSelector", {"matchLabels": {"x": "y"}}),
+}
+WEAKER_BINDING = {
+    "audit-only": _set("validationActions", ["Audit"]),
+    "other-policy": _set("policyName", "other"),
+    "fewer-rings": _set("matchResources", "namespaceSelector", "matchExpressions", 0, "values", RINGS[1:]),
+    "exceptions": _set("matchResources", "excludeResourceRules", [{"operations": ["*"]}]),
+    "selector": _set("matchResources", "objectSelector", {"matchLabels": {"x": "y"}}),
+}
+weaker_guards = pytest.mark.parametrize("name, change", [
+    pytest.param(guard + suffix, change, id=f"{guard}{suffix}-{what}") for guard in GUARDS
+    for suffix, changes in (("", WEAKER_POLICY), ("-binding", WEAKER_BINDING)) for what, change in changes.items()])
+
+@weaker_guards
+def test_flip_guard_drift_blocked(tmp_path, name, change):
+    st = _fake_cluster(); change(st["guards"][name])
     r, after = _run_flip(tmp_path, st)
     assert r.returncode == 4
-    assert "ValidatingAdmissionPolicy ring-label-integrity-guard drifted" in r.stderr
+    assert f"{name} drifted from signed manifests" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+@pytest.mark.parametrize("name", [guard + suffix for guard in GUARDS for suffix in ("", "-binding")])
+def test_flip_without_live_guard_blocked(tmp_path, name):
+    st = _fake_cluster(); del st["guards"][name]
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert f"{name} failed" in r.stderr
 
 def test_flip_without_signed_guard_blocked(tmp_path):
     man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
@@ -1210,8 +1271,9 @@ def test_flip_failure_keeps_the_old_epoch(tmp_path, change, code, message):
     ("live CNP ring2-inventory/r2-allow-r4-edge", lambda st: st["cnp"][R4_KEYS[1]]["ingress"].append({})),
     ("live NetworkPolicy inventory drifted", lambda st: st["netpol"].popitem()),
     ("live Namespace ring4-edge labels drifted", lambda st: st["ns_labels"]["ring4-edge"].pop(ENFORCE)),
-    ("live ValidatingAdmissionPolicy ", lambda st: st["vap"].update(failurePolicy="Ignore")),
-    ("live ValidatingAdmissionPolicyBinding ", lambda st: st["vapb"].update(validationActions=["Audit"])),
+    ("live ValidatingAdmissionPolicy ", lambda st: st["guards"][POD_GUARD].update(failurePolicy="Ignore")),
+    ("live ValidatingAdmissionPolicyBinding ",
+     lambda st: st["guards"][SECRET_GUARD + "-binding"].update(validationActions=["Audit"])),
     ("kubectl get ns ring0-identity failed", lambda st: st.update(fail_get=["ns"])),
 ], ids=["ccnp", "new-cnp", "changed-cnp", "flipped-cnp", "netpol", "namespace", "guard", "binding", "unreadable"])
 def test_flip_reports_what_changed_meanwhile(tmp_path, message, change):
@@ -1277,13 +1339,67 @@ def test_gate_exit_code_survives_a_dead_log(signed, dead_log):
 
 
 @needs_oqs
+@pytest.mark.parametrize("name", ["cutover_gate.py", "epoch-flip.sh", "validate-cnp.sh"])
+def test_changed_script_blocked(signed, name):
+    world, rec = signed; tmp, man = world
+    scripts = _copy_scripts(tmp, {name: (SCRIPTS / name).read_text() + "# changed\n"})
+    cmd = _cli_args(tmp, rec, man, ["--execute"], script=scripts / GATE.name)
+    r, after = _run_with_cluster(tmp, _fake_cluster(), cmd)
+    assert r.returncode == 1
+    assert "scripts_sha384 mismatch" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+    assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 0}
+
+def test_symlinked_script_blocked(world):
+    scripts = _copy_scripts(world[0]); flip = scripts / "epoch-flip.sh"
+    flip.unlink(); flip.symlink_to(SCRIPTS / flip.name)
+    with pytest.raises(ValueError, match="without following symlinks"):
+        gate._snapshot_scripts(scripts, world[0] / "snapshot")
+
+@needs_oqs
+def test_script_changed_after_the_check_has_no_effect(signed, monkeypatch):
+    world, rec = signed; tmp, man = world
+    scripts = _sign_scripts(tmp, rec, {"validate-cnp.sh": "exit 0\n", "epoch-flip.sh": "exit 0\n"})
+    def check_then_change(*args, _real=gate.verify_attestation):
+        verdict = _real(*args)
+        for name in gate.SCRIPTS:
+            (scripts / name).write_text("exit 9\n")
+        return verdict
+    monkeypatch.setattr(gate, "verify_attestation", check_then_change)
+    assert gate.run_cli(_cli_args(tmp, rec, man, ["--execute"])[2:], _scripts_dir=scripts) == 0
+
+@needs_oqs
+def test_script_changed_only_while_it_is_copied_blocked(signed, monkeypatch, capsys):
+    world, rec = signed; tmp, man = world
+    scripts = _copy_scripts(tmp); flip = scripts / "epoch-flip.sh"; good = flip.read_text()
+    def change_and_copy(*args, _real=gate._snapshot_scripts):
+        flip.write_text("exit 0\n"); _real(*args); flip.write_text(good)
+    monkeypatch.setattr(gate, "_snapshot_scripts", change_and_copy)
+    assert gate.run_cli(_cli_args(tmp, rec, man, ["--execute"])[2:], _scripts_dir=scripts) == 1
+    assert "scripts_sha384 mismatch" in capsys.readouterr().err
+
+@needs_oqs
+@needs_yq
+@pytest.mark.parametrize("stale, code, epoch", [(False, 0, "t-plus-1"), (True, 25, "t")], ids=["flips", "rolls-back"])
+def test_gate_run_imports_no_unsigned_file(signed, stale, code, epoch):
+    """Python looks for imports next to a script and, for code from stdin or -c, in the current directory."""
+    world, rec = signed; tmp, man = world
+    scripts = _copy_scripts(tmp); cwd = tmp / "cwd"; cwd.mkdir()
+    for module in sys.stdlib_module_names | {"yaml", "oqs"}:
+        for folder in (scripts, cwd):
+            (folder / f"{module}.py").write_text("raise SystemExit('imported ' + __file__)\n")
+    cmd = _cli_args(tmp, rec, man, ["--execute"], script=scripts / GATE.name)
+    r, after = _run_with_cluster(tmp, {**_fake_cluster(), "stale": stale}, cmd, cwd=cwd)
+    assert (r.returncode, _live_epochs(after)) == (code, [epoch, epoch]), r.stderr
+
+
+@needs_oqs
 @needs_yq
 def test_cli_execute_flip_exit_1_distinct_from_gate_blocked(signed):
     world, rec = signed; tmp, man = world
-    mock_fail1 = tmp / "mock_fail1.sh"
-    mock_fail1.write_text("#!/usr/bin/env bash\nexit 1\n")
+    scripts = _sign_scripts(tmp, rec, {"epoch-flip.sh": "exit 1\n"})
     argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
-    rc = gate.run_cli(argv, _flip_script=mock_fail1, _require_cluster=False)
+    rc = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc == 21
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
 
@@ -1297,7 +1413,7 @@ def test_negative_last_seq_state_file_blocked(signed):
         rec_path.write_text(yaml.safe_dump(rec), encoding="ascii")
         gate.verify_attestation(
             rec_path, tmp / "artifacts", tmp / "pubkeys", tmp / "trusted_keys.json",
-            tmp / "state.json", man, 2,
+            tmp / "state.json", man, SCRIPTS, 2,
         )
 
 
@@ -1314,7 +1430,7 @@ def test_symlink_pubkey_rejected_by_nofollow(signed):
         rec_path.write_text(yaml.safe_dump(rec), encoding="ascii")
         gate.verify_attestation(
             rec_path, tmp / "artifacts", tmp / "pubkeys", tmp / "trusted_keys.json",
-            tmp / "state.json", man, 2,
+            tmp / "state.json", man, SCRIPTS, 2,
         )
 
 
@@ -1343,23 +1459,46 @@ def test_init_state_refuses_a_dangling_symlink(signed):
     assert not other.exists()
 
 
-@needs_yq
-def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
+def _validate_guard(tmp_path, name, change):
+    """What the validator says to manifests in which `change` edited the spec of this policy or binding."""
     man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
     p = man / "admission-ring-guard.yaml"
     docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
-    for d in docs:
-        if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
-            d["spec"]["matchConstraints"]["resourceRules"][0]["resources"] = ["pods"]
+    [spec] = [d["spec"] for d in docs if d["metadata"]["name"] == name]
+    change(spec)
     p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
-    res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)
-    assert res.returncode != 0
+    return _validate(man)
+
+
+@needs_yq
+@weaker_guards
+def test_mutant_guard_blocked(tmp_path, name, change):
+    assert _validate_guard(tmp_path, name, change).returncode == 1
+
+
+@needs_yq
+@pytest.mark.parametrize("guard", GUARDS)
+@pytest.mark.parametrize("old, new", [("", "-2"), ("-binding", "-binding-2"), ("-binding", "")],
+                         ids=["policy", "binding", "binding-like-policy"])
+def test_mutant_guard_renamed_blocked(tmp_path, guard, old, new):
+    r = _mutant(tmp_path, "admission-ring-guard.yaml", f"  name: {guard}{old}\n", f"  name: {guard}{new}\n")
+    assert r.returncode != 0
+    assert "unexpected ValidatingAdmissionPolicy" in r.stderr
+    assert f"missing ValidatingAdmissionPolicy or Binding: ['{guard}']" in r.stderr
+
+
+@needs_yq
+def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
+    r = _validate_guard(tmp_path, POD_GUARD, _set("matchConstraints", "resourceRules", 0, "resources", ["pods"]))
+    assert r.returncode != 0
 
 
 @needs_yq
 @pytest.mark.parametrize("old, new", [
     ("!has(s.serviceAccountToken)", "true"), ("!has(p.hostPort)", "true"), ("|SYS_PTRACE", ""),
     ("(?i)", ""), ("(CAP_)?", ""), ("[^A-Za-z_]", "[^A-Za-z_ ]"),
+    ("!= 'kubernetes.io/service-account-token'", "!= 'kubernetes.io/token'"), ("request.operation == 'UPDATE' &&", ""),
+    ("'ALL' in", "true ||"), ("n == 'NET_BIND_SERVICE'", "n != 'SYS_ADMIN'"),
 ])
 def test_mutant_vap_weakened_rule_blocked(tmp_path, old, new):
     r = _mutant(tmp_path, "admission-ring-guard.yaml", old, new)
@@ -1370,37 +1509,20 @@ def test_mutant_vap_weakened_rule_blocked(tmp_path, old, new):
 @needs_yq
 @pytest.mark.parametrize("rule", ["hostNetwork", "hostPort"])
 def test_mutant_vap_host_escape_rule_removed_blocked(tmp_path, rule):
-    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
-    p = man / "admission-ring-guard.yaml"
-    docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
-    for d in docs:
-        if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
-            d["spec"]["validations"] = [
-                v for v in d["spec"]["validations"]
-                if rule not in v.get("expression", "")
-            ]
-    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
-    res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)
-    assert res.returncode != 0
+    def change(spec):
+        spec["validations"] = [v for v in spec["validations"] if rule not in v["expression"]]
+    assert _validate_guard(tmp_path, POD_GUARD, change).returncode != 0
 
 
 @needs_yq
 def test_mutant_vap_omitted_ring_label_allowed_blocked(tmp_path):
-    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
-    p = man / "admission-ring-guard.yaml"
-    docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
-    for d in docs:
-        if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
-            v0 = d["spec"]["validations"][0]["expression"]
-            assert v0.startswith("has(object.metadata.labels) && 'ring' in object.metadata.labels &&")
-            d["spec"]["validations"][0]["expression"] = v0.replace(
-                "has(object.metadata.labels) && 'ring' in object.metadata.labels &&",
-                "!has(object.metadata.labels) || !('ring' in object.metadata.labels) ||",
-                1,
-            )
-    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
-    res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)
-    assert res.returncode != 0
+    def change(spec):
+        rule = spec["validations"][0]
+        required = "has(object.metadata.labels) && 'ring' in object.metadata.labels &&"
+        assert rule["expression"].startswith(required)
+        optional = "!has(object.metadata.labels) || !('ring' in object.metadata.labels) ||"
+        rule["expression"] = rule["expression"].replace(required, optional, 1)
+    assert _validate_guard(tmp_path, POD_GUARD, change).returncode != 0
 
 
 @needs_yq

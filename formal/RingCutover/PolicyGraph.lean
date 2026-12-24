@@ -49,11 +49,12 @@ theorem Epoch.label_injective (a b : Epoch) (h : a.label = b.label) : a = b := b
 
 /-! ## Admission: `ring-label-integrity-guard`, one definition per CEL validation -/
 
-/-- What the guard reads from a container. Capability names are raw strings, as written in the pod. -/
+/-- What the guards read from a container. Capability names are raw strings, as written in the pod. -/
 structure Container where
   privileged : Bool
   hostPort : Bool
   addedCaps : List String
+  droppedCaps : List String
 
 structure Pod where
   ring : Ring
@@ -156,6 +157,84 @@ theorem admitted_label_pins_ring (p q : Pod) (hp : admits p = true) (hq : admits
     (h : p.ringLabel = q.ringLabel) : p.ring = q.ring := by
   rw [((admits_iff p).mp hp).1, ((admits_iff q).mp hq).1] at h
   exact Ring.label_injective _ _ (Option.some.inj h)
+
+/-! ## Admission: `ring-secret-guard` -/
+
+/-- The type of Secret that Kubernetes fills with a service account token. -/
+def tokenType : String := "kubernetes.io/service-account-token"
+
+/-- `account` is the annotation `kubernetes.io/service-account.name`. Every Secret of `tokenType` has it. -/
+structure Secret where
+  name : String
+  type : String
+  account : String
+
+/-- `old` is the Secret before an update; a new Secret has none. -/
+def admitsSecret (ring : Ring) (old : Option Secret) (new : Secret) : Bool :=
+  ring = .r0 || new.type != tokenType || old.any fun s => s.account == new.account
+
+/-- A write to the Secrets of a namespace. Kubernetes does not let an update change the type. -/
+inductive Write where
+  | create (new : Secret)
+  | update (name account : String)
+  | delete (name : String)
+
+def Write.apply (ring : Ring) (secrets : List Secret) : Write -> List Secret
+  | .create new => if admitsSecret ring none new then new :: secrets else secrets
+  | .update name account => secrets.map fun s =>
+      if s.name == name && admitsSecret ring (some s) { s with account } then { s with account } else s
+  | .delete name => secrets.filter fun s => s.name != name
+
+/-- Outside R0, every token Secret was there from the start, with the same service account. -/
+theorem no_new_token_secret (ring : Ring) (hr : Not (ring = .r0)) (writes : List Write)
+    (start : List Secret) (s : Secret) (hs : List.Mem s (writes.foldl (Write.apply ring) start))
+    (ht : s.type = tokenType) : List.Mem s start := by
+  induction writes generalizing start with
+  | nil => exact hs
+  | cons w _ ih =>
+    have h : Membership.mem (w.apply ring start) s := ih _ hs
+    show Membership.mem start s
+    clear ih hs
+    cases w <;> grind [Write.apply, admitsSecret, cases Secret]
+
+/-- Outside R0, Kubernetes gives no admitted pod a service account token: it mounts none, projects none,
+and keeps none in a Secret of the pod's namespace, if there was none to begin with. -/
+theorem no_token_outside_r0 (p : Pod) (h : admits p = true) (hr : Not (p.ring = .r0))
+    (writes : List Write) (start : List Secret)
+    (h0 : forall s, List.Mem s start -> Not (s.type = tokenType)) :
+    p.automountToken = some false /\ p.projectedToken = false /\
+    forall s, List.Mem s (writes.foldl (Write.apply p.ring) start) -> Not (s.type = tokenType) := by
+  have ht := ((admits_iff p).mp h).2.2.1.resolve_left hr
+  exact And.intro ht.1 (And.intro ht.2 fun s hs ht =>
+    h0 s (no_new_token_secret p.ring hr writes start s hs ht) ht)
+
+/-! ## Admission: `ring-capability-guard` -/
+
+def admitsCaps (p : Pod) : Bool :=
+  p.ring = .r0 || p.allContainers.all fun c =>
+    c.droppedCaps.contains "ALL" && c.addedCaps.all (. == "NET_BIND_SERVICE")
+
+/-- Whether containerd gives a container the capability `cap`. A privileged one gets them all. Any other one starts
+with the runtime's `default` set, or with all of them if it adds `ALL`, or with none if it drops `ALL`. Then the names
+it adds come on top, and the names it drops go. `upper` is the runtime's case mapping. -/
+def Container.gets (c : Container) (default : List String) (upper : String -> String) (cap : String) : Bool :=
+  let add := c.addedCaps.map upper
+  let drop := c.droppedCaps.map upper
+  c.privileged || !drop.contains cap &&
+    (add.contains cap || !drop.contains "ALL" && (add.contains "ALL" || default.contains cap))
+
+/-- Outside R0, no container of a pod that passes both guards gets any capability but `NET_BIND_SERVICE`. -/
+theorem only_net_bind_outside_r0 (p : Pod) (h : admits p = true) (hc : admitsCaps p = true)
+    (hr : Not (p.ring = .r0)) (c : Container) (hm : List.Mem c p.allContainers) (default : List String)
+    (upper : String -> String) (hu : forall name, List.Mem name ["ALL", "NET_BIND_SERVICE"] -> upper name = name)
+    (cap : String) (hg : c.gets default upper cap = true) : cap = "NET_BIND_SERVICE" := by
+  have hp := (((admits_iff p).mp h).2.2.2.2 c hm).1
+  simp only [admitsCaps, hr, decide_false, Bool.false_or, List.all_eq_true] at hc
+  have hc := hc c hm
+  have hall := hu "ALL" (.head _)
+  have hnet := hu "NET_BIND_SERVICE" (.tail _ (.head _))
+  simp only [Container.gets, hp] at hg
+  grind
 
 /-! ## Inter-ring flows: default-deny plus the CiliumNetworkPolicy allow rules -/
 
