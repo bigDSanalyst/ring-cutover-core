@@ -1,0 +1,276 @@
+/-!
+Admission guard and dual-layer Cilium policy graph of `manifests/*.yaml`.
+
+Labels are raw strings, as the API server sees them, so rogue values are inside the model.
+The edge tables are data: `tests/test_formal.py` compares them row by row with the manifests.
+-/
+
+namespace RingCutover
+
+inductive Ring where
+  | r0 | r1 | r2 | r3 | r4
+  deriving DecidableEq, Repr
+
+inductive Epoch where
+  | t | tPlus1
+  deriving DecidableEq, Repr
+
+namespace Ring
+
+def all : List Ring := [r0, r1, r2, r3, r4]
+
+/-- Value of the `ring` label. -/
+def label : Ring -> String
+  | r0 => "r0-identity"
+  | r1 => "r1-store-ot"
+  | r2 => "r2-inventory"
+  | r3 => "r3-pii"
+  | r4 => "r4-edge"
+
+/-- Namespace that hosts the ring. -/
+def ns : Ring -> String
+  | r0 => "ring0-identity"
+  | r1 => "ring1-store-ot"
+  | r2 => "ring2-inventory"
+  | r3 => "ring3-pii"
+  | r4 => "ring4-edge"
+
+theorem label_injective (a b : Ring) (h : a.label = b.label) : a = b := by
+  cases a <;> cases b <;> simp_all [label]
+
+end Ring
+
+def Epoch.label : Epoch -> String
+  | t => "t"
+  | tPlus1 => "t-plus-1"
+
+theorem Epoch.label_injective (a b : Epoch) (h : a.label = b.label) : a = b := by
+  cases a <;> cases b <;> simp_all [label]
+
+/-! ## Admission: `ring-label-integrity-guard`, one definition per CEL validation -/
+
+structure Pod where
+  ring : Ring
+  ringLabel : Option String
+  epochLabel : Option String
+  automountToken : Option Bool
+  hostNetwork : Bool
+  hostPID : Bool
+  hostIPC : Bool
+  hostPath : Bool
+  privContainer : Bool
+  privInit : Bool
+  privEphemeral : Bool
+
+def Pod.hostEscape (p : Pod) : Bool :=
+  p.hostNetwork || p.hostPID || p.hostIPC || p.hostPath ||
+  p.privContainer || p.privInit || p.privEphemeral
+
+def admitRing (p : Pod) : Bool := p.ringLabel == some p.ring.label
+
+def admitEpoch (p : Pod) : Bool :=
+  if p.ring = .r4 then
+    p.epochLabel == some Epoch.t.label || p.epochLabel == some Epoch.tPlus1.label
+  else p.epochLabel == none
+
+def admitToken (p : Pod) : Bool := p.ring = .r0 || p.automountToken == some false
+
+def admits (p : Pod) : Bool :=
+  admitRing p && admitEpoch p && admitToken p && !p.hostEscape
+
+/-- Exact characterisation: not just what the guard forbids, but everything it admits. -/
+theorem admits_iff (p : Pod) :
+    admits p = true <->
+      p.ringLabel = some p.ring.label /\
+      (if p.ring = .r4 then Exists fun e : Epoch => p.epochLabel = some e.label
+       else p.epochLabel = none) /\
+      (p.ring = .r0 \/ p.automountToken = some false) /\
+      p.hostEscape = false := by
+  have epochs : (Exists fun e : Epoch => p.epochLabel = some e.label) <->
+      p.epochLabel = some Epoch.t.label \/ p.epochLabel = some Epoch.tPlus1.label :=
+    Iff.intro
+      (fun h => by
+        cases h with
+        | intro e he => cases e <;> simp [he])
+      (fun h => h.elim (fun h => Exists.intro .t h) (fun h => Exists.intro .tPlus1 h))
+  rw [epochs]
+  by_cases h4 : p.ring = .r4 <;> simp [admits, admitRing, admitEpoch, admitToken, h4, and_assoc]
+
+/-- Anti-spoofing: two admitted pods with the same ring label live in the same namespace. -/
+theorem admitted_label_pins_ring (p q : Pod) (hp : admits p = true) (hq : admits q = true)
+    (h : p.ringLabel = q.ringLabel) : p.ring = q.ring := by
+  rw [((admits_iff p).mp hp).1, ((admits_iff q).mp hq).1] at h
+  exact Ring.label_injective _ _ (Option.some.inj h)
+
+/-! ## Inter-ring flows: default-deny plus the CiliumNetworkPolicy allow rules -/
+
+/-- One ring-to-ring allow rule. `auth` is `authentication.mode: required`;
+`epochBound` says the peer selector also pins the live `epoch` label. -/
+structure Edge where
+  src : Ring
+  dst : Ring
+  port : Nat
+  auth : Bool
+  epochBound : Bool
+  deriving DecidableEq, Repr
+
+def egress : List Edge := [
+  { src := .r1, dst := .r0, port := 8443, auth := true, epochBound := false },
+  { src := .r2, dst := .r0, port := 8443, auth := true, epochBound := false },
+  { src := .r2, dst := .r1, port := 8444, auth := true, epochBound := false },
+  { src := .r2, dst := .r3, port := 9443, auth := true, epochBound := false },
+  { src := .r3, dst := .r0, port := 8443, auth := true, epochBound := false },
+  { src := .r3, dst := .r2, port := 9443, auth := true, epochBound := false },
+  { src := .r4, dst := .r0, port := 8443, auth := true, epochBound := false },
+  { src := .r4, dst := .r2, port := 8443, auth := true, epochBound := false }]
+
+/-- The receiving side carries the same edges and binds R4 peers to the live epoch. -/
+def ingress : List Edge := egress.map fun e => { e with epochBound := e.src = .r4 }
+
+/-- Epoch pinned by `r0-allow-r4-edge` and `r2-allow-r4-edge`.
+They are patched one after the other, so they can differ while a flip is in progress. -/
+structure Live where
+  r0 : Epoch
+  r2 : Epoch
+  deriving DecidableEq, Repr
+
+def Live.at (l : Live) (dst : Ring) : Epoch := if dst = .r2 then l.r2 else l.r0
+
+def Live.coherent (l : Live) : Prop := l.r0 = l.r2
+
+structure Endpoint where
+  ring : Ring
+  ringLabel : Option String
+  epochLabel : Option String
+
+def Endpoint.is (e : Endpoint) (r : Ring) : Bool := e.ring = r && e.ringLabel == some r.label
+
+def Edge.permits (l : Live) (e : Edge) (src dst : Endpoint) (port : Nat) (authed : Bool) : Bool :=
+  src.is e.src && dst.is e.dst && port == e.port && (!e.auth || authed) &&
+  (!e.epochBound || src.epochLabel == some (l.at e.dst).label)
+
+def flow (l : Live) (src dst : Endpoint) (port : Nat) (authed : Bool) : Bool :=
+  egress.any (fun e => e.permits l src dst port authed) &&
+  ingress.any (fun e => e.permits l src dst port authed)
+
+/-- Every permitted flow is authenticated and is one of the ingress rows,
+whatever epochs are live. All flow theorems below follow from this one. -/
+theorem flow_sound (l : Live) (src dst : Endpoint) (port : Nat) (authed : Bool)
+    (h : flow l src dst port authed = true) :
+    authed = true /\
+    Exists fun e : Edge => List.Mem e ingress /\ src.ring = e.src /\ dst.ring = e.dst /\
+      port = e.port /\ (e.src = .r4 -> src.epochLabel = some (l.at e.dst).label) := by
+  simp only [flow, Bool.and_eq_true, List.any_eq_true] at h
+  have hrow : forall e : Edge, List.Mem e ingress ->
+      e.auth = true /\ (e.src = .r4 -> e.epochBound = true) := by
+    intro e he
+    have hall : ingress.all (fun e => e.auth && (e.src != .r4 || e.epochBound)) = true := by decide
+    have := List.all_eq_true.mp hall e he
+    grind
+  cases h.2 with
+  | intro e he =>
+    have hr := hrow e he.1
+    have hp := he.2
+    simp only [Edge.permits, Endpoint.is, Bool.and_eq_true, decide_eq_true_eq] at hp
+    refine And.intro (by grind) (Exists.intro e (And.intro he.1 ?_))
+    grind
+
+def edge (a b : Ring) : Bool := ingress.any fun e => e.src = a && e.dst = b
+
+theorem flow_edge (l : Live) (src dst : Endpoint) (port : Nat) (authed : Bool)
+    (h : flow l src dst port authed = true) : edge src.ring dst.ring = true := by
+  cases (flow_sound l src dst port authed h).2 with
+  | intro e he =>
+    exact List.any_eq_true.mpr (Exists.intro e (And.intro he.1 (by simp [he.2.1, he.2.2.1])))
+
+/-- The complete ring graph. Every pair not listed is blocked at both layers. -/
+theorem edge_iff (a b : Ring) :
+    edge a b = true <->
+      List.Mem (a, b)
+        [(.r1, .r0), (.r2, .r0), (.r2, .r1), (.r2, .r3),
+         (.r3, .r0), (.r3, .r2), (.r4, .r0), (.r4, .r2)] := by
+  rw [show forall l : List (Prod Ring Ring), List.Mem (a, b) l <-> l.contains (a, b) = true from
+    fun _ => List.contains_iff_mem.symm]
+  cases a <;> cases b <;> decide
+
+/-- OT air gap. It holds for all live epochs, so also halfway through a flip. -/
+theorem r4_r1_airgap (l : Live) (src dst : Endpoint) (port : Nat) (authed : Bool)
+    (hs : src.ring = .r4) (hd : dst.ring = .r1) : flow l src dst port authed = false := by
+  cases h : flow l src dst port authed with
+  | false => rfl
+  | true =>
+    have := flow_edge l src dst port authed h
+    rw [hs, hd] at this
+    exact absurd this (by decide)
+
+theorem r1_ingress_only_r2_8444 (l : Live) (src dst : Endpoint) (port : Nat) (authed : Bool)
+    (hd : dst.ring = .r1) (h : flow l src dst port authed = true) :
+    src.ring = .r2 /\ port = 8444 /\ authed = true := by
+  have hs := flow_sound l src dst port authed h
+  have hrow : ingress.all (fun e => e.dst != .r1 || (e.src == .r2 && e.port == 8444)) = true := by
+    decide
+  cases hs.2 with
+  | intro e he =>
+    have := List.all_eq_true.mp hrow e he.1
+    grind
+
+/-- With coherent policies, every R4 pod that reaches any ring carries the one live epoch. -/
+theorem r4_single_epoch (l : Live) (hl : l.coherent) (src dst : Endpoint) (port : Nat)
+    (authed : Bool) (hs : src.ring = .r4) (h : flow l src dst port authed = true) :
+    src.epochLabel = some l.r0.label := by
+  cases (flow_sound l src dst port authed h).2 with
+  | intro e he =>
+    have hep := he.2.2.2.2 (by rw [<- he.2.1, hs])
+    simp only [Live.at, Live.coherent] at hep hl
+    rw [hep, <- hl]
+    simp
+
+/-- A completed flip cuts off every R4 pod that had access before it. -/
+theorem flip_revokes_old_epoch (l l' : Live) (hl : l.coherent) (hl' : l'.coherent)
+    (hne : Not (l.r0 = l'.r0)) (src dst dst' : Endpoint) (port port' : Nat) (authed authed' : Bool)
+    (hs : src.ring = .r4) (h : flow l src dst port authed = true) :
+    flow l' src dst' port' authed' = false := by
+  cases h' : flow l' src dst' port' authed' with
+  | false => rfl
+  | true =>
+    have h1 := r4_single_epoch l hl src dst port authed hs h
+    have h2 := r4_single_epoch l' hl' src dst' port' authed' hs h'
+    exact absurd (Epoch.label_injective _ _ (Option.some.inj (h1.symm.trans h2))) hne
+
+/-! ## Multi-hop: R2 is a cut vertex in front of R1 -/
+
+/-- `Walk x z path`: a walk along permitted edges; `path` lists the rings it visits. -/
+inductive Walk : Ring -> Ring -> List Ring -> Prop where
+  | stop (x : Ring) : Walk x x [x]
+  | hop {x y z : Ring} {path : List Ring} (hxy : edge x y = true) (rest : Walk y z path) :
+      Walk x z (x :: path)
+
+theorem r2_cuts_r1 {x : Ring} {path : List Ring} (h : Walk x .r1 path) (hx : Not (x = .r1)) :
+    List.Mem .r2 path := by
+  generalize hz : Ring.r1 = z at h
+  induction h with
+  | stop _ => exact absurd hz.symm hx
+  | @hop x y z path hxy _ ih =>
+    by_cases hy : y = .r1
+    case pos =>
+      subst hy
+      cases x <;> first | exact absurd hxy (by decide) | exact List.Mem.head _
+    case neg => exact List.Mem.tail _ (ih hy hz)
+
+/-! ## Non-vacuity: the policy is not safe merely because it blocks everything -/
+
+def Ring.canonical (r : Ring) (epoch : Option Epoch := none) : Endpoint :=
+  { ring := r, ringLabel := some r.label, epochLabel := epoch.map Epoch.label }
+
+/-- Every listed edge really carries traffic between correctly labelled pods. -/
+theorem every_edge_is_usable (l : Live) :
+    ingress.all (fun e =>
+      flow l (e.src.canonical (if e.src = .r4 then some (l.at e.dst) else none))
+        e.dst.canonical e.port true) = true := by
+  cases l with
+  | mk a b => cases a <;> cases b <;> decide
+
+theorem r4_reaches_r1_through_r2 : Walk .r4 .r1 [.r4, .r2, .r1] :=
+  .hop (by decide) (.hop (by decide) (.stop _))
+
+end RingCutover

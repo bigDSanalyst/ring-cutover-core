@@ -258,6 +258,26 @@ fi
 echo "[7/7] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
 GATE_TMP=$(mktemp -d)
 trap 'rm -rf "$GATE_TMP"; kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
+
+# Rollback first: the r0 patch reaches the API server, but kubectl reports failure (as when the reply is lost).
+mkdir "$GATE_TMP/lossy"
+cat > "$GATE_TMP/lossy/kubectl" <<EOF
+#!/bin/bash
+"$(command -v kubectl)" "\$@" || exit
+if [[ "\$*" == *"/r0-allow-r4-edge.fwd.json" ]]; then exit 1; fi
+EOF
+chmod +x "$GATE_TMP/lossy/kubectl"
+RC=0
+PATH="$GATE_TMP/lossy:$PATH" bash scripts/epoch-flip.sh t manifests || RC=$?
+[ "$RC" -eq 4 ] || { echo "FAIL: flip with a lost reply exited $RC, expected 4 (rolled back)!" >&2; exit 1; }
+for policy in "ring0-identity r0-allow-r4-edge" "ring2-inventory r2-allow-r4-edge"; do
+  read -r ns name <<<"$policy"
+  epoch=$(kubectl -n "$ns" get cnp "$name" -o jsonpath='{.spec.ingress[0].fromEndpoints[0].matchLabels.epoch}')
+  [ "$epoch" = t-plus-1 ] || { echo "FAIL: $name is on epoch=$epoch after the rollback!" >&2; exit 1; }
+done
+wait_tcp_allow ring4-edge r4-new r2-svc.ring2-inventory.svc.cluster.local 8443
+echo "  OK: a patch whose reply was lost is rolled back on both policies."
+
 python3 - "$GATE_TMP" <<'PY'
 import base64, hashlib, importlib.util, json, shutil, sys
 from datetime import datetime, timedelta, timezone

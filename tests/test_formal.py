@@ -1,0 +1,470 @@
+"""Differential tests: the compiled Lean model against the real manifests, CEL and scripts.
+
+Each test feeds the same raw input to both sides. Expected answers are never written by hand,
+because a hand-written oracle only checks the model against its author.
+
+Needs the evaluator (`cd formal && lake build`), cel-python and yq. liboqs is not needed: signature
+validity is stubbed here, and real ML-DSA-87 is covered by test_cutover_gate.py.
+"""
+import base64
+import contextlib
+import copy
+import hashlib
+import itertools
+import json
+import os
+import random
+import shutil
+import signal
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import celpy
+import pytest
+import yaml
+from celpy.adapter import json_to_cel
+
+from test_cutover_gate import MANIFESTS, R4_KEYS, REPO, _fake_cluster, _install_fake_kubectl, _live_epochs, gate
+
+EVALUATOR = REPO / "formal/.lake/build/bin/ring_cutover_check"
+RING_OF_NS = {
+    "ring0-identity": "r0-identity",
+    "ring1-store-ot": "r1-store-ot",
+    "ring2-inventory": "r2-inventory",
+    "ring3-pii": "r3-pii",
+    "ring4-edge": "r4-edge",
+}
+EPOCHS = ("t", "t-plus-1")
+EPOCH_PAIRS = tuple(itertools.product(EPOCHS, repeat=2))  # epochs pinned by the r0 and r2 manifests
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+ARTIFACT = b"evidence\n"
+
+
+def lean(queries):
+    """Run tab-separated queries through the compiled model; one answer per query."""
+    assert EVALUATOR.is_file(), "build the evaluator first: cd formal && lake build"
+    text = "".join("\t".join(map(str, q)) + "\n" for q in queries)
+    out = subprocess.run([EVALUATOR], input=text, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    answers = out.stdout.splitlines()
+    assert len(answers) == len(queries)
+    return answers
+
+
+def bits(*flags):
+    return "".join("1" if f else "0" for f in flags)
+
+
+def manifest_docs(kind):
+    for path in sorted(MANIFESTS.glob("*.yaml")):
+        for doc in yaml.safe_load_all(path.read_text(encoding="ascii")):
+            if doc["kind"] == kind:
+                yield doc
+
+
+# ---------- Policy graph ----------
+
+@pytest.mark.parametrize("direction, peers", [("ingress", "fromEndpoints"), ("egress", "toEndpoints")])
+def test_edge_tables_match_manifests(direction, peers):
+    """Both directions, separately: a rule missing on one side only would otherwise go unnoticed."""
+    rows = []
+    for doc in manifest_docs("CiliumNetworkPolicy"):
+        own_ns = doc["metadata"]["namespace"]
+        for rule in doc["spec"].get(direction, []):
+            for peer in rule.get(peers, []):
+                labels = peer["matchLabels"]
+                peer_ns = labels["k8s:io.kubernetes.pod.namespace"]
+                if peer_ns not in RING_OF_NS:
+                    assert peer_ns == "kube-system"
+                    continue
+                assert labels["ring"] == RING_OF_NS[peer_ns]
+                src, dst = (peer_ns, own_ns) if direction == "ingress" else (own_ns, peer_ns)
+                auth = rule.get("authentication") == {"mode": "required"}
+                for port in (p["port"] for tp in rule["toPorts"] for p in tp["ports"]):
+                    rows.append(f"{src}:{dst}:{port}:{auth}:{'epoch' in labels}".lower())
+    assert sorted(lean([[direction.upper()]])[0].split(",")) == sorted(rows)
+
+
+# ---------- Admission ----------
+
+FLAGS = ("hostNetwork", "hostPID", "hostIPC", "hostPath", "containers", "initContainers", "ephemeralContainers")
+
+
+def pod_object(rng, ns, ring, epoch, token, flags):
+    """Build a Pod. `None` means absent; false flags are randomly absent, false or empty,
+    and an offending container is hidden at a random position among harmless ones."""
+    spec, labels = {}, {}
+    if ring is not None:
+        labels["ring"] = ring
+    if epoch is not None:
+        labels["epoch"] = epoch
+    if token is not None:
+        spec["automountServiceAccountToken"] = token
+    for name, on in zip(FLAGS[:3], flags[:3], strict=True):
+        if on or rng.random() < 0.5:
+            spec[name] = on
+    volumes = [{"name": "tmp", "emptyDir": {}}] * rng.randint(0, 2)
+    if flags[3]:
+        volumes.insert(rng.randint(0, len(volumes)), {"name": "h", "hostPath": {"path": "/"}})
+    if volumes or rng.random() < 0.5:
+        spec["volumes"] = volumes
+    harmless = [{"name": "c"}, {"name": "c", "securityContext": {}},
+                {"name": "c", "securityContext": {"privileged": False}}]
+    for name, on in zip(FLAGS[4:], flags[4:], strict=True):
+        group = [rng.choice(harmless) for _ in range(rng.randint(name == "containers", 2))]
+        if on:
+            group.insert(rng.randint(0, len(group)), {"name": "p", "securityContext": {"privileged": True}})
+        if group:
+            spec[name] = group
+    meta = {"name": "x", "namespace": ns}
+    if labels or rng.random() < 0.5:
+        meta["labels"] = labels
+    return {"metadata": meta, "spec": spec}
+
+
+def test_admission_model_matches_real_cel():
+    """Evaluates the CEL shipped in the manifest. An evaluation error denies (failurePolicy: Fail)."""
+    [vap] = manifest_docs("ValidatingAdmissionPolicy")
+    assert vap["spec"]["failurePolicy"] == "Fail"
+    env = celpy.Environment()
+    programs = [env.program(env.compile(v["expression"])) for v in vap["spec"]["validations"]]
+
+    def cel_admits(pod):
+        activation = {"object": json_to_cel(pod)}
+        try:
+            return all(bool(p.evaluate(activation)) for p in programs)
+        except celpy.CELEvalError:
+            return False
+
+    rng = random.Random(20261224)
+    none = (False,) * 7
+    rings = (None, *RING_OF_NS.values(), "rogue", "")
+    epochs = (None, *EPOCHS, "t-plus-2", "")
+    tokens = (None, True, False)
+    # Every label/token combination, then every host-escape combination on otherwise valid pods.
+    cases = [(*c, none) for c in itertools.product(RING_OF_NS, rings, epochs, tokens)]
+    cases += [(ns, ring, "t" if ring == "r4-edge" else None, False, flags)
+              for ns, ring in RING_OF_NS.items() for flags in itertools.product((False, True), repeat=7)]
+
+    # The line protocol writes absent as "-"; no label under test has that value.
+    show = {None: "-", True: "1", False: "0"}
+    model = lean([["ADMIT", ns, "-" if ring is None else ring, "-" if epoch is None else epoch,
+                   show[token], bits(*flags)] for ns, ring, epoch, token, flags in cases])
+    for case, verdict in zip(cases, model, strict=True):
+        assert (verdict == "true") == cel_admits(pod_object(rng, *case)), case
+    # 4 inner rings (R0 with any token setting) and R4 with either epoch, each also hit by the second sweep.
+    assert model.count("true") == (3 + 3 + 2) + 5
+
+
+# ---------- Gate acceptance ----------
+
+class StubVerifier:
+    """Stands in for oqs.Signature: a signature is valid iff its bytes are b"valid"."""
+
+    def verify(self, _payload, sig, _key):
+        return sig == b"valid"
+
+
+@pytest.fixture
+def stub_oqs(monkeypatch):
+    oqs = SimpleNamespace(Signature=lambda _alg: contextlib.nullcontext(StubVerifier()))
+    monkeypatch.setattr(gate, "load_oqs", lambda: oqs)
+
+
+def key_hash(key):
+    return hashlib.sha384(key.encode()).hexdigest()
+
+
+@pytest.fixture
+def site(tmp_path):
+    """Gate inputs on disk. `pubkeys` maps each approver to the key bytes in their .pub file."""
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts/a.txt").write_bytes(ARTIFACT)
+    (tmp_path / "pubkeys").mkdir()
+    for epochs in EPOCH_PAIRS:
+        shutil.copytree(MANIFESTS, tmp_path / "+".join(epochs))
+        for name, epoch in zip(("r0-identity.yaml", "r2-inventory.yaml"), epochs, strict=True):
+            p = tmp_path / "+".join(epochs) / name
+            p.write_text(p.read_text().replace('epoch: "t-plus-1"', f'epoch: "{epoch}"'))
+    return tmp_path
+
+
+def clean_case():
+    return {
+        "last_seq": 4, "min_quorum": 2, "max_ttl": 15, "manifests": ("t-plus-1", "t-plus-1"),
+        "trusted": {"alice": "ka", "bob": "kb", "carol": "kc"},
+        "pubkeys": {"alice": "ka", "bob": "kb", "carol": "kc"},
+        "record": {
+            "ring": "R2-inventory", "target_epoch": "t-plus-1", "cutover_seq": 5, "ttl_seconds": 600,
+            "hash_ok": True, "degraded_or_look": [],
+            "checks": [{"id": "c0", "tag": "[run]", "status": "PASS", "artifact_ok": True}],
+            "sigs": [("alice", True), ("bob", True)],
+        },
+    }
+
+
+def single_changes():
+    """Every single change to a clean case, as functions; mostly values on or next to a boundary."""
+    def setter(path, value):
+        def change(case):
+            *parents, last = path
+            for key in parents:
+                case = case[key]
+            case[last] = copy.deepcopy(value)
+        return change
+
+    values = {
+        ("last_seq",): (0, 3, 4, 5, 6),
+        ("min_quorum",): (-1, 0, 1, 2, 3),
+        ("max_ttl",): (-1, 0, 1, 9, 10, 59, 60, 61),
+        ("manifests",): EPOCH_PAIRS,
+        ("record", "ring"): ("r4-edge", "ring3-pii", "R9-rogue"),
+        ("record", "target_epoch"): (*EPOCHS, "t-plus-2"),
+        ("record", "cutover_seq"): (-1, 0, 1, 3, 4, 5, 6, 2**70),
+        ("record", "ttl_seconds"): (-1, 0, 1, 899, 900, 901, 3600, 3601),
+        ("record", "hash_ok"): (False,),
+        ("record", "degraded_or_look"): (["lag"],),
+        ("record", "checks"): ([],),
+        ("record", "sigs"): ([], [("alice", True)]),
+    }
+    yield from (setter(path, v) for path, vs in values.items() for v in vs)
+    # Exactly at the TTL cap and one second past it, for caps in and just outside the allowed range.
+    for minutes, past in itertools.product((0, 1, 60, 61), (0, 1)):
+        yield lambda case, m=minutes, s=60 * minutes + past: (case.update(max_ttl=m), case["record"].update(ttl_seconds=s))
+    for who in ("alice", "bob", "carol"):
+        for table in ("trusted", "pubkeys"):
+            yield from (setter((table, who), key) for key in ("ka", "kb", "kx"))
+            yield lambda case, t=table, w=who: case[t].pop(w, None)
+    for who, valid in itertools.product(("alice", "carol", "mallory"), (True, False)):
+        yield lambda case, sig=(who, valid): case["record"]["sigs"].append(sig)
+    for cid, tag, status, ok in itertools.product(("c0", "c1"), ("[run]", "[manual]"), ("PASS", "FAIL"), (True, False)):
+        check = {"id": cid, "tag": tag, "status": status, "artifact_ok": ok}
+        yield setter(("record", "checks"), [check])
+        yield lambda case, c=check: case["record"]["checks"].append(c)
+
+
+def gate_accepts(site, case):
+    """Write the case to disk and run the real verify_attestation on it."""
+    rec, man = case["record"], site / "+".join(case["manifests"])
+    for f in (site / "pubkeys").iterdir():
+        f.unlink()
+    for who, key in case["pubkeys"].items():
+        (site / f"pubkeys/{who}.mldsa87.pub").write_text(key)
+    (site / "trusted.json").write_text(json.dumps({w: key_hash(k) for w, k in case["trusted"].items()}))
+    (site / "state.json").write_text(json.dumps({"last_seq": case["last_seq"]}))
+    good = hashlib.sha384(ARTIFACT).hexdigest()
+    (site / "record.yaml").write_text(yaml.safe_dump({
+        "ring": rec["ring"], "target_epoch": rec["target_epoch"], "cutover_seq": rec["cutover_seq"],
+        "expires_at": (NOW + timedelta(seconds=rec["ttl_seconds"])).isoformat(),
+        "manifests_sha384": gate.manifests_sha384(man) if rec["hash_ok"] else "0" * 96,
+        "degraded_or_look": rec["degraded_or_look"],
+        "checks": [{"id": c["id"], "tag": c["tag"], "status": c["status"], "artifact_file": "a.txt",
+                    "artifact_sha384": good if c["artifact_ok"] else "0" * 96} for c in rec["checks"]],
+        "quorum_signatures": [{"approver": who, "alg": "ML-DSA-87",
+                               "sig_b64": base64.b64encode(b"valid" if ok else b"forged").decode()}
+                              for who, ok in rec["sigs"]],
+    }))
+    try:
+        gate.verify_attestation(
+            site / "record.yaml", site / "artifacts", site / "pubkeys", site / "trusted.json",
+            site / "state.json", man, case["min_quorum"], case["max_ttl"], now_utc=NOW)
+    except ValueError:  # Anything else is a crash, not a verdict, and should fail the test.
+        return False
+    return True
+
+
+def model_fields(case):
+    """The same case in the evaluator's line format (first 15 fields of STEP)."""
+    rec = case["record"]
+
+    def rows(items):
+        return ",".join(items) or "-"
+
+    return [
+        case["last_seq"], case["min_quorum"], case["max_ttl"], 0, rec["ttl_seconds"],
+        bits(rec["ring"] != "R9-rogue"), rec["target_epoch"], rec["cutover_seq"], bits(rec["hash_ok"]),
+        *case["manifests"], len(rec["degraded_or_look"]),
+        rows(f"{w}:{k}" for w, k in case["trusted"].items()),
+        rows(f"{c['id']}:{bits(c['status'] == 'PASS', c['tag'] == '[run]', c['artifact_ok'])}" for c in rec["checks"]),
+        # An approver without a public key file is presented as holding a key nobody pinned.
+        rows(f"{w}:{case['pubkeys'].get(w, 'missing')}:{bits(ok)}" for w, ok in rec["sigs"]),
+    ]
+
+
+def test_gate_acceptance_matches_model(site, stub_oqs):
+    rng = random.Random(20261224)
+    singles = list(single_changes())
+    plans = [[], *([c] for c in singles), *(rng.sample(singles, rng.randint(2, 3)) for _ in range(500))]
+    cases = []
+    for plan in plans:
+        case = clean_case()
+        for change in plan:
+            change(case)
+        cases.append(case)
+    model = lean([["ACCEPTS", *model_fields(c)] for c in cases])
+    for case, verdict in zip(cases, model, strict=True):
+        assert (verdict == "true") == gate_accepts(site, case), case
+    accepted = model.count("true")
+    assert model[0] == "true" and 60 <= accepted <= len(cases) - 60, f"degenerate sample: {accepted} accepted"
+
+
+# ---------- Gate transitions through the real epoch-flip.sh ----------
+
+def fault_cases():
+    """Every distinguishable path through epoch-flip.sh, as the model's `Faults`. A patch is applied (1),
+    refused (0), or applied but reported as failed because the reply was lost (?)."""
+    ok = {"preflight": "1", "barrier": "1", "read_back": "1", "late_ok": "1",
+          "patch_r2": "1", "patch_r0": "1", "undo_r0": "1", "undo_r2": "1"}
+
+    def rollback(cause, *undone):
+        yield {**ok, **cause, "read_back": "0"}
+        for how in itertools.product("10?", repeat=len(undone)):
+            yield {**ok, **cause, **dict(zip(undone, how, strict=True))}
+
+    yield from (ok, {**ok, "preflight": "0"}, {**ok, "late_ok": "0"})
+    yield from rollback({"patch_r2": "0"})
+    yield from rollback({"patch_r2": "?"}, "undo_r2")
+    yield from rollback({"patch_r0": "0"}, "undo_r2")
+    yield from rollback({"patch_r0": "?"}, "undo_r0", "undo_r2")
+    yield from rollback({"barrier": "0"}, "undo_r0", "undo_r2")
+
+
+def fault_id(faults):
+    return "+".join(k + {"0": "", "?": "_lost"}[v] for k, v in faults.items() if v != "1") or "clean"
+
+
+@pytest.mark.skipif(shutil.which("yq") is None, reason="yq v4 not installed")
+@pytest.mark.parametrize("target", EPOCHS)
+@pytest.mark.parametrize("faults", list(fault_cases()), ids=fault_id)
+def test_gate_step_matches_model(site, stub_oqs, monkeypatch, faults, target):
+    """Real run_cli -> validate-cnp.sh -> epoch-flip.sh against a fault-injecting kubectl."""
+    old = EPOCHS[target == "t"]
+    case = clean_case()
+    case["record"]["target_epoch"], case["manifests"] = target, (target, target)
+    assert gate_accepts(site, case)  # also writes the files that run_cli reads
+
+    cluster = _fake_cluster(old_epoch=old)
+    if faults["preflight"] == "0":
+        cluster["ccnp"] = [{"metadata": {"name": "rogue"}}]
+    cluster["stale"] = faults["barrier"] == "0"
+    cluster["late_ccnp"] = faults["late_ok"] == "0"
+    cluster["fail_read_back"] = faults["read_back"] == "0"
+    # A patch is identified by the policy and the epoch it sets.
+    patches = {"patch_r2": [R4_KEYS[1], target], "patch_r0": [R4_KEYS[0], target],
+               "undo_r0": [R4_KEYS[0], old], "undo_r2": [R4_KEYS[1], old]}
+    cluster["fail_patches"] = [patch for name, patch in patches.items() if faults[name] == "0"]
+    cluster["lost_replies"] = [patch for name, patch in patches.items() if faults[name] == "?"]
+    bindir, state_file = _install_fake_kubectl(site, cluster)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_KUBE_STATE", str(state_file))
+    monkeypatch.setattr(gate, "verify_attestation", lambda *a, _real=gate.verify_attestation: _real(*a, now_utc=NOW))
+
+    argv = ["--record", site / "record.yaml", "--artifacts-dir", site / "artifacts", "--pubkeys-dir", site / "pubkeys",
+            "--trusted-keys", site / "trusted.json", "--state-file", site / "state.json",
+            "--manifests-dir", site / f"{target}+{target}", "--execute"]
+    live = (old, old)
+    for attempt in ("first", "replay"):
+        case["last_seq"] = json.loads((site / "state.json").read_text())["last_seq"]
+        outcome = "".join(faults.values())
+        [answer] = lean([["STEP", *model_fields(case), *live, 1, 1, outcome[:4], outcome[4:], 4]])
+        code = gate.run_cli([str(a) for a in argv], _require_cluster=False)
+        live = tuple(_live_epochs(json.loads(state_file.read_text())))
+        seq = json.loads((site / "state.json").read_text())["last_seq"]
+        assert answer.split("\t") == [str(seq), *live, str(code)], attempt
+    assert code == 1, "the replay must be blocked"
+
+
+# ---------- Exit codes and file handling that the model relies on ----------
+
+def test_flip_failure_exit_codes_stay_disjoint():
+    failures = [gate._post_consume_exit(rc) for rc in (*range(1, 256), *range(-64, 0))]
+    assert gate._post_consume_exit(0) == 0
+    assert all(21 <= code <= 255 for code in failures)
+    # 20 + 236 would be 256, which the OS reports as success.
+    assert gate._post_consume_exit(236) == 255
+    assert gate._post_consume_exit(-signal.SIGKILL) == 20 + 128 + 9
+
+
+@pytest.mark.parametrize("name", ["record.yaml", "trusted.json", "state.json", "t-plus-1+t-plus-1/r4-edge.yaml"])
+def test_gate_inputs_must_be_regular_files(site, stub_oqs, name):
+    case = clean_case()
+    assert gate_accepts(site, case)
+    args = (site / "record.yaml", site / "artifacts", site / "pubkeys", site / "trusted.json",
+            site / "state.json", site / "t-plus-1+t-plus-1", 2)
+    real = site / "real"
+    (site / name).rename(real)
+    (site / name).symlink_to(real)
+    with pytest.raises(ValueError, match="without following symlinks|Non-regular entry"):
+        gate.verify_attestation(*args, now_utc=NOW)
+
+
+def test_fifo_is_rejected_without_blocking(tmp_path):
+    os.mkfifo(tmp_path / "record")
+    code = f"import sys; sys.path.insert(0, {str(REPO / 'scripts')!r}); import cutover_gate as g, pathlib; " \
+           f"g._read_regular_nofollow(pathlib.Path({str(tmp_path / 'record')!r}))"
+    res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=10)
+    assert "Non-regular file rejected" in res.stderr
+
+
+# ---------- What verify_lean.sh makes of the kernels' answers ----------
+
+BWRAP = shutil.which("bwrap")
+needs_sandbox = pytest.mark.skipif(
+    not BWRAP or subprocess.run([BWRAP, "--ro-bind", "/", "/", "--unshare-all", "true"]).returncode != 0,
+    reason="bubblewrap cannot create namespaces here")
+
+
+@pytest.fixture(scope="module")
+def small_export(tmp_path_factory):
+    """One theorem and what it depends on, so that all six kernels are done in under a second."""
+    prefix = subprocess.check_output(["lean", "--print-prefix"], cwd=REPO / "formal", text=True).strip()
+    path = tmp_path_factory.mktemp("export") / "export.ndjson"
+    with path.open("w") as out:
+        subprocess.run(["lake", "env", f"{prefix}/bin/leanexport", "RingCutover", "--", "RingCutover.r2_cuts_r1"],
+                       cwd=REPO / "formal", stdout=out, check=True)
+    return path
+
+
+def check_kernels(export, bindir=None):
+    env = {k: v for k, v in os.environ.items() if k != "LEAN_CHECK_NO_SANDBOX"}
+    if bindir:
+        env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
+    return subprocess.run(["bash", REPO / "formal/check_kernels.sh", export], capture_output=True, text=True, env=env)
+
+
+@needs_sandbox
+@pytest.mark.parametrize("fault, code", [
+    ("", 0),
+    ("[[ $* == */nanoda_bin* ]] && kill -KILL $$", 3),
+    ("[[ $* == */lean4lean* ]] && exit 134", 1),  # an abort is how lean4lean rejects a proof
+    ("[[ $* == */nanoda_bin* ]] && kill -KILL $$; [[ $* == */con-ron* ]] && exit 1", 1),
+    ("exit 1", 2),  # no user namespaces, as in Colab
+], ids=["accepted", "killed", "aborted", "killed-and-rejected", "no-sandbox"])
+def test_kernel_outcomes_are_told_apart(small_export, tmp_path, fault, code):
+    """The real `lake check --paranoid`, with a fault injected where it starts a kernel in the sandbox."""
+    (tmp_path / "bwrap").write_text(f'#!/bin/bash\n{fault}\nexec {BWRAP} "$@"\n')
+    (tmp_path / "bwrap").chmod(0o755)
+    res = check_kernels(small_export, tmp_path)
+    assert res.returncode == code, res.stdout + res.stderr
+
+
+@needs_sandbox
+def test_every_kernel_rejects_a_forged_proof(small_export, tmp_path):
+    records = [json.loads(line) for line in small_export.read_text().splitlines()]
+    *_, other, last = (r["thm"] for r in records if "thm" in r)
+    last["type"] = other["type"]  # the old proof now claims a different statement
+    forged = tmp_path / "forged.ndjson"
+    forged.write_text("".join(json.dumps(r) + "\n" for r in records))
+    res = check_kernels(forged)
+    assert (res.returncode, res.stdout.count("kernel rejected the solution")) == (1, 6), res.stdout + res.stderr
+
+
+# ---------- Release bundle ----------
+
+def test_sha384sums_covers_every_tracked_file():
+    """`sha384sum -c` alone passes when a file is missing from the list."""
+    tracked = set(subprocess.check_output(["git", "ls-files"], cwd=REPO, text=True).splitlines())
+    listed = {line.split("  ", 1)[1] for line in (REPO / "SHA384SUMS").read_text().splitlines()}
+    assert listed == tracked - {"SHA384SUMS"}

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
-# v12.1: full-cluster live-vs-disk CNP/CCNP drift check + atomic full-/spec JSON-patch
-#        epoch flip + rollback on patch or barrier failure + per-node cilium-dbg barrier.
+# Full-cluster live-vs-disk CNP/CCNP drift check + atomic full-/spec JSON-patch epoch flip
+# + confirmed rollback on patch or barrier failure + per-node cilium-dbg barrier.
+# Exit codes (cutover_gate.py adds 20):
+#   0    flipped, all agents converged
+#   1-5  epochs unchanged: preflight failed, or the flip was rolled back and the old specs read back
+#   6    rollback not confirmed: r0 and r2 may be on different epochs
+#   7    flipped, but the post-barrier CCNP re-check failed: a cluster-wide policy may be overriding it
 set -euo pipefail
 NEW_EPOCH="${1:?usage: epoch-flip.sh <t|t-plus-1> [manifests_dir]}"
 MANIFESTS_DIR="${2:-manifests}"
@@ -182,25 +187,38 @@ apply_patch_file() {
   kubectl -n "$ns" patch cnp "$name" --type=json --patch-file "$pfile"
 }
 
-rollback_both() {
-  echo "ROLLBACK: reverting r0-allow-r4-edge and r2-allow-r4-edge to $OLD_EPOCH..." >&2
-  RB_FAIL=0
-  apply_patch_file ring0-identity  r0-allow-r4-edge "$PATCH_TMP/r0-allow-r4-edge.rev.json" || RB_FAIL=1
-  apply_patch_file ring2-inventory r2-allow-r4-edge "$PATCH_TMP/r2-allow-r4-edge.rev.json" || RB_FAIL=1
-  if [ "$RB_FAIL" -ne 0 ]; then
-    echo "CRITICAL: rollback failed -- R4-edge epoch state is indeterminate" >&2
-    exit 6
-  fi
+# Restore one policy. A failed kubectl patch may still have been applied (the reply was lost), so its
+# exit status is ignored, forward and back: only the live spec, read back, says where the policy is.
+undo() {
+  local ns="$1" name="$2"
+  apply_patch_file "$ns" "$name" "$PATCH_TMP/$name.rev.json" || true
+  kubectl -n "$ns" get cnp "$name" -o json | python3 -c '
+import json, sys
+old_spec = json.load(open(sys.argv[1]))[0]["value"]
+sys.exit(json.load(sys.stdin)["spec"] != old_spec)' "$PATCH_TMP/$name.fwd.json"
 }
 
-apply_patch_file ring2-inventory r2-allow-r4-edge "$PATCH_TMP/r2-allow-r4-edge.fwd.json"
-if ! apply_patch_file ring0-identity r0-allow-r4-edge "$PATCH_TMP/r0-allow-r4-edge.fwd.json"; then
-  echo "ERROR: r0 atomic /spec patch failed -- rolling back r2 to $OLD_EPOCH" >&2
-  apply_patch_file ring2-inventory r2-allow-r4-edge "$PATCH_TMP/r2-allow-r4-edge.rev.json" || {
-    echo "CRITICAL: r2 rollback failed -- R4-edge epoch state is indeterminate" >&2
+rollback_and_exit() {
+  local code="$1" confirmed=1
+  echo "ROLLBACK: reverting r0-allow-r4-edge and r2-allow-r4-edge to $OLD_EPOCH..." >&2
+  undo ring0-identity  r0-allow-r4-edge || confirmed=0
+  undo ring2-inventory r2-allow-r4-edge || confirmed=0
+  if [ "$confirmed" = 0 ]; then
+    echo "CRITICAL: rollback not confirmed -- R4-edge epoch state is indeterminate" >&2
     exit 6
-  }
-  exit 4
+  fi
+  exit "$code"
+}
+
+# From the first patch on, every failure is handled below. A message that cannot be written (log disk full,
+# reader gone) must not end the script with the epochs flipped or split.
+set +e
+trap '' PIPE
+
+if ! { apply_patch_file ring2-inventory r2-allow-r4-edge "$PATCH_TMP/r2-allow-r4-edge.fwd.json" &&
+       apply_patch_file ring0-identity  r0-allow-r4-edge "$PATCH_TMP/r0-allow-r4-edge.fwd.json"; }; then
+  echo "ERROR: atomic /spec patch failed" >&2
+  rollback_and_exit 4
 fi
 echo "PATCHED: epoch $OLD_EPOCH -> $NEW_EPOCH on both R4-edge policies (verifying datapath barrier...)"
 
@@ -209,29 +227,27 @@ for pod in "${CILIUM_PODS[@]}"; do
   if ! kubectl -n kube-system exec "$pod" -c cilium-agent -- \
        cilium-dbg policy wait "$target_rev" --max-wait-time 30; then
     echo "ERROR: $pod did not reach revision >= $target_rev within 30s" >&2
-    rollback_both
-    exit 5
+    rollback_and_exit 5
   fi
   pol_out=$(kubectl -n kube-system exec "$pod" -c cilium-agent -- cilium-dbg policy get 2>/dev/null) || pol_out=""
   if [[ "$pol_out" != *"\"$NEW_EPOCH\""* ]]; then
     echo "ERROR: $pod policy store does not reflect epoch=$NEW_EPOCH" >&2
-    rollback_both
-    exit 5
+    rollback_and_exit 5
   fi
   if [[ "$pol_out" == *"\"$OLD_EPOCH\""* ]]; then
     echo "ERROR: $pod policy store still admits epoch=$OLD_EPOCH" >&2
-    rollback_both
-    exit 5
+    rollback_and_exit 5
   fi
 done
 # Post-barrier CCNP re-check (fail-closed: narrows race window for late cluster-wide policies)
 if ! LATE_CCNP=$(kubectl get ccnp -o json | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('items', [])))"); then
-  echo "ERROR: Post-barrier CCNP re-check failed (kubectl/JSON error); manual inspection required!" >&2
-  exit 5
+  echo "ERROR: Post-barrier CCNP re-check failed (kubectl/JSON error); epoch=$NEW_EPOCH is live, manual inspection required!" >&2
+  exit 7
 fi
 if [ "$LATE_CCNP" != "0" ]; then
-  echo "ERROR: Post-barrier CCNP drift detected ($LATE_CCNP CCNP(s) present); manual inspection required!" >&2
-  exit 5
+  echo "ERROR: Post-barrier CCNP drift detected ($LATE_CCNP CCNP(s) present); epoch=$NEW_EPOCH is live, manual inspection required!" >&2
+  exit 7
 fi
 
 echo "OK: all ${#CILIUM_PODS[@]} Cilium agent(s) converged to >= PRE_REV+2 with epoch=$NEW_EPOCH."
+exit 0
