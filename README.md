@@ -36,6 +36,8 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | Theorem | Statement |
 |---|---|
 | `admits_iff` | exactly which pods the admission guard admits |
+| `r0_token_exempt` | whether an R0 pod is admitted never depends on how it gets its service account token |
+| `blocked_caps_unreachable` | no admitted pod gets `ALL`, `SYS_ADMIN`, `NET_ADMIN` or `SYS_PTRACE`, however the name is spelled |
 | `edge_iff` | the eight permitted ring-to-ring edges; every other pair is blocked |
 | `r4_r1_airgap` | R4 never reaches R1 directly, whatever epochs are live, so also mid-flip and after a failed rollback |
 | `r2_cuts_r1` | every multi-hop path into R1 goes through R2 |
@@ -59,13 +61,15 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 ## Verification (`[run]` in CI)
 
-- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including offline `epoch-flip.sh` tests against a fake `kubectl` and `pq-verify` ACVP reference checks (1566/1566).
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, `ValidatingAdmissionPolicy` deny-message probes, live datapath/DNS/air-gap checks, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, and live replay rejection.
+- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including offline `epoch-flip.sh` tests against a fake `kubectl`.
+- **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, `ValidatingAdmissionPolicy` type check and probes in all 5 rings, live datapath/DNS/air-gap checks, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, and live replay rejection.
 
 ## Honest Limits
 
 - The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
-- The admission guard rejects host namespaces, `hostPath` and `privileged`, but not added Linux capabilities (e.g. `SYS_ADMIN`), `hostPort`, or a service-account token mounted through an explicit `projected` volume.
+- The admission guard rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring, and automounted or projected service account tokens outside `ring0-identity`. It does not reject other powerful capabilities (e.g. `SYS_MODULE`), or a token stored in a `Secret`.
+- The guard sees a pod when it is created or updated. Pods that were running before the guard was applied keep running, and updates to those that break a rule are refused.
 - Attestation signatures bind the `manifests/` directory and `[run]` artifacts, not the repository scripts (`validate-cnp.sh`, `epoch-flip.sh`) themselves.
 - `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository; for out-of-band verification, pin a release commit or tag (`v12.3.0`).
 - Live drift check and JSON-patch are atomic per policy object, not across the full cluster inventory.

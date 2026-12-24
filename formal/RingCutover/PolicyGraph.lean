@@ -49,22 +49,28 @@ theorem Epoch.label_injective (a b : Epoch) (h : a.label = b.label) : a = b := b
 
 /-! ## Admission: `ring-label-integrity-guard`, one definition per CEL validation -/
 
+/-- What the guard reads from a container. Capability names are raw strings, as written in the pod. -/
+structure Container where
+  privileged : Bool
+  hostPort : Bool
+  addedCaps : List String
+
 structure Pod where
   ring : Ring
   ringLabel : Option String
   epochLabel : Option String
   automountToken : Option Bool
+  projectedToken : Bool
   hostNetwork : Bool
   hostPID : Bool
   hostIPC : Bool
   hostPath : Bool
-  privContainer : Bool
-  privInit : Bool
-  privEphemeral : Bool
+  containers : List Container
+  initContainers : List Container
+  ephemeralContainers : List Container
 
-def Pod.hostEscape (p : Pod) : Bool :=
-  p.hostNetwork || p.hostPID || p.hostIPC || p.hostPath ||
-  p.privContainer || p.privInit || p.privEphemeral
+def Pod.allContainers (p : Pod) : List Container :=
+  p.containers ++ p.initContainers ++ p.ephemeralContainers
 
 def admitRing (p : Pod) : Bool := p.ringLabel == some p.ring.label
 
@@ -73,10 +79,31 @@ def admitEpoch (p : Pod) : Bool :=
     p.epochLabel == some Epoch.t.label || p.epochLabel == some Epoch.tPlus1.label
   else p.epochLabel == none
 
-def admitToken (p : Pod) : Bool := p.ring = .r0 || p.automountToken == some false
+/-- R0 talks to the API server, so only its pods may hold a service account token. -/
+def admitToken (p : Pod) : Bool :=
+  p.ring = .r0 || p.automountToken == some false && !p.projectedToken
+
+def admitHost (p : Pod) : Bool :=
+  !p.hostNetwork && !p.hostPID && !p.hostIPC && !p.hostPath &&
+  p.allContainers.all fun c => !c.privileged
+
+def blockedCaps : List String := ["ALL", "SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE"]
+
+/-- Whether an upper-case name means `cap`. CRI-O and Docker accept the `CAP_` prefix, too. -/
+def means (name : List Char) (cap : String) : Bool :=
+  name == cap.toList || name == "CAP_".toList ++ cap.toList
+
+def isCapChar (c : Char) : Bool := c.isAlpha || c == '_'
+
+def admitCap (name : String) : Bool :=
+  name.toList.all isCapChar && !blockedCaps.any (means (name.toList.map Char.toUpper))
+
+/-- Applies to every ring, also to R0. -/
+def admitPortsAndCaps (p : Pod) : Bool :=
+  p.allContainers.all fun c => !c.hostPort && c.addedCaps.all admitCap
 
 def admits (p : Pod) : Bool :=
-  admitRing p && admitEpoch p && admitToken p && !p.hostEscape
+  admitRing p && admitEpoch p && admitToken p && admitHost p && admitPortsAndCaps p
 
 /-- Exact characterisation: not just what the guard forbids, but everything it admits. -/
 theorem admits_iff (p : Pod) :
@@ -84,8 +111,10 @@ theorem admits_iff (p : Pod) :
       p.ringLabel = some p.ring.label /\
       (if p.ring = .r4 then Exists fun e : Epoch => p.epochLabel = some e.label
        else p.epochLabel = none) /\
-      (p.ring = .r0 \/ p.automountToken = some false) /\
-      p.hostEscape = false := by
+      (p.ring = .r0 \/ p.automountToken = some false /\ p.projectedToken = false) /\
+      (p.hostNetwork = false /\ p.hostPID = false /\ p.hostIPC = false /\ p.hostPath = false) /\
+      (forall c, List.Mem c p.allContainers -> c.privileged = false /\ c.hostPort = false /\
+        forall name, List.Mem name c.addedCaps -> admitCap name = true) := by
   have epochs : (Exists fun e : Epoch => p.epochLabel = some e.label) <->
       p.epochLabel = some Epoch.t.label \/ p.epochLabel = some Epoch.tPlus1.label :=
     Iff.intro
@@ -93,8 +122,34 @@ theorem admits_iff (p : Pod) :
         cases h with
         | intro e he => cases e <;> simp [he])
       (fun h => h.elim (fun h => Exists.intro .t h) (fun h => Exists.intro .tPlus1 h))
-  rw [epochs]
+  have containers : (admitHost p && admitPortsAndCaps p) = true <->
+      (p.hostNetwork = false /\ p.hostPID = false /\ p.hostIPC = false /\ p.hostPath = false) /\
+      (forall c, List.Mem c p.allContainers -> c.privileged = false /\ c.hostPort = false /\
+        forall name, List.Mem name c.addedCaps -> admitCap name = true) := by
+    simp only [admitHost, admitPortsAndCaps, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true']
+    exact Iff.intro
+      (fun h => And.intro (by simp [h.1.1]) fun c hc => And.intro (h.1.2 c hc) (h.2 c hc))
+      (fun h => And.intro (And.intro (by simp [h.1]) fun c hc => (h.2 c hc).1) fun c hc => (h.2 c hc).2)
+  rw [epochs, <- containers]
   by_cases h4 : p.ring = .r4 <;> simp [admits, admitRing, admitEpoch, admitToken, h4, and_assoc]
+
+/-- How an R0 pod gets its token, mounted by Kubernetes or projected explicitly, never matters. -/
+theorem r0_token_exempt (p : Pod) (h : p.ring = .r0) (automount : Option Bool) (projected : Bool) :
+    admits { p with automountToken := automount, projectedToken := projected } = admits p := by
+  simp [admits, admitRing, admitEpoch, admitToken, admitHost, admitPortsAndCaps, Pod.allContainers, h]
+
+/-- No admitted pod gets a blocked capability, however its name is spelled. `upper` is the container
+runtime's case mapping, and may do anything to letters outside ASCII: with Go's `strings.ToUpper`,
+as in containerd, a dotless i becomes `I`. So `admitCap` refuses such letters. -/
+theorem blocked_caps_unreachable (p : Pod) (h : admits p = true)
+    (c : Container) (hc : List.Mem c p.allContainers) (name : String) (hn : List.Mem name c.addedCaps)
+    (upper : Char -> Char) (hu : forall a, isCapChar a = true -> upper a = a.toUpper)
+    (cap : String) (hcap : List.Mem cap blockedCaps) :
+    means (name.toList.map upper) cap = false := by
+  have hok := (((admits_iff p).mp h).2.2.2.2 c hc).2.2 name hn
+  simp only [admitCap, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true'] at hok
+  rw [List.map_congr_left fun a ha => hu a (hok.1 a ha)]
+  exact Bool.eq_false_iff.mpr (List.any_eq_false.mp hok.2 cap hcap)
 
 /-- Anti-spoofing: two admitted pods with the same ring label live in the same namespace. -/
 theorem admitted_label_pins_ring (p q : Pod) (hp : admits p = true) (hq : admits q = true)

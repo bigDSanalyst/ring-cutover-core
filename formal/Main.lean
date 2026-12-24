@@ -64,15 +64,24 @@ def showEdge (e : Edge) : String :=
 
 def showEdges (es : List Edge) : String := ",".intercalate (es.map showEdge)
 
+/-- `privileged:hostPort:capabilities`, with the added capabilities joined by `+`. -/
+def parseContainers (s : String) : Option (List Container) := do
+  (<- parseRows 3 s).mapM fun
+    | [privileged, hostPort, caps] => do
+      some { privileged := (<- parseBool privileged), hostPort := (<- parseBool hostPort),
+             addedCaps := if caps == "-" then [] else caps.splitOn "+" }
+    | _ => none
+
 def evalAdmit : List String -> Option String
-  | [ring, ringLabel, epochLabel, token, flags] => do
-    let [hostNetwork, hostPID, hostIPC, hostPath, privContainer, privInit, privEphemeral] <-
-      parseBits flags | none
+  | [ring, ringLabel, epochLabel, token, flags, containers, initContainers, ephemeralContainers] => do
+    let [projectedToken, hostNetwork, hostPID, hostIPC, hostPath] <- parseBits flags | none
     let automountToken <- if token == "-" then some none else (parseBool token).map some
     let pod : Pod := {
       ring := (<- parseRing ring), ringLabel := parseLabel ringLabel,
-      epochLabel := parseLabel epochLabel, automountToken,
-      hostNetwork, hostPID, hostIPC, hostPath, privContainer, privInit, privEphemeral }
+      epochLabel := parseLabel epochLabel, automountToken, projectedToken,
+      hostNetwork, hostPID, hostIPC, hostPath, containers := (<- parseContainers containers),
+      initContainers := (<- parseContainers initContainers),
+      ephemeralContainers := (<- parseContainers ephemeralContainers) }
     some s!"{admits pod}"
   | _ => none
 

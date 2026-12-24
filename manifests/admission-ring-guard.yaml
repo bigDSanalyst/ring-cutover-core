@@ -32,9 +32,11 @@ spec:
     message: 'ring-label-integrity-guard: ring4-edge pods require epoch in [''t'',
       ''t-plus-1'']; epoch label forbidden outside ring4-edge'
   - expression: object.metadata.namespace == 'ring0-identity' || (has(object.spec.automountServiceAccountToken)
-      && object.spec.automountServiceAccountToken == false)
+      && object.spec.automountServiceAccountToken == false && (!has(object.spec.volumes)
+      || object.spec.volumes.all(v, !has(v.projected) || !has(v.projected.sources)
+      || type(v.projected.sources) != list || v.projected.sources.all(s, !has(s.serviceAccountToken)))))
     message: 'ring-label-integrity-guard: pods outside ring0-identity must explicitly
-      set automountServiceAccountToken: false'
+      set automountServiceAccountToken: false and must not mount a projected serviceAccountToken'
   - expression: '!(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID)
       && object.spec.hostPID) && !(has(object.spec.hostIPC) && object.spec.hostIPC)
       && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath)))
@@ -45,6 +47,21 @@ spec:
       !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged))'
     message: 'ring-label-integrity-guard: pods and ephemeralContainers must not use
       hostNetwork, hostPID, hostIPC, hostPath, or privileged securityContext'
+  - expression: object.spec.containers.all(c, (!has(c.ports) || c.ports.all(p, !has(p.hostPort)
+      || p.hostPort == 0)) && (!has(c.securityContext) || !has(c.securityContext.capabilities)
+      || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n,
+      !n.matches('[^A-Za-z_]') && !n.matches('(?i)^(CAP_)?(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE)$'))))
+      && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, (!has(c.ports)
+      || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && (!has(c.securityContext)
+      || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)
+      || c.securityContext.capabilities.add.all(n, !n.matches('[^A-Za-z_]') && !n.matches('(?i)^(CAP_)?(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE)$')))))
+      && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c,
+      (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && (!has(c.securityContext)
+      || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)
+      || c.securityContext.capabilities.add.all(n, !n.matches('[^A-Za-z_]') && !n.matches('(?i)^(CAP_)?(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE)$')))))
+    message: 'ring-label-integrity-guard: containers must not use hostPort or add
+      ALL, SYS_ADMIN, NET_ADMIN or SYS_PTRACE in any spelling; capability names consist
+      of letters and underscores'
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
