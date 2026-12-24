@@ -67,7 +67,7 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 ## Check Running Pods
 
-The guard and `baseline` do not touch pods that are already running. These two dry runs change nothing. They list the running pods that break the current rules, also those admitted under older ones:
+The guard and `baseline` do not touch pods that are already running. These two dry runs change nothing and find the running pods that break the current rules, also those admitted under older ones. If several pods in a namespace break the same `baseline` rules, the first command names only one of them and counts the others; once that one is gone, it names the next. The second command names every pod that breaks the guard.
 
 ```bash
 # baseline, whether or not its label is on yet (for a version newer than the cluster, its latest rules apply)
