@@ -55,7 +55,7 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | `exit_code_determines_epochs` | the table above, except the signal row, which is not modelled |
 | `run_coherent` | R0 and R2 stay on the same epoch unless some run exited `26` |
 
-`formal/verify_lean.sh` scans the source, audits the axioms of everything in the compiled environment, and has six independent kernels re-check the theorems (`lake check --paranoid`). It needs `bubblewrap`. Its exit code separates a rejected proof (`1`) from a check that could not run (`2`) or whose kernel was killed (`3`).
+`formal/verify_lean.sh` scans the source, audits the axioms of everything in the compiled environment, and has the six kernels that come with Lean re-check the theorems (`lake check --paranoid`): Lean's own, a hardened build of it, `lean4lean`, `nanoda`, `con-leche` and its port `con-ron`. It needs `bubblewrap`. Its exit code separates a rejected proof (`1`) from a check that could not run (`2`) or whose kernel was killed (`3`).
 
 `tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation`, and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart.
 
@@ -75,7 +75,7 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 ## Upgrade from v12.3.0
 
-1. In R1-R4, every pod now needs the settings below, or Kubernetes refuses it the next time it is created. Change the workloads first. The next section shows how to find running pods that lack something; a `CronJob` or a workload scaled to zero has no pod to find.
+1. In R1-R4, every pod now needs the settings below, or Kubernetes refuses it the next time it is created. It also refuses some types of volumes there, such as `nfs`. Change the workloads first. The next section shows how to find running pods that lack something; a `CronJob` or a workload scaled to zero has no pod to find.
 
    ```yaml
    spec:
@@ -92,6 +92,8 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
    ```bash
    (cd scripts && echo "scripts_sha384:" && sha384sum cutover_gate.py epoch-flip.sh validate-cnp.sh | awk '{ print "  " $2 ": " $1 }')
    ```
+
+5. On pods in R1-R4, `kubectl debug` now needs `--profile=restricted`. Its other profiles are refused there.
 
 ## Check Existing Pods and Secrets
 
