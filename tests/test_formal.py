@@ -4,7 +4,8 @@ Each test feeds the same raw input to both sides. Expected answers are never wri
 because a hand-written oracle only checks the model against its author.
 
 Needs the evaluator (`cd formal && lake build`), cel-python and yq. liboqs is not needed: signature
-validity is stubbed here, and real ML-DSA-87 is covered by test_cutover_gate.py.
+validity is stubbed here, and real ML-DSA-87 is covered by test_cutover_gate.py. cel-python stands in
+for the API server, and a real one is covered by scripts/live-kind-test.sh.
 """
 import base64
 import contextlib
@@ -177,6 +178,28 @@ def admit_query(pod):
                  *(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
                  any("hostPath" in v for v in volumes)),
             *(",".join(map(row, spec.get(group, []))) or "-" for group in GROUPS)]
+
+
+def _has(self, exprlist):
+    """has(a.b.c) as in Kubernetes: an error if a.b is missing. cel-python says false, which hides a forgotten check."""
+    select = exprlist
+    while select.data != "member_dot":
+        [select] = select.children
+    parent, field = self.visit(select.children[0]), select.children[1]
+    return parent if isinstance(parent, celpy.CELEvalError) else celpy.celtypes.BoolType(field in parent)
+
+
+celpy.evaluation.Evaluator.macro_has_eval = _has
+
+
+def test_has_needs_the_parent():
+    """The answers of Kubernetes 1.31.4 and 1.38.0."""
+    env = celpy.Environment()
+    program = env.program(env.compile("has(object.a.b)"))
+    assert program.evaluate({"object": json_to_cel({"a": {"b": 1}})})
+    assert not program.evaluate({"object": json_to_cel({"a": {}})})
+    with pytest.raises(celpy.CELEvalError):
+        program.evaluate({"object": json_to_cel({})})
 
 
 @pytest.fixture(scope="module")
