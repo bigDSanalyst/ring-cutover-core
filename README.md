@@ -59,7 +59,8 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 ## Verification (`[run]` in CI)
 
-- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including offline `epoch-flip.sh` tests against a fake `kubectl` and `pq-verify` ACVP reference checks (1566/1566).
+- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including offline `epoch-flip.sh` tests against a fake `kubectl`.
+- **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
 - **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, `ValidatingAdmissionPolicy` deny-message probes, live datapath/DNS/air-gap checks, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, and live replay rejection.
 
 ## Honest Limits

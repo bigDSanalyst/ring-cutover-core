@@ -52,21 +52,29 @@ jobs:
       - name: Run offline gate & validator mutation suite
         run: pytest -v tests/test_cutover_gate.py
 
-      - name: Audit liboqs ML-DSA-87 shared object with pq-verify
+      - name: Install pq-verify & run its NIST ACVP reference checks
         uses: bigDSanalyst/pq-verify@v2.22.0
-        with:
-          audit: dsa
-          library: /usr/local/lib/liboqs.so
-          param-set: ML-DSA-87
-          fail-on-finding: false
-          sarif-file: audit/pq-verify-mldsa87.sarif
 
-      - name: Print pq-verify SARIF findings
-        if: always()
+      # liboqs holds three ML-DSA-87 implementations: the public API, which the gate uses, and two backends.
+      # pq-verify audits one at a time. It fails on a finding, and also if it cannot audit the one it is given.
+      - name: Audit all three ML-DSA-87 implementations in liboqs with pq-verify
         run: |
-          if [ -f audit/pq-verify-mldsa87.sarif ]; then
-            jq -r '.runs[].results[] | "\(.ruleId) [\(.level)] \(.message.text)"' audit/pq-verify-mldsa87.sarif
-          fi
+          mkdir audit
+          rc=0
+          for prefix in OQS_SIG_ml_dsa_87_ PQCP_MLDSA_NATIVE_MLDSA87_C_ PQCP_MLDSA_NATIVE_MLDSA87_X86_64_; do
+            pq-verify --audit-dsa /usr/local/lib/liboqs.so ML-DSA-87 --symbol-prefix "$prefix" \
+              --sarif "audit/$prefix.sarif" || rc=1
+          done
+          # Code scanning takes one run per tool and job, so the three reports become one.
+          jq -s '(map(.runs[0].results[])) as $results | (map(.runs[0].tool.driver.rules[]) | unique_by(.id)) as $rules
+                 | .[0] | .runs[0].results = $results | .runs[0].tool.driver.rules = $rules' audit/*.sarif > pq-verify.sarif
+          exit $rc
+
+      - name: Upload audit findings to code scanning
+        if: ${{ !cancelled() && hashFiles('pq-verify.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: pq-verify.sarif
 
   formal-lean:
     name: Lean Model (six kernels) & Differential Tests
