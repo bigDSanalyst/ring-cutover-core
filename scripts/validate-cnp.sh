@@ -166,19 +166,25 @@ KUBE_DNS_LABELS = {
     "k8s:io.kubernetes.pod.namespace": "kube-system",
     "k8s:k8s-app": "kube-dns",
 }
-EXPECTED_VAP_EXPRS = [
+POD_GUARD_EXPRS = [
     "has(object.metadata.labels) && 'ring' in object.metadata.labels && ((object.metadata.namespace == 'ring0-identity' && object.metadata.labels['ring'] == 'r0-identity') || (object.metadata.namespace == 'ring1-store-ot' && object.metadata.labels['ring'] == 'r1-store-ot') || (object.metadata.namespace == 'ring2-inventory' && object.metadata.labels['ring'] == 'r2-inventory') || (object.metadata.namespace == 'ring3-pii' && object.metadata.labels['ring'] == 'r3-pii') || (object.metadata.namespace == 'ring4-edge' && object.metadata.labels['ring'] == 'r4-edge'))",
     "object.metadata.namespace == 'ring4-edge' ? (has(object.metadata.labels) && 'epoch' in object.metadata.labels && object.metadata.labels['epoch'] in ['t', 't-plus-1']) : (!has(object.metadata.labels) || !('epoch' in object.metadata.labels))",
     "object.metadata.namespace == 'ring0-identity' || (has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.projected) || !has(v.projected.sources) || type(v.projected.sources) != list || v.projected.sources.all(s, !has(s.serviceAccountToken)))))",
     '!(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID) && object.spec.hostPID) && !(has(object.spec.hostIPC) && object.spec.hostIPC) && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))) && object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged))',
     "object.spec.containers.all(c, (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && (!has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, !n.matches('[^A-Za-z_]') && !n.matches('(?i)^(CAP_)?(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE)$')))) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && (!has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, !n.matches('[^A-Za-z_]') && !n.matches('(?i)^(CAP_)?(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE)$'))))) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && (!has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, !n.matches('[^A-Za-z_]') && !n.matches('(?i)^(CAP_)?(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE)$')))))",
 ]
-EXPECTED_VAP_RULES = [{
-    "apiGroups": [""],
-    "apiVersions": ["v1"],
-    "operations": ["CREATE", "UPDATE"],
-    "resources": ["pods", "pods/ephemeralcontainers"],
-}]
+SECRET_GUARD_EXPRS = [
+    "object.metadata.namespace == 'ring0-identity' || object.type != 'kubernetes.io/service-account-token' || (request.operation == 'UPDATE' && object.metadata.annotations['kubernetes.io/service-account.name'] == oldObject.metadata.annotations['kubernetes.io/service-account.name'])",
+]
+
+def vap_rule(operations, resources):
+    return {"apiGroups": [""], "apiVersions": ["v1"], "operations": operations, "resources": resources}
+
+# ValidatingAdmissionPolicy -> its resourceRules and CEL expressions. The binding of each is called <policy>-binding.
+EXPECTED_VAPS = {
+    "ring-label-integrity-guard": ([vap_rule(["CREATE", "UPDATE"], ["pods", "pods/ephemeralcontainers"])], POD_GUARD_EXPRS),
+    "ring-secret-guard": ([vap_rule(["CREATE", "UPDATE"], ["secrets"])], SECRET_GUARD_EXPRS),
+}
 R4_INGRESS_POLICY_FOR_NS = {
     "ring0-identity": "r0-allow-r4-edge",
     "ring2-inventory": "r2-allow-r4-edge",
@@ -207,8 +213,7 @@ def extract_ports(rule: dict, ctx: str, allow_rules: bool = False) -> set:
 found_ns = {}
 found_dd = set()
 r4_ingress_epochs = {}
-vap_ok = False
-vapb_ok = False
+found_vaps, found_vapbs = set(), set()
 
 for p in sorted(DIR.glob("*.yaml")):
     raw_text = _read_text_nofollow(p)
@@ -279,30 +284,32 @@ for p in sorted(DIR.glob("*.yaml")):
                 fail_msg(f"{ns}: default-deny NetworkPolicy must not carry allow rules")
 
         elif kind == "ValidatingAdmissionPolicy":
-            if name != "ring-label-integrity-guard":
+            if name not in EXPECTED_VAPS:
                 fail_msg(f"{p.name}: unexpected ValidatingAdmissionPolicy {name!r}")
                 continue
+            want_rules, want_exprs = EXPECTED_VAPS[name]
             extra_spec = set(spec.keys()) - {"failurePolicy", "matchConstraints", "validations"}
             if extra_spec:
                 fail_msg(f"{p.name}: ValidatingAdmissionPolicy has forbidden spec keys {sorted(extra_spec)}")
             if spec.get("failurePolicy") != "Fail":
                 fail_msg(f"{p.name}: ValidatingAdmissionPolicy failurePolicy must be 'Fail'")
             mc = spec.get("matchConstraints") or {}
-            if not isinstance(mc, dict) or set(mc.keys()) != {"resourceRules"} or mc.get("resourceRules") != EXPECTED_VAP_RULES:
-                fail_msg(f"{p.name}: ValidatingAdmissionPolicy matchConstraints must pin pods CREATE/UPDATE only")
+            if not isinstance(mc, dict) or set(mc.keys()) != {"resourceRules"} or mc.get("resourceRules") != want_rules:
+                fail_msg(f"{p.name}: {name} matchConstraints must be exactly {want_rules}")
             got_exprs = [norm(v.get("expression", "")) for v in (spec.get("validations") or []) if isinstance(v, dict)]
-            if got_exprs != EXPECTED_VAP_EXPRS:
-                fail_msg(f"{p.name}: ValidatingAdmissionPolicy CEL expressions do not match required rules")
-            vap_ok = True
+            if got_exprs != want_exprs:
+                fail_msg(f"{p.name}: {name} CEL expressions do not match required rules")
+            found_vaps.add(name)
 
         elif kind == "ValidatingAdmissionPolicyBinding":
-            if name != "ring-label-integrity-guard-binding":
+            policy = str(name).removesuffix("-binding")
+            if policy not in EXPECTED_VAPS or name == policy:
                 fail_msg(f"{p.name}: unexpected ValidatingAdmissionPolicyBinding {name!r}")
                 continue
             if set(spec.keys()) != {"policyName", "validationActions", "matchResources"}:
                 fail_msg(f"{p.name}: Binding spec keys must be exact (got {sorted(spec.keys())})")
-            if spec.get("policyName") != "ring-label-integrity-guard":
-                fail_msg(f"{p.name}: Binding must reference ring-label-integrity-guard")
+            if spec.get("policyName") != policy:
+                fail_msg(f"{p.name}: Binding must reference {policy}")
             if spec.get("validationActions") != ["Deny"]:
                 fail_msg(f"{p.name}: Binding must use validationActions: [Deny]")
             mr = spec.get("matchResources") or {}
@@ -313,7 +320,7 @@ for p in sorted(DIR.glob("*.yaml")):
                 me = ns_sel.get("matchExpressions") or []
                 if len(me) != 1 or not isinstance(me[0], dict) or me[0].get("key") != "ring" or me[0].get("operator") != "In" or set(me[0].get("values") or []) != set(NS_FOR_RING.keys()):
                     fail_msg(f"{p.name}: Binding namespaceSelector must select all 5 rings via single In expression")
-            vapb_ok = True
+            found_vapbs.add(policy)
 
         elif kind == "CiliumNetworkPolicy":
             if ns not in RING_FOR_NS:
@@ -431,8 +438,8 @@ if set(found_ns.keys()) != set(RING_FOR_NS.keys()):
     fail_msg(f"missing ring Namespace definitions: {sorted(set(RING_FOR_NS.keys()) - set(found_ns.keys()))}")
 if found_dd != set(DEFAULT_DENY_FOR_NS.keys()):
     fail_msg(f"missing standard NetworkPolicy default-deny for: {sorted(set(DEFAULT_DENY_FOR_NS.keys()) - found_dd)}")
-if not (vap_ok and vapb_ok):
-    fail_msg("missing ring-label-integrity-guard ValidatingAdmissionPolicy or Binding")
+if missing := sorted(set(EXPECTED_VAPS) - (found_vaps & found_vapbs)):
+    fail_msg(f"missing ValidatingAdmissionPolicy or Binding: {missing}")
 if set(r4_ingress_epochs.keys()) != set(R4_INGRESS_POLICY_FOR_NS.keys()):
     fail_msg(f"missing r4-edge ingress policy in: {sorted(set(R4_INGRESS_POLICY_FOR_NS.keys()) - set(r4_ingress_epochs.keys()))}")
 elif len(set(r4_ingress_epochs.values())) != 1:

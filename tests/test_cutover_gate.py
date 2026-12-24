@@ -9,6 +9,7 @@ GATE = REPO / "scripts" / "cutover_gate.py"
 MANIFESTS = REPO / "manifests"
 RINGS = ["r0-identity", "r1-store-ot", "r2-inventory", "r3-pii", "r4-edge"]
 ENFORCE = "pod-security.kubernetes.io/enforce"
+POD_GUARD, SECRET_GUARD = "ring-label-integrity-guard", "ring-secret-guard"
 
 _spec = importlib.util.spec_from_file_location("cutover_gate", GATE)
 gate = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(gate)
@@ -1053,10 +1054,8 @@ if "get" in a:
         out(items("netpol", ns))
     if kind == "ns":
         out({"metadata": {"name": name, "labels": st["ns_labels"][name]}})
-    if kind == "validatingadmissionpolicy":
-        out({"spec": st["vap"]})
-    if kind == "validatingadmissionpolicybinding":
-        out({"spec": st["vapb"]})
+    if kind in ("validatingadmissionpolicy", "validatingadmissionpolicybinding"):
+        out({"spec": st["guards"][name]})
 sys.exit(64)
 """
 
@@ -1064,7 +1063,7 @@ R4_KEYS = ("ring0-identity/r0-allow-r4-edge", "ring2-inventory/r2-allow-r4-edge"
 
 def _fake_cluster(old_epoch="t"):
     """Live state = repo manifests with the R4 ingress epoch still at old_epoch, plus modelled API-server defaults."""
-    cnp, netpol, ns_labels, vap, vapb = {}, {}, {}, None, None
+    cnp, netpol, ns_labels, guards = {}, {}, {}, {}
     for p in sorted(MANIFESTS.glob("*.yaml")):
         for doc in yaml.safe_load_all(p.read_text()):
             if not isinstance(doc, dict):
@@ -1076,17 +1075,20 @@ def _fake_cluster(old_epoch="t"):
                 netpol[meta["namespace"] + "/" + meta["name"]] = doc["spec"]
             elif kind == "Namespace":
                 ns_labels[meta["name"]] = {**meta["labels"], "kubernetes.io/metadata.name": meta["name"]}
-            elif kind == "ValidatingAdmissionPolicy":
-                vap = doc["spec"]
-            elif kind == "ValidatingAdmissionPolicyBinding":
-                vapb = doc["spec"]
+            else:
+                spec = guards[meta["name"]] = doc["spec"]
+                if kind == "ValidatingAdmissionPolicy":
+                    match = spec["matchConstraints"]
+                    match["namespaceSelector"] = {}
+                    for rule in match["resourceRules"]:
+                        rule["scope"] = "*"
+                else:
+                    match = spec["matchResources"]
+                match.update({"matchPolicy": "Equivalent", "objectSelector": {}})
     for k in R4_KEYS:
         cnp[k]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] = old_epoch
-    vap["matchConstraints"].update({"matchPolicy": "Equivalent", "namespaceSelector": {}, "objectSelector": {}})
-    vap["matchConstraints"]["resourceRules"][0]["scope"] = "*"
-    vapb["matchResources"].update({"matchPolicy": "Equivalent", "objectSelector": {}})
     return {
-        "cnp": cnp, "cnp0": copy.deepcopy(cnp), "store": ["cnp"], "netpol": netpol, "vap": vap, "vapb": vapb, "ccnp": [],
+        "cnp": cnp, "cnp0": copy.deepcopy(cnp), "store": ["cnp"], "netpol": netpol, "guards": guards, "ccnp": [],
         "ns_labels": ns_labels,
         "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10,
     }
@@ -1166,17 +1168,52 @@ def test_flip_namespace_label_drift_blocked(tmp_path, ring, label, value):
     assert f"live Namespace {ns} labels drifted" in r.stderr
     assert _live_epochs(after) == ["t", "t"]
 
-def test_flip_binding_audit_only_blocked(tmp_path):
-    st = _fake_cluster(); st["vapb"]["validationActions"] = ["Audit"]
-    r, after = _run_flip(tmp_path, st)
-    assert r.returncode == 4
-    assert "ValidatingAdmissionPolicyBinding" in r.stderr
+def _set(*path):
+    """A change that puts the last argument where the others lead."""
+    *parents, key, value = path
+    def change(spec):
+        for k in parents:
+            spec = spec[k]
+        spec[key] = value
+    return change
 
-def test_flip_vap_match_condition_blocked(tmp_path):
-    st = _fake_cluster(); st["vap"]["matchConditions"] = [{"name": "off", "expression": "false"}]
+WEAKER_POLICY = {
+    "fails-open": _set("failurePolicy", "Ignore"),
+    "conditions": _set("matchConditions", [{"name": "off", "expression": "false"}]),
+    "expression": _set("validations", 0, "expression", "true"),
+    "no-rules": _set("validations", []),
+    "operations": _set("matchConstraints", "resourceRules", 0, "operations", ["DELETE"]),
+    "resources": _set("matchConstraints", "resourceRules", 0, "resources", ["configmaps"]),
+    "api-version": _set("matchConstraints", "resourceRules", 0, "apiVersions", ["v2"]),
+    "scope": _set("matchConstraints", "resourceRules", 0, "scope", "Cluster"),
+    "exceptions": _set("matchConstraints", "excludeResourceRules", [{"operations": ["*"]}]),
+    "selector": _set("matchConstraints", "objectSelector", {"matchLabels": {"x": "y"}}),
+}
+WEAKER_BINDING = {
+    "audit-only": _set("validationActions", ["Audit"]),
+    "other-policy": _set("policyName", "other"),
+    "fewer-rings": _set("matchResources", "namespaceSelector", "matchExpressions", 0, "values", RINGS[1:]),
+    "exceptions": _set("matchResources", "excludeResourceRules", [{"operations": ["*"]}]),
+    "selector": _set("matchResources", "objectSelector", {"matchLabels": {"x": "y"}}),
+}
+weaker_guards = pytest.mark.parametrize("name, change", [
+    pytest.param(guard + suffix, change, id=f"{guard}{suffix}-{what}") for guard in (POD_GUARD, SECRET_GUARD)
+    for suffix, changes in (("", WEAKER_POLICY), ("-binding", WEAKER_BINDING)) for what, change in changes.items()])
+
+@weaker_guards
+def test_flip_guard_drift_blocked(tmp_path, name, change):
+    st = _fake_cluster(); change(st["guards"][name])
     r, after = _run_flip(tmp_path, st)
     assert r.returncode == 4
-    assert "ValidatingAdmissionPolicy ring-label-integrity-guard drifted" in r.stderr
+    assert f"{name} drifted from signed manifests" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+@pytest.mark.parametrize("name", [POD_GUARD, POD_GUARD + "-binding", SECRET_GUARD, SECRET_GUARD + "-binding"])
+def test_flip_without_live_guard_blocked(tmp_path, name):
+    st = _fake_cluster(); del st["guards"][name]
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert f"{name} failed" in r.stderr
 
 def test_flip_without_signed_guard_blocked(tmp_path):
     man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
@@ -1210,8 +1247,9 @@ def test_flip_failure_keeps_the_old_epoch(tmp_path, change, code, message):
     ("live CNP ring2-inventory/r2-allow-r4-edge", lambda st: st["cnp"][R4_KEYS[1]]["ingress"].append({})),
     ("live NetworkPolicy inventory drifted", lambda st: st["netpol"].popitem()),
     ("live Namespace ring4-edge labels drifted", lambda st: st["ns_labels"]["ring4-edge"].pop(ENFORCE)),
-    ("live ValidatingAdmissionPolicy ", lambda st: st["vap"].update(failurePolicy="Ignore")),
-    ("live ValidatingAdmissionPolicyBinding ", lambda st: st["vapb"].update(validationActions=["Audit"])),
+    ("live ValidatingAdmissionPolicy ", lambda st: st["guards"][POD_GUARD].update(failurePolicy="Ignore")),
+    ("live ValidatingAdmissionPolicyBinding ",
+     lambda st: st["guards"][SECRET_GUARD + "-binding"].update(validationActions=["Audit"])),
     ("kubectl get ns ring0-identity failed", lambda st: st.update(fail_get=["ns"])),
 ], ids=["ccnp", "new-cnp", "changed-cnp", "flipped-cnp", "netpol", "namespace", "guard", "binding", "unreadable"])
 def test_flip_reports_what_changed_meanwhile(tmp_path, message, change):
@@ -1343,23 +1381,45 @@ def test_init_state_refuses_a_dangling_symlink(signed):
     assert not other.exists()
 
 
-@needs_yq
-def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
+def _validate_guard(tmp_path, name, change):
+    """What the validator says to manifests in which `change` edited the spec of this policy or binding."""
     man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
     p = man / "admission-ring-guard.yaml"
     docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
-    for d in docs:
-        if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
-            d["spec"]["matchConstraints"]["resourceRules"][0]["resources"] = ["pods"]
+    [spec] = [d["spec"] for d in docs if d["metadata"]["name"] == name]
+    change(spec)
     p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
-    res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)
-    assert res.returncode != 0
+    return _validate(man)
+
+
+@needs_yq
+@weaker_guards
+def test_mutant_guard_blocked(tmp_path, name, change):
+    assert _validate_guard(tmp_path, name, change).returncode == 1
+
+
+@needs_yq
+@pytest.mark.parametrize("guard", [POD_GUARD, SECRET_GUARD])
+@pytest.mark.parametrize("old, new", [("", "-2"), ("-binding", "-binding-2"), ("-binding", "")],
+                         ids=["policy", "binding", "binding-like-policy"])
+def test_mutant_guard_renamed_blocked(tmp_path, guard, old, new):
+    r = _mutant(tmp_path, "admission-ring-guard.yaml", f"  name: {guard}{old}\n", f"  name: {guard}{new}\n")
+    assert r.returncode != 0
+    assert "unexpected ValidatingAdmissionPolicy" in r.stderr
+    assert f"missing ValidatingAdmissionPolicy or Binding: ['{guard}']" in r.stderr
+
+
+@needs_yq
+def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
+    r = _validate_guard(tmp_path, POD_GUARD, _set("matchConstraints", "resourceRules", 0, "resources", ["pods"]))
+    assert r.returncode != 0
 
 
 @needs_yq
 @pytest.mark.parametrize("old, new", [
     ("!has(s.serviceAccountToken)", "true"), ("!has(p.hostPort)", "true"), ("|SYS_PTRACE", ""),
     ("(?i)", ""), ("(CAP_)?", ""), ("[^A-Za-z_]", "[^A-Za-z_ ]"),
+    ("!= 'kubernetes.io/service-account-token'", "!= 'kubernetes.io/token'"), ("request.operation == 'UPDATE' &&", ""),
 ])
 def test_mutant_vap_weakened_rule_blocked(tmp_path, old, new):
     r = _mutant(tmp_path, "admission-ring-guard.yaml", old, new)
@@ -1370,37 +1430,20 @@ def test_mutant_vap_weakened_rule_blocked(tmp_path, old, new):
 @needs_yq
 @pytest.mark.parametrize("rule", ["hostNetwork", "hostPort"])
 def test_mutant_vap_host_escape_rule_removed_blocked(tmp_path, rule):
-    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
-    p = man / "admission-ring-guard.yaml"
-    docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
-    for d in docs:
-        if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
-            d["spec"]["validations"] = [
-                v for v in d["spec"]["validations"]
-                if rule not in v.get("expression", "")
-            ]
-    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
-    res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)
-    assert res.returncode != 0
+    def change(spec):
+        spec["validations"] = [v for v in spec["validations"] if rule not in v["expression"]]
+    assert _validate_guard(tmp_path, POD_GUARD, change).returncode != 0
 
 
 @needs_yq
 def test_mutant_vap_omitted_ring_label_allowed_blocked(tmp_path):
-    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
-    p = man / "admission-ring-guard.yaml"
-    docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
-    for d in docs:
-        if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
-            v0 = d["spec"]["validations"][0]["expression"]
-            assert v0.startswith("has(object.metadata.labels) && 'ring' in object.metadata.labels &&")
-            d["spec"]["validations"][0]["expression"] = v0.replace(
-                "has(object.metadata.labels) && 'ring' in object.metadata.labels &&",
-                "!has(object.metadata.labels) || !('ring' in object.metadata.labels) ||",
-                1,
-            )
-    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
-    res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)
-    assert res.returncode != 0
+    def change(spec):
+        rule = spec["validations"][0]
+        required = "has(object.metadata.labels) && 'ring' in object.metadata.labels &&"
+        assert rule["expression"].startswith(required)
+        optional = "!has(object.metadata.labels) || !('ring' in object.metadata.labels) ||"
+        rule["expression"] = rule["expression"].replace(required, optional, 1)
+    assert _validate_guard(tmp_path, POD_GUARD, change).returncode != 0
 
 
 @needs_yq

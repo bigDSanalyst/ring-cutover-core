@@ -89,6 +89,7 @@ def test_edge_tables_match_manifests(direction, peers):
 
 # ---------- Admission ----------
 
+POD_GUARD = "ring-label-integrity-guard"
 GROUPS = ("containers", "initContainers", "ephemeralContainers")
 # Everything the guard looks for in the spec of a pod.
 FAULTS = ("projectedToken", "hostNetwork", "hostPID", "hostIPC", "hostPath",
@@ -176,16 +177,18 @@ def admit_query(pod):
 
 @pytest.fixture(scope="module")
 def cel_admits():
-    """Evaluates the CEL shipped in the manifest. An evaluation error denies (failurePolicy: Fail)."""
-    [vap] = manifest_docs("ValidatingAdmissionPolicy")
-    assert vap["spec"]["failurePolicy"] == "Fail"
-    env = celpy.Environment()
-    programs = [env.program(env.compile(v["expression"])) for v in vap["spec"]["validations"]]
+    """Evaluates the CEL shipped in the manifest, per policy. An evaluation error denies (failurePolicy: Fail)."""
+    env, programs = celpy.Environment(), {}
+    for vap in manifest_docs("ValidatingAdmissionPolicy"):
+        assert vap["spec"]["failurePolicy"] == "Fail"
+        programs[vap["metadata"]["name"]] = [
+            env.program(env.compile(v["expression"])) for v in vap["spec"]["validations"]]
 
-    def admits(pod):
-        activation = {"object": json_to_cel(pod)}
+    def admits(policy, new, old=None):
+        activation = {"object": json_to_cel(new), "oldObject": json_to_cel(old),
+                      "request": json_to_cel({"operation": "UPDATE" if old else "CREATE"})}
         try:
-            return all(bool(p.evaluate(activation)) for p in programs)
+            return all(bool(p.evaluate(activation)) for p in programs[policy])
         except celpy.CELEvalError:
             return False
     return admits
@@ -205,7 +208,7 @@ def test_admission_model_matches_real_cel(cel_admits):
              for n in range(3) for faults in itertools.combinations(FAULTS, n)]
     model = lean([admit_query(pod) for pod in pods])
     for pod, verdict in zip(pods, model, strict=True):
-        assert (verdict == "true") == cel_admits(pod), pod
+        assert (verdict == "true") == cel_admits(POD_GUARD, pod), pod
     # First sweep: R0 with any token setting, three inner rings, R4 with either epoch.
     # Second sweep: each ring without a fault, and R0 with a projected token.
     assert model.count("true") == (3 + 3 + 2) + (5 + 1)
@@ -218,7 +221,26 @@ def test_capabilities_are_blocked_in_any_spelling(cel_admits, group):
         pods = [pod_object(rng, ns, ring, valid_epoch(ring), faults=[(group, "capability")], cap=name)
                 for name in names for ns, ring in [rng.choice(list(RING_OF_NS.items()))]]
         for name, pod, verdict in zip(names, pods, lean([admit_query(pod) for pod in pods]), strict=True):
-            assert (verdict == "true", cel_admits(pod)) == (admitted, admitted), name
+            assert (verdict == "true", cel_admits(POD_GUARD, pod)) == (admitted, admitted), name
+
+
+def secret_object(ns, secret_type, account):
+    annotations = {} if account is None else {"kubernetes.io/service-account.name": account}
+    return {"metadata": {"name": "s", "namespace": ns, "annotations": annotations}, "type": secret_type}
+
+
+def test_secret_model_matches_real_cel(cel_admits):
+    """Every new Secret and every update. Kubernetes itself refuses a token Secret without an account."""
+    token = "kubernetes.io/service-account-token"
+    others = ("Opaque", "kubernetes.io/dockercfg", "", token + " ", token.upper())
+    cases = [*itertools.product(RING_OF_NS, (token,), "ab", (False, *"ab")),
+             *itertools.product(RING_OF_NS, others, (None, *"ab"), (False, None, *"ab"))]
+    model = lean([["SECRET", ns, kind, account or "", "-" if old is False else old or ""] for ns, kind, account, old in cases])
+    for (ns, kind, account, old), verdict in zip(cases, model, strict=True):
+        before = None if old is False else secret_object(ns, kind, old)
+        assert (verdict == "true") == cel_admits("ring-secret-guard", secret_object(ns, kind, account), before), (ns, kind, account, old)
+    # Refused: in each of the four rings, two new token Secrets and two that change their account.
+    assert model.count("false") == 4 * (2 + 2)
 
 
 # ---------- Gate acceptance ----------

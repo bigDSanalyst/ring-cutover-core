@@ -104,7 +104,7 @@ RING_FOR_NS = {
     "ring0-identity": "r0-identity", "ring1-store-ot": "r1-store-ot", "ring2-inventory": "r2-inventory",
     "ring3-pii": "r3-pii", "ring4-edge": "r4-edge",
 }
-disk_np, disk_vap, disk_vapb = set(), None, None
+disk_np, disk_vaps, disk_vapbs = set(), {}, {}
 for p in sorted(mdir.glob("*.yaml")):
     for doc in _strict_load_all(p.read_text(encoding="utf-8")):
         if not isinstance(doc, dict):
@@ -112,10 +112,10 @@ for p in sorted(mdir.glob("*.yaml")):
         if doc.get("kind") == "NetworkPolicy":
             disk_np.add((doc["metadata"]["namespace"], doc["metadata"]["name"]))
         elif doc.get("kind") == "ValidatingAdmissionPolicy":
-            disk_vap = doc["spec"]
+            disk_vaps[doc["metadata"]["name"]] = doc["spec"]
         elif doc.get("kind") == "ValidatingAdmissionPolicyBinding":
-            disk_vapb = doc["spec"]
-if disk_vap is None or disk_vapb is None:
+            disk_vapbs[doc["metadata"]["name"]] = doc["spec"]
+if not disk_vaps or not disk_vapbs:
     drift("signed manifests carry no ValidatingAdmissionPolicy/Binding")
 
 live_np = set()
@@ -138,23 +138,24 @@ for ns, ring in RING_FOR_NS.items():
     if got != want:
         drift(f"live Namespace {ns} labels drifted: got {got}, expected {want}")
 
-vap = kget("get", "validatingadmissionpolicy", "ring-label-integrity-guard").get("spec") or {}
-mc = vap.get("matchConstraints") or {}
-rr = mc.get("resourceRules") or []
-want_exprs = [norm(v.get("expression")) for v in (disk_vap.get("validations") or [])]
-got_exprs = [norm(v.get("expression")) for v in (vap.get("validations") or [])]
-if (vap.get("failurePolicy") != "Fail" or vap.get("matchConditions") or vap.get("paramKind")
-        or got_exprs != want_exprs or len(rr) != 1 or sorted(rr[0].get("resources") or []) != ["pods", "pods/ephemeralcontainers"]
-        or sorted(rr[0].get("operations") or []) != ["CREATE", "UPDATE"]
-        or mc.get("excludeResourceRules") or mc.get("namespaceSelector") or mc.get("objectSelector")):
-    drift("live ValidatingAdmissionPolicy ring-label-integrity-guard drifted from signed manifests")
+for name, disk in disk_vaps.items():
+    live = kget("get", "validatingadmissionpolicy", name).get("spec") or {}
+    mc = live.get("matchConstraints") or {}
+    want_exprs = [norm(v.get("expression")) for v in disk["validations"]]
+    got_exprs = [norm(v.get("expression")) for v in (live.get("validations") or [])]
+    want_rules = [{**r, "scope": "*"} for r in disk["matchConstraints"]["resourceRules"]]  # "*" is what Kubernetes adds
+    if (live.get("failurePolicy") != "Fail" or live.get("matchConditions") or live.get("paramKind")
+            or got_exprs != want_exprs or mc.get("resourceRules") != want_rules
+            or mc.get("excludeResourceRules") or mc.get("namespaceSelector") or mc.get("objectSelector")):
+        drift(f"live ValidatingAdmissionPolicy {name} drifted from signed manifests")
 
-vapb = kget("get", "validatingadmissionpolicybinding", "ring-label-integrity-guard-binding").get("spec") or {}
-mr = vapb.get("matchResources") or {}
-if (vapb.get("policyName") != "ring-label-integrity-guard" or vapb.get("validationActions") != ["Deny"]
-        or vapb.get("paramRef") or mr.get("resourceRules") or mr.get("excludeResourceRules") or mr.get("objectSelector")
-        or mr.get("namespaceSelector") != disk_vapb["matchResources"]["namespaceSelector"]):
-    drift("live ValidatingAdmissionPolicyBinding ring-label-integrity-guard-binding drifted from signed manifests")
+for name, disk in disk_vapbs.items():
+    live = kget("get", "validatingadmissionpolicybinding", name).get("spec") or {}
+    mr = live.get("matchResources") or {}
+    if (live.get("policyName") != disk["policyName"] or live.get("validationActions") != ["Deny"]
+            or live.get("paramRef") or mr.get("resourceRules") or mr.get("excludeResourceRules") or mr.get("objectSelector")
+            or mr.get("namespaceSelector") != disk["matchResources"]["namespaceSelector"]):
+        drift(f"live ValidatingAdmissionPolicyBinding {name} drifted from signed manifests")
 
 if len(sys.argv) == 3:
     sys.exit()

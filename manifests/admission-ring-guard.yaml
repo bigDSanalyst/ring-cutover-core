@@ -82,3 +82,51 @@ spec:
         - r2-inventory
         - r3-pii
         - r4-edge
+---
+# Any pod can mount a Secret of its namespace, and Kubernetes puts a token that never expires into a new one of this type.
+# Nobody can change the type later. An old one can still be updated while it keeps its service account: Kubernetes notes
+# there when the token was last used, and one with a finalizer could not be deleted otherwise.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-secret-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - secrets
+  validations:
+  - expression: >-
+      object.metadata.namespace == 'ring0-identity' || object.type != 'kubernetes.io/service-account-token'
+      || (request.operation == 'UPDATE' && object.metadata.annotations['kubernetes.io/service-account.name']
+      == oldObject.metadata.annotations['kubernetes.io/service-account.name'])
+    message: 'ring-secret-guard: outside ring0-identity, no new service account token Secret is allowed, and an existing
+      one must keep its service account'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-secret-guard-binding
+spec:
+  policyName: ring-secret-guard
+  validationActions:
+  - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: ring
+        operator: In
+        values:
+        - r0-identity
+        - r1-store-ot
+        - r2-inventory
+        - r3-pii
+        - r4-edge

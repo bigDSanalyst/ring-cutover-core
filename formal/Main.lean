@@ -85,6 +85,13 @@ def evalAdmit : List String -> Option String
     some s!"{admits pod}"
   | _ => none
 
+/-- `oldAccount` is absent for a new Secret. -/
+def evalSecret : List String -> Option String
+  | [ring, type, account, oldAccount] => do
+    let secret (account : String) : Secret := { name := "s", type, account }
+    some s!"{admitsSecret (<- parseRing ring) ((parseLabel oldAccount).map secret) (secret account)}"
+  | _ => none
+
 /-- The first 15 fields of `STEP`: environment, stored sequence number and record. -/
 def parseAttempt : List String -> Option (Prod Env (Prod Nat Record))
   | [lastSeq, minQuorum, maxTtl, now, expires, ringKnown, target, seq, hashOk, manR0, manR2,
@@ -123,6 +130,7 @@ def evalLine (line : String) : Option String :=
   | ["EGRESS"] => some (showEdges egress)
   | ["INGRESS"] => some (showEdges ingress)
   | "ADMIT" :: fields => evalAdmit fields
+  | "SECRET" :: fields => evalSecret fields
   | "ACCEPTS" :: fields => evalAccepts fields
   | "STEP" :: fields => evalStep fields
   | _ => none
