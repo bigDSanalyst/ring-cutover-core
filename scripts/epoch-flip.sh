@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Full-cluster live-vs-disk CNP/CCNP drift check + atomic full-/spec JSON-patch epoch flip
-# + confirmed rollback on patch or barrier failure + per-node cilium-dbg barrier.
+# Full-cluster live-vs-disk drift check + atomic full-/spec JSON-patch epoch flip + confirmed rollback on
+# patch or barrier failure + per-node cilium-dbg barrier + the same drift check once more.
 # Exit codes (cutover_gate.py adds 20):
-#   0    flipped, all agents converged
+#   0    flipped, all agents converged, everything else still as signed
 #   1-5  epochs unchanged: preflight failed, or the flip was rolled back and the old specs read back
 #   6    rollback not confirmed: r0 and r2 may be on different epochs
-#   7    flipped, but the post-barrier CCNP re-check failed: a cluster-wide policy may be overriding it
+#   7    flipped, but the drift check afterwards failed: stderr says what no longer matches or could not be read
 set -euo pipefail
 NEW_EPOCH="${1:?usage: epoch-flip.sh <t|t-plus-1> [manifests_dir]}"
 MANIFESTS_DIR="${2:-manifests}"
@@ -20,10 +20,10 @@ READY=$(kubectl -n ring4-edge get pods -l "ring=r4-edge,epoch=$NEW_EPOCH" \
         | grep -cx "True" || true)
 [ "$READY" -ge 1 ] || { echo "ERROR: no Ready R4 pods with epoch=$NEW_EPOCH" >&2; exit 3; }
 
-# 1. Full live-vs-disk CNP + CCNP drift check AND export exact expected specs for atomic patch
-PATCH_TMP=$(mktemp -d)
-trap 'rm -rf "$PATCH_TMP"' EXIT
-python3 - "$MANIFESTS_DIR" "$OLD_EPOCH" "$NEW_EPOCH" "$PATCH_TMP" <<'PY'
+# Compare everything live with the signed manifests, both R4-edge policies being on epoch $1.
+# With $2 and $3, also write the patches to epoch $2 and back into directory $3.
+drift_check() {
+  python3 - "$MANIFESTS_DIR" "$@" <<'PY'
 import copy, json, pathlib, subprocess, sys, yaml
 
 class _StrictLoader(yaml.SafeLoader):
@@ -45,8 +45,7 @@ def _strict_load_all(stream):
 
 
 mdir = pathlib.Path(sys.argv[1])
-old_ep, new_ep = sys.argv[2], sys.argv[3]
-out_dir = pathlib.Path(sys.argv[4])
+live_ep = sys.argv[2]
 
 RING_NS = ["ring0-identity", "ring1-store-ot", "ring2-inventory", "ring3-pii", "ring4-edge"]
 R4_POLS = {("ring0-identity", "r0-allow-r4-edge"), ("ring2-inventory", "r2-allow-r4-edge")}
@@ -67,7 +66,7 @@ for p in sorted(mdir.glob("*.yaml")):
             name = doc["metadata"]["name"]
             spec = copy.deepcopy(doc["spec"])
             if (ns, name) in R4_POLS:
-                spec["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] = old_ep
+                spec["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] = live_ep
             disk_cnps[(ns, name)] = spec
 
 live_cnps = {}
@@ -157,7 +156,11 @@ if (vapb.get("policyName") != "ring-label-integrity-guard" or vapb.get("validati
         or mr.get("namespaceSelector") != disk_vapb["matchResources"]["namespaceSelector"]):
     drift("live ValidatingAdmissionPolicyBinding ring-label-integrity-guard-binding drifted from signed manifests")
 
+if len(sys.argv) == 3:
+    sys.exit()
+
 # Write atomic whole-/spec test+replace JSON patches (forward and rollback)
+new_ep, out_dir = sys.argv[3], pathlib.Path(sys.argv[4])
 for ns, name in sorted(R4_POLS):
     pre_spec = disk_cnps[(ns, name)]
     post_spec = copy.deepcopy(pre_spec)
@@ -168,11 +171,16 @@ for ns, name in sorted(R4_POLS):
     ]
     rev = [
         {"op": "test", "path": "/spec", "value": post_spec},
-        {"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": old_ep},
+        {"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": live_ep},
     ]
     (out_dir / f"{name}.fwd.json").write_text(json.dumps(fwd), encoding="ascii")
     (out_dir / f"{name}.rev.json").write_text(json.dumps(rev), encoding="ascii")
 PY
+}
+
+PATCH_TMP=$(mktemp -d)
+trap 'rm -rf "$PATCH_TMP"' EXIT
+drift_check "$OLD_EPOCH" "$NEW_EPOCH" "$PATCH_TMP"
 
 mapfile -t CILIUM_PODS < <(kubectl -n kube-system get pods -l k8s-app=cilium \
   -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
@@ -243,13 +251,9 @@ for pod in "${CILIUM_PODS[@]}"; do
     rollback_and_exit 5
   fi
 done
-# Post-barrier CCNP re-check (fail-closed: narrows race window for late cluster-wide policies)
-if ! LATE_CCNP=$(kubectl get ccnp -o json | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('items', [])))"); then
-  echo "ERROR: Post-barrier CCNP re-check failed (kubectl/JSON error); epoch=$NEW_EPOCH is live, manual inspection required!" >&2
-  exit 7
-fi
-if [ "$LATE_CCNP" != "0" ]; then
-  echo "ERROR: Post-barrier CCNP drift detected ($LATE_CCNP CCNP(s) present); epoch=$NEW_EPOCH is live, manual inspection required!" >&2
+# Anything may have changed while the agents converged, so compare everything again.
+if ! drift_check "$NEW_EPOCH"; then
+  echo "ERROR: flipped, but the drift check afterwards failed (see above); epoch=$NEW_EPOCH is live, manual inspection required!" >&2
   exit 7
 fi
 

@@ -445,4 +445,21 @@ wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443
 if kubectl -n ring4-edge exec r4-new -- nc -zv -w 3 r2-svc.ring2-inventory.svc.cluster.local 8443 >/dev/null 2>&1; then
   echo "FAIL: post-flip OLD_EPOCH (t-plus-1) still reached R2:8443!" >&2; exit 1
 fi
+# Flip back, while a policy that nobody signed appears in R1 as soon as the script waits for an agent.
+mkdir "$GATE_TMP/late"
+cat > "$GATE_TMP/late/kubectl" <<EOF
+#!/bin/bash
+if [[ "\$*" == *" policy wait "* ]]; then
+  "$(command -v kubectl)" apply -f - >/dev/null <<< '{ "apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy",
+    "metadata": { "name": "late", "namespace": "ring1-store-ot" }, "spec": { "endpointSelector": {}, "ingress": [{}] } }'
+fi
+exec "$(command -v kubectl)" "\$@"
+EOF
+chmod +x "$GATE_TMP/late/kubectl"
+RC=0
+PATH="$GATE_TMP/late:$PATH" bash scripts/epoch-flip.sh t-plus-1 manifests >/tmp/flip-late.out 2>&1 || RC=$?
+if [ "$RC" -ne 7 ] || ! grep -q "extra=\[('ring1-store-ot', 'late')\]" /tmp/flip-late.out; then
+  echo "FAIL: flip exited $RC, expected 7 for a policy that appeared meanwhile:" >&2; cat /tmp/flip-late.out >&2; exit 1
+fi
+echo "  OK: epoch-flip.sh reported a policy that appeared during the flip."
 echo "PASS: live cluster CRD dry-run, admission guard, datapath/DNS canary, and epoch-flip barrier verified."
