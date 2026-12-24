@@ -1263,7 +1263,19 @@ def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
 
 
 @needs_yq
-def test_mutant_vap_host_escape_rule_removed_blocked(tmp_path):
+@pytest.mark.parametrize("old, new", [
+    ("!has(s.serviceAccountToken)", "true"), ("!has(p.hostPort)", "true"), ("|SYS_PTRACE", ""),
+    ("(?i)", ""), ("(CAP_)?", ""), ("[^A-Za-z_]", "[^A-Za-z_ ]"),
+])
+def test_mutant_vap_weakened_rule_blocked(tmp_path, old, new):
+    r = _mutant(tmp_path, "admission-ring-guard.yaml", old, new)
+    assert r.returncode != 0
+    assert "CEL expressions" in r.stderr
+
+
+@needs_yq
+@pytest.mark.parametrize("rule", ["hostNetwork", "hostPort"])
+def test_mutant_vap_host_escape_rule_removed_blocked(tmp_path, rule):
     man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
     p = man / "admission-ring-guard.yaml"
     docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
@@ -1271,7 +1283,7 @@ def test_mutant_vap_host_escape_rule_removed_blocked(tmp_path):
         if isinstance(d, dict) and d.get("kind") == "ValidatingAdmissionPolicy":
             d["spec"]["validations"] = [
                 v for v in d["spec"]["validations"]
-                if "hostNetwork" not in v.get("expression", "")
+                if rule not in v.get("expression", "")
             ]
     p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
     res = subprocess.run(["bash", str(REPO / "scripts/validate-cnp.sh"), str(man)], capture_output=True, text=True)

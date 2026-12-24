@@ -3,7 +3,7 @@
 # Requires: docker, kind, kubectl, yq, cilium CLI.
 # Flips the remaining [LOOK] items to [run]:
 #   1. kubectl apply --dry-run=server against real Cilium CRDs
-#   2. ValidatingAdmissionPolicy anti-spoofing + automountServiceAccountToken guard
+#   2. ValidatingAdmissionPolicy anti-spoofing + service account token, hostPort & capability guard in all 5 rings
 #   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed, OLD_EPOCH / R4->R1 / unlabeled / external DNS dropped)
 #   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion
 set -euo pipefail
@@ -171,6 +171,57 @@ fi
 grep -q "ring-label-integrity-guard" /tmp/unlabeled-omit.out || { echo "FAIL: missing ring label rejected without VAP deny message:" >&2; cat /tmp/unlabeled-omit.out >&2; exit 1; }
 echo "  OK: ValidatingAdmissionPolicy denied pod missing ring label."
 
+# The API server accepts a rule that reads a misspelt field, and that rule then never refuses anything. Kubernetes
+# type-checks the policy in the background and reports it here.
+kubectl wait --for=jsonpath='{.status.typeChecking}' validatingadmissionpolicy/ring-label-integrity-guard --timeout=60s >/dev/null
+WARNINGS=$(kubectl get validatingadmissionpolicy ring-label-integrity-guard -o jsonpath='{.status.typeChecking.expressionWarnings}')
+[ -z "$WARNINGS" ] || { echo "FAIL: type errors in ring-label-integrity-guard: $WARNINGS" >&2; exit 1; }
+
+# Server-side dry run of a harmless pod plus what the caller adds: <ring> <automount token> <volume> <container fields>
+dry_run_pod() {
+  local ring="$1" epoch=""
+  [ "$ring" != r4-edge ] || epoch=", epoch: t-plus-1"
+  kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata: { name: probe, namespace: ring${ring#r}, labels: { ring: $ring$epoch } }
+spec:
+  automountServiceAccountToken: $2
+  volumes: [{ name: empty, projected: {} }${3:+, $3}]
+  containers:
+    - { name: plain, image: busybox:1.36, securityContext: {} }
+    - { name: harmless, image: busybox:1.36, ports: [{ containerPort: 81, hostPort: 0 }], securityContext: { capabilities: { add: [CHOWN], drop: [ALL] } } }
+    - { name: probe, image: busybox:1.36$4 }
+EOF
+}
+expect_admitted() {
+  local out
+  out=$(dry_run_pod "$@") || { echo "FAIL: refused a pod that must be admitted ($*): $out" >&2; exit 1; }
+}
+expect_refused() {
+  local out
+  if out=$(dry_run_pod "$@"); then echo "FAIL: ValidatingAdmissionPolicy admitted: $*" >&2; exit 1; fi
+  [[ "$out" == *ring-label-integrity-guard* ]] || { echo "FAIL: refused, but not by the guard ($*): $out" >&2; exit 1; }
+}
+
+for ring in r0-identity r1-store-ot r2-inventory r3-pii r4-edge; do
+  expect_admitted "$ring" false "" ""
+  expect_refused "$ring" false "" ", ports: [{ containerPort: 80, hostPort: 80 }]"
+  for cap in ALL SYS_ADMIN sys_admin CAP_NET_ADMIN SYS_PTRACE; do
+    expect_refused "$ring" false "" ", securityContext: { capabilities: { add: [$cap] } }"
+  done
+done
+echo "  OK: ValidatingAdmissionPolicy denied hostPort and dangerous capabilities in all 5 rings."
+
+# R0 needs a token to reach the API server, whether Kubernetes mounts it (as a projected volume) or the pod does.
+TOKEN="{ name: token, projected: { sources: [{ serviceAccountToken: { path: token } }] } }"
+expect_admitted r0-identity true "" ""
+expect_admitted r0-identity false "$TOKEN" ""
+for ring in r1-store-ot r2-inventory r3-pii r4-edge; do
+  expect_refused "$ring" false "$TOKEN" ""
+done
+echo "  OK: ValidatingAdmissionPolicy denied projected service account tokens outside ring0-identity."
+
 echo "[6/7] Deploying canary pods & verifying pre-flip datapath + L7 DNS lock..."
 kubectl apply -f - <<'EOF'
 apiVersion: v1
@@ -242,17 +293,19 @@ fi
 echo "  OK: pre-flip canary + OT air-gap + default-deny + L7 DNS lock verified."
 
 
-# Live VAP probe: privileged ephemeralContainer injection on running ring2-inventory pod must be denied
+# Live VAP probe: privileged or NET_ADMIN ephemeralContainer injection on running ring2-inventory pod must be denied
 R2_POD=$(kubectl -n ring2-inventory get pods -o jsonpath='{.items[0].metadata.name}')
 if [ -n "$R2_POD" ]; then
-  if kubectl -n ring2-inventory debug "pod/$R2_POD" --image=busybox:1.36 \
-    --profile=sysadmin --attach=false -- sleep 60 \
-    >/tmp/ephem.out 2>&1; then
-    echo "FAIL: privileged ephemeralContainer bypassed ValidatingAdmissionPolicy!" >&2
-    exit 1
-  fi
-  grep -q "ring-label-integrity-guard" /tmp/ephem.out || { echo "FAIL: ephemeralContainer rejected without VAP deny message:" >&2; cat /tmp/ephem.out >&2; exit 1; }
-  echo "  OK: ValidatingAdmissionPolicy denied privileged pods/ephemeralcontainers."
+  for profile in sysadmin netadmin; do
+    if kubectl -n ring2-inventory debug "pod/$R2_POD" --image=busybox:1.36 \
+      --profile="$profile" --attach=false -- sleep 60 \
+      >/tmp/ephem.out 2>&1; then
+      echo "FAIL: $profile ephemeralContainer bypassed ValidatingAdmissionPolicy!" >&2
+      exit 1
+    fi
+    grep -q "ring-label-integrity-guard" /tmp/ephem.out || { echo "FAIL: ephemeralContainer rejected without VAP deny message:" >&2; cat /tmp/ephem.out >&2; exit 1; }
+  done
+  echo "  OK: ValidatingAdmissionPolicy denied privileged and NET_ADMIN pods/ephemeralcontainers."
 fi
 
 echo "[7/7] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."

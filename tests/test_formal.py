@@ -46,7 +46,7 @@ def lean(queries):
     """Run tab-separated queries through the compiled model; one answer per query."""
     assert EVALUATOR.is_file(), "build the evaluator first: cd formal && lake build"
     text = "".join("\t".join(map(str, q)) + "\n" for q in queries)
-    out = subprocess.run([EVALUATOR], input=text, capture_output=True, text=True)
+    out = subprocess.run([EVALUATOR], input=text, capture_output=True, encoding="utf-8")
     assert out.returncode == 0, out.stderr
     answers = out.stdout.splitlines()
     assert len(answers) == len(queries)
@@ -89,73 +89,136 @@ def test_edge_tables_match_manifests(direction, peers):
 
 # ---------- Admission ----------
 
-FLAGS = ("hostNetwork", "hostPID", "hostIPC", "hostPath", "containers", "initContainers", "ephemeralContainers")
+GROUPS = ("containers", "initContainers", "ephemeralContainers")
+# Everything the guard looks for in the spec of a pod.
+FAULTS = ("projectedToken", "hostNetwork", "hostPID", "hostIPC", "hostPath",
+          *itertools.product(GROUPS, ("privileged", "hostPort", "capability")))
+HARMLESS_VOLUMES = ({"emptyDir": {}}, {"projected": {}}, {"projected": {"sources": [{"configMap": {"name": "x"}}]}})
+HARMLESS_PORTS = ({"containerPort": 80}, {"containerPort": 80, "hostPort": 0})
+# Every other Linux capability, then near-misses of the blocked ones.
+ADMITTED_CAPS = (*"""CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP LINUX_IMMUTABLE
+    NET_BIND_SERVICE NET_BROADCAST NET_RAW IPC_LOCK IPC_OWNER SYS_MODULE SYS_RAWIO SYS_CHROOT SYS_PACCT SYS_BOOT SYS_NICE
+    SYS_RESOURCE SYS_TIME SYS_TTY_CONFIG MKNOD LEASE AUDIT_WRITE AUDIT_CONTROL SETFCAP MAC_OVERRIDE MAC_ADMIN SYSLOG
+    WAKE_ALARM BLOCK_SUSPEND AUDIT_READ PERFMON BPF CHECKPOINT_RESTORE""".split(),
+                 "net_raw", "CAP_KILL", "SYS_ADMI", "SYS_ADMINS", "X_SYS_ADMIN", "CAP_CAP_SYS_ADMIN", "CAP_", "ALLOW")
+# Runtimes ignore case, and CRI-O and Docker accept a CAP_ prefix. containerd upper-cases with Go's strings.ToUpper,
+# which also turns a long s (U+017F) and a dotless i (U+0131) into S and I.
+BLOCKED_CAPS = sorted({prefix + name for cap in ("ALL", "SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE")
+                       for name in (cap, cap.lower(), cap.title(), cap.replace("S", "\u017f"), cap.replace("I", "\u0131"))
+                       for prefix in ("", "CAP_", "cap_")} | {"SYS_ADMIN ", "SYS-ADMIN", "CHOWN1"})
 
 
-def pod_object(rng, ns, ring, epoch, token, flags):
-    """Build a Pod. `None` means absent; false flags are randomly absent, false or empty,
-    and an offending container is hidden at a random position among harmless ones."""
-    spec, labels = {}, {}
-    if ring is not None:
-        labels["ring"] = ring
-    if epoch is not None:
-        labels["epoch"] = epoch
-    if token is not None:
-        spec["automountServiceAccountToken"] = token
-    for name, on in zip(FLAGS[:3], flags[:3], strict=True):
-        if on or rng.random() < 0.5:
-            spec[name] = on
-    volumes = [{"name": "tmp", "emptyDir": {}}] * rng.randint(0, 2)
-    if flags[3]:
-        volumes.insert(rng.randint(0, len(volumes)), {"name": "h", "hostPath": {"path": "/"}})
-    if volumes or rng.random() < 0.5:
-        spec["volumes"] = volumes
-    harmless = [{"name": "c"}, {"name": "c", "securityContext": {}},
-                {"name": "c", "securityContext": {"privileged": False}}]
-    for name, on in zip(FLAGS[4:], flags[4:], strict=True):
-        group = [rng.choice(harmless) for _ in range(rng.randint(name == "containers", 2))]
-        if on:
-            group.insert(rng.randint(0, len(group)), {"name": "p", "securityContext": {"privileged": True}})
-        if group:
-            spec[name] = group
+def mix(rng, harmless, *faults):
+    """The faults at random positions among up to two harmless items."""
+    items = [*rng.choices(harmless, k=rng.randint(0, 2)), *faults]
+    rng.shuffle(items)
+    return items
+
+
+def container_object(rng, fault=None, cap=None):
+    """A container with at most one fault. All other fields are randomly absent, empty or harmless."""
+    container, context, capabilities = {"name": "c"}, {}, {}
+    privileged, ports = fault == "privileged", [{"containerPort": 80, "hostPort": 8080}] * (fault == "hostPort")
+    caps = [cap or rng.choice(BLOCKED_CAPS)] * (fault == "capability")
+    for parent, key, value, needed in (
+            (container, "ports", mix(rng, HARMLESS_PORTS, *ports), ports),
+            (container, "securityContext", context, privileged or caps),
+            (context, "privileged", privileged, privileged),
+            (context, "capabilities", capabilities, caps),
+            (capabilities, "add", mix(rng, ADMITTED_CAPS, *caps), caps),
+            (capabilities, "drop", ["ALL"], False)):
+        if needed or rng.random() < 0.5:
+            parent[key] = value
+    return container
+
+
+def pod_object(rng, ns, ring, epoch, token=False, faults=(), cap=None):
+    """A pod with the given labels, token setting (None: absent) and faults, each fault hidden among harmless items."""
+    labels = {k: v for k, v in (("ring", ring), ("epoch", epoch)) if v is not None}
+    spec = {} if token is None else {"automountServiceAccountToken": token}
+    for name in ("hostNetwork", "hostPID", "hostIPC"):
+        if name in faults or rng.random() < 0.5:
+            spec[name] = name in faults
+    groups = {"volumes": mix(
+        rng, HARMLESS_VOLUMES, *[{"hostPath": {"path": "/"}}] * ("hostPath" in faults),
+        *[{"projected": {"sources": mix(rng, [{"downwardAPI": {}}], {"serviceAccountToken": {"path": "t"}})}}]
+        * ("projectedToken" in faults))}
+    for group in GROUPS:
+        kinds = [None] * rng.randint(group == "containers", 2) + [f[1] for f in faults if f[0] == group]
+        rng.shuffle(kinds)
+        groups[group] = [container_object(rng, kind, cap) for kind in kinds]
+    spec |= {k: v for k, v in groups.items() if v or rng.random() < 0.5}
     meta = {"name": "x", "namespace": ns}
     if labels or rng.random() < 0.5:
         meta["labels"] = labels
     return {"metadata": meta, "spec": spec}
 
 
-def test_admission_model_matches_real_cel():
+def admit_query(pod):
+    """What the model gets to know about a pod. Absent is written as "-"; no label or capability here has that value."""
+    spec, labels = pod["spec"], pod["metadata"].get("labels", {})
+    volumes = spec.get("volumes", [])
+    sources = [source for v in volumes for source in v.get("projected", {}).get("sources", [])]
+
+    def row(container):
+        context = container.get("securityContext", {})
+        host_port = any(p.get("hostPort", 0) for p in container.get("ports", []))
+        caps = context.get("capabilities", {}).get("add", [])
+        return f"{bits(context.get('privileged', False))}:{bits(host_port)}:{'+'.join(caps) or '-'}"
+
+    return ["ADMIT", pod["metadata"]["namespace"], labels.get("ring", "-"), labels.get("epoch", "-"),
+            {None: "-", True: "1", False: "0"}[spec.get("automountServiceAccountToken")],
+            bits(any("serviceAccountToken" in source for source in sources),
+                 *(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
+                 any("hostPath" in v for v in volumes)),
+            *(",".join(map(row, spec.get(group, []))) or "-" for group in GROUPS)]
+
+
+@pytest.fixture(scope="module")
+def cel_admits():
     """Evaluates the CEL shipped in the manifest. An evaluation error denies (failurePolicy: Fail)."""
     [vap] = manifest_docs("ValidatingAdmissionPolicy")
     assert vap["spec"]["failurePolicy"] == "Fail"
     env = celpy.Environment()
     programs = [env.program(env.compile(v["expression"])) for v in vap["spec"]["validations"]]
 
-    def cel_admits(pod):
+    def admits(pod):
         activation = {"object": json_to_cel(pod)}
         try:
             return all(bool(p.evaluate(activation)) for p in programs)
         except celpy.CELEvalError:
             return False
+    return admits
 
+
+def valid_epoch(ring):
+    return "t" if ring == "r4-edge" else None
+
+
+def test_admission_model_matches_real_cel(cel_admits):
     rng = random.Random(20261224)
-    none = (False,) * 7
     rings = (None, *RING_OF_NS.values(), "rogue", "")
     epochs = (None, *EPOCHS, "t-plus-2", "")
-    tokens = (None, True, False)
-    # Every label/token combination, then every host-escape combination on otherwise valid pods.
-    cases = [(*c, none) for c in itertools.product(RING_OF_NS, rings, epochs, tokens)]
-    cases += [(ns, ring, "t" if ring == "r4-edge" else None, False, flags)
-              for ns, ring in RING_OF_NS.items() for flags in itertools.product((False, True), repeat=7)]
+    # Every label/token combination, then no, one or two faults on an otherwise valid pod of every ring.
+    pods = [pod_object(rng, *case) for case in itertools.product(RING_OF_NS, rings, epochs, (None, True, False))]
+    pods += [pod_object(rng, ns, ring, valid_epoch(ring), faults=faults) for ns, ring in RING_OF_NS.items()
+             for n in range(3) for faults in itertools.combinations(FAULTS, n)]
+    model = lean([admit_query(pod) for pod in pods])
+    for pod, verdict in zip(pods, model, strict=True):
+        assert (verdict == "true") == cel_admits(pod), pod
+    # First sweep: R0 with any token setting, three inner rings, R4 with either epoch.
+    # Second sweep: each ring without a fault, and R0 with a projected token.
+    assert model.count("true") == (3 + 3 + 2) + (5 + 1)
 
-    # The line protocol writes absent as "-"; no label under test has that value.
-    show = {None: "-", True: "1", False: "0"}
-    model = lean([["ADMIT", ns, "-" if ring is None else ring, "-" if epoch is None else epoch,
-                   show[token], bits(*flags)] for ns, ring, epoch, token, flags in cases])
-    for case, verdict in zip(cases, model, strict=True):
-        assert (verdict == "true") == cel_admits(pod_object(rng, *case)), case
-    # 4 inner rings (R0 with any token setting) and R4 with either epoch, each also hit by the second sweep.
-    assert model.count("true") == (3 + 3 + 2) + 5
+
+@pytest.mark.parametrize("group", GROUPS)
+def test_capabilities_are_blocked_in_any_spelling(cel_admits, group):
+    rng = random.Random(20261224)
+    for names, admitted in ((BLOCKED_CAPS, False), (ADMITTED_CAPS, True)):
+        pods = [pod_object(rng, ns, ring, valid_epoch(ring), faults=[(group, "capability")], cap=name)
+                for name in names for ns, ring in [rng.choice(list(RING_OF_NS.items()))]]
+        for name, pod, verdict in zip(names, pods, lean([admit_query(pod) for pod in pods]), strict=True):
+            assert (verdict == "true", cel_admits(pod)) == (admitted, admitted), name
 
 
 # ---------- Gate acceptance ----------
