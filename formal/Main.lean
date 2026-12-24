@@ -109,13 +109,13 @@ def evalStep (fields : List String) : Option String := do
   let (env, lastSeq, record) <- parseAttempt (fields.take 15)
   let [liveR0, liveR2, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 15
     | none
-  let [preflight, barrier, readBack, noLateCcnp] <- parseBits conditions | none
+  let [preflight, barrier, readBack, noPostDrift] <- parseBits conditions | none
   let [patchR2, patchR0, undoR0, undoR2] <- patches.toList.mapM parsePatch | none
   let state : State := { lastSeq, live := { r0 := (<- parseEpoch liveR0), r2 := (<- parseEpoch liveR2) } }
   let (next, code) := step state {
     env, record, validatorOk := (<- parseBool validatorOk), execute := (<- parseBool execute),
     faults := { preflight, preflightExit := (<- preflightExit.toNat?), patchR2, patchR0, barrier,
-                undoR0, undoR2, readBack, noLateCcnp } }
+                undoR0, undoR2, readBack, noPostDrift } }
   some s!"{next.lastSeq}\t{next.live.r0.label}\t{next.live.r2.label}\t{code}"
 
 def evalLine (line : String) : Option String :=

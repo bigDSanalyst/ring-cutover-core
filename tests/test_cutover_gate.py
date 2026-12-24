@@ -986,14 +986,20 @@ def items(table, ns):
     return {"items": [{"metadata": {"name": k.split("/")[1]}, "spec": v}
                       for k, v in st[table].items() if k.split("/")[0] == ns]}
 ns = a[a.index("-n") + 1] if "-n" in a else None
+if st["rev"] >= st["rev0"] + 2:  # both policies are flipped
+    st.update(st.get("late", {}))
 if a[0] in ("cluster-info", "apply"):
     sys.exit(0)
 if "exec" in a:
     cmd = a[a.index("--") + 1:]
-    rev = st["rev0"] if st.get("stale") else st["rev"]
+    # Only the last agent can be at fault, so that asking the first one is not enough.
+    last = a[a.index("exec") + 1] == st["cilium_pods"][-1]
+    rev = st["rev0"] if last and st.get("stale") else st["rev"]
     if cmd[:3] == ["cilium-dbg", "policy", "get"]:
-        view = st["cnp0"] if st.get("stale") else st["cnp"]
-        sys.stdout.write(json.dumps(view, indent=1) + "\nRevision: %d\n" % rev); sys.exit(0)
+        store = [st[table] for table in (st["store"] if last else ["cnp"])]
+        if not store:
+            sys.exit(1)
+        sys.stdout.write(json.dumps(store, indent=1) + "\nRevision: %d\n" % rev); sys.exit(0)
     if cmd[:3] == ["cilium-dbg", "policy", "wait"]:
         sys.exit(0 if rev >= int(cmd[3]) else 1)
     sys.exit(64)
@@ -1025,6 +1031,8 @@ if "patch" in a:
     sys.exit(0)
 if "get" in a:
     kind = a[a.index("get") + 1]
+    if kind in st.get("fail_get", []):
+        sys.exit(1)
     if kind == "pods":
         sel = a[a.index("-l") + 1]
         if ns == "kube-system":
@@ -1033,8 +1041,7 @@ if "get" in a:
             sys.stdout.write("True\n")
         sys.exit(0)
     if kind == "ccnp":
-        late = [{"metadata": {"name": "late"}}] if st.get("late_ccnp") and st["rev"] > st["rev0"] else []
-        out({"items": st["ccnp"] + late})
+        out({"items": st["ccnp"]})
     name = a[a.index("get") + 2]
     if kind == "cnp" and name != "-o":
         if st.get("fail_read_back"):
@@ -1079,7 +1086,7 @@ def _fake_cluster(old_epoch="t"):
     vap["matchConstraints"]["resourceRules"][0]["scope"] = "*"
     vapb["matchResources"].update({"matchPolicy": "Equivalent", "objectSelector": {}})
     return {
-        "cnp": cnp, "cnp0": copy.deepcopy(cnp), "netpol": netpol, "vap": vap, "vapb": vapb, "ccnp": [],
+        "cnp": cnp, "cnp0": copy.deepcopy(cnp), "store": ["cnp"], "netpol": netpol, "vap": vap, "vapb": vapb, "ccnp": [],
         "ns_labels": ns_labels,
         "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10,
     }
@@ -1099,8 +1106,8 @@ def _run_with_cluster(tmp_path, st, cmd, stdout=subprocess.PIPE, stderr=subproce
     r = subprocess.run(cmd, stdout=stdout, stderr=stderr, text=True, env=env)
     return r, json.loads(sf.read_text())
 
-def _run_flip(tmp_path, st, epoch="t-plus-1", **log):
-    return _run_with_cluster(tmp_path, st, ["bash", str(REPO/"scripts"/"epoch-flip.sh"), epoch, str(MANIFESTS)], **log)
+def _run_flip(tmp_path, st, epoch="t-plus-1", man=MANIFESTS, **log):
+    return _run_with_cluster(tmp_path, st, ["bash", str(REPO/"scripts"/"epoch-flip.sh"), epoch, str(man)], **log)
 
 def _live_epochs(st):
     return [st["cnp"][k]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] for k in R4_KEYS]
@@ -1171,12 +1178,64 @@ def test_flip_vap_match_condition_blocked(tmp_path):
     assert r.returncode == 4
     assert "ValidatingAdmissionPolicy ring-label-integrity-guard drifted" in r.stderr
 
+def test_flip_without_signed_guard_blocked(tmp_path):
+    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
+    (man / "admission-ring-guard.yaml").unlink()
+    r, after = _run_flip(tmp_path, _fake_cluster(), man=man)
+    assert r.returncode == 4
+    assert "signed manifests carry no ValidatingAdmissionPolicy" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+@pytest.mark.parametrize("change, code, message", [
+    ({"fail_get": ["ccnp"]}, 1, "'get', 'ccnp'"),
+    ({"ready_epochs": ["t"]}, 3, "no Ready R4 pods with epoch=t-plus-1"),
+    ({"netpol": {}}, 4, "live NetworkPolicy inventory drifted"),
+    ({"fail_get": ["networkpolicy"]}, 4, "kubectl -n ring0-identity get networkpolicy failed"),
+    ({"cilium_pods": []}, 5, "no Cilium agent pods"),
+    ({"store": []}, 5, "could not read numeric policy revision from cilium-b"),
+    ({"store": ["cnp0"]}, 5, "cilium-b policy store does not reflect epoch=t-plus-1"),
+    ({"store": ["cnp", "cnp0"]}, 5, "cilium-b policy store still admits epoch=t"),
+], ids=["ccnp-unreadable", "no-ready-r4-pod", "netpol-missing", "netpol-unreadable", "no-agent", "agent-unreadable",
+        "agent-lacks-new-epoch", "agent-keeps-old-epoch"])
+def test_flip_failure_keeps_the_old_epoch(tmp_path, change, code, message):
+    r, after = _run_flip(tmp_path, {**_fake_cluster(), **change})
+    assert r.returncode == code
+    assert message in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+@pytest.mark.parametrize("message, change", [
+    ("CiliumClusterwideNetworkPolicy present: ['late']", lambda st: st["ccnp"].append({"metadata": {"name": "late"}})),
+    ("extra=[('ring1-store-ot', 'late')]", lambda st: st["cnp"].update({"ring1-store-ot/late": {"ingress": [{}]}})),
+    ("live CNP ring1-store-ot/", lambda st: st["cnp"]["ring1-store-ot/r1-allow-inventory-query"].update(ingress=[{}])),
+    ("live CNP ring2-inventory/r2-allow-r4-edge", lambda st: st["cnp"][R4_KEYS[1]]["ingress"].append({})),
+    ("live NetworkPolicy inventory drifted", lambda st: st["netpol"].popitem()),
+    ("live Namespace ring4-edge labels drifted", lambda st: st["ns_labels"]["ring4-edge"].pop(ENFORCE)),
+    ("live ValidatingAdmissionPolicy ", lambda st: st["vap"].update(failurePolicy="Ignore")),
+    ("live ValidatingAdmissionPolicyBinding ", lambda st: st["vapb"].update(validationActions=["Audit"])),
+    ("kubectl get ns ring0-identity failed", lambda st: st.update(fail_get=["ns"])),
+], ids=["ccnp", "new-cnp", "changed-cnp", "flipped-cnp", "netpol", "namespace", "guard", "binding", "unreadable"])
+def test_flip_reports_what_changed_meanwhile(tmp_path, message, change):
+    late = _fake_cluster(old_epoch="t-plus-1"); change(late)
+    del late["rev"], late["rev0"]
+    r, after = _run_flip(tmp_path, {**_fake_cluster(), "late": late})
+    assert r.returncode == 7
+    assert message in r.stderr
+    assert _live_epochs(after) == ["t-plus-1", "t-plus-1"]
+
 def test_flip_stale_agent_rolls_back(tmp_path):
     st = _fake_cluster(); st["stale"] = True
     r, after = _run_flip(tmp_path, st)
     assert r.returncode == 5
-    assert "ROLLBACK" in r.stderr
+    assert "cilium-b did not reach revision" in r.stderr and "ROLLBACK" in r.stderr
     assert _live_epochs(after) == ["t", "t"]
+
+def test_flip_admits_a_failed_rollback(tmp_path):
+    """R0's patch is refused, and then the way back for R2, too."""
+    st = _fake_cluster(); st["fail_patches"] = [[R4_KEYS[0], "t-plus-1"], [R4_KEYS[1], "t"]]
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 6
+    assert "rollback not confirmed" in r.stderr
+    assert _live_epochs(after) == ["t", "t-plus-1"]
 
 @pytest.fixture(params=["disk-full", "reader-gone"])
 def dead_log(request):
@@ -1257,6 +1316,31 @@ def test_symlink_pubkey_rejected_by_nofollow(signed):
             rec_path, tmp / "artifacts", tmp / "pubkeys", tmp / "trusted_keys.json",
             tmp / "state.json", man, 2,
         )
+
+
+@needs_oqs
+@needs_yq
+@pytest.mark.parametrize("name, options", [("state.lock", []), ("state.lock", ["--execute"]), ("state.tmp", ["--execute"])],
+                         ids=["lock-dry-run", "lock", "tmp"])
+def test_gate_never_writes_through_a_symlink(signed, name, options):
+    """It would empty the file that the link points to, even in a dry run."""
+    world, rec = signed; tmp, man = world
+    other = tmp / "other"; other.write_text("important")
+    (tmp / name).symlink_to(other)
+    r, after = _run_with_cluster(tmp, _fake_cluster(), _cli_args(tmp, rec, man, options))
+    assert r.returncode == 1
+    assert "GATE BLOCKED" in r.stderr and f"/{name}'" in r.stderr
+    assert other.read_text() == "important"
+    assert _live_epochs(after) == ["t", "t"]
+    assert json.loads((tmp / "state.json").read_text()) == {"last_seq": 0}
+
+@needs_oqs
+def test_init_state_refuses_a_dangling_symlink(signed):
+    world, rec = signed; state = world[0] / "state.json"; other = world[0] / "other"
+    state.unlink(); state.symlink_to(other)
+    with pytest.raises(OSError):
+        run(world, rec, init_state=True)
+    assert not other.exists()
 
 
 @needs_yq

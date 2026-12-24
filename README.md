@@ -9,7 +9,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - Strictly monotonic `cutover_seq`, 15-minute `expires_at` TTL, unconditional `degraded_or_look: []` enforcement, `target_epoch` binding to signed manifests, duplicate-key-rejecting YAML loader, and `allow_nan=False`.
   - Holds exclusive `fcntl.flock` over a private `0700` TOCTOU-free manifest snapshot across `snapshot -> verify -> validate (--require-cluster under --execute) -> seq-consume -> epoch-flip`.
   - Disjoint post-consumption exit codes (`20 + flip exit`, capped at 255; see the table below) so flip failures after sequence consumption never collide with `0`, `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
-  - Every input file is opened with `O_NOFOLLOW` and must be a regular file. Directory arguments may be symlinks, and so may an artifact that stays inside `--artifacts-dir`: its signed SHA-384 is what counts.
+  - Every input file is opened with `O_NOFOLLOW` and must be a regular file. Directory arguments may be symlinks, and so may an artifact that stays inside `--artifacts-dir`: its signed SHA-384 is what counts. The lock and state files are never written through a symlink.
 - **Strict Allowlist Validator (`scripts/validate-cnp.sh`):**
   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirectories, and non-regular files).
   - Strict YAML loader (rejects duplicate mapping keys and content on `---` separator lines), top-level key allowlist (blocks `specs:` plural), pinned `apiVersion` and `metadata` keys per kind, and unique `(kind, namespace, name)` identity.
@@ -17,7 +17,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - Strict per-direction CNP rule-key allowlists (blocks `fromNodes`/`toNodes`/CIDRs/etc.), exact `(port, protocol)` allowlists (blocks `endPort` and empty `toPorts`), single-`toPorts` L7 DNS lock (`**.svc.cluster.local`), exact ring-to-ring topology matrix, and single-policy/single-peer `r4-edge` epoch lock.
   - `--require-cluster` fails closed if `kubectl apply --dry-run=server` cannot reach a cluster.
 - **Live Drift Check & Atomic Epoch Flip (`scripts/epoch-flip.sh`):**
-  - Full-cluster live-vs-disk drift check across all 5 ring namespaces: `CiliumNetworkPolicy` specs, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, and `ValidatingAdmissionPolicy` / `Binding`.
+  - Full-cluster live-vs-disk drift check across all 5 ring namespaces, before the flip and again after it: `CiliumNetworkPolicy` specs, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, and `ValidatingAdmissionPolicy` / `Binding`.
   - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure, confirmed by reading the live specs back (a failed `kubectl patch` may still have been applied).
   - The exit code says which epoch is live:
 
@@ -26,7 +26,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
     | `0` | `0` | both on the new epoch |
     | `1`-`5` | `21`-`25` | unchanged (never patched, or rolled back and read back) |
     | `6` | `26` | **indeterminate**: rollback not confirmed, R0 and R2 may differ |
-    | `7` | `27` | both on the new epoch, but a `CiliumClusterwideNetworkPolicy` appeared during the flip (or could not be ruled out) |
+    | `7` | `27` | both on the new epoch, but the drift check after the flip failed: stderr says what no longer matches or could not be read |
     | killed by signal `N` | `148 + N` | **indeterminate** |
 
 ## Formal Model (`formal/`)
@@ -49,7 +49,7 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 
 `formal/verify_lean.sh` scans the source, audits the axioms of everything in the compiled environment, and has six independent kernels re-check the theorems (`lake check --paranoid`). It needs `bubblewrap`. Its exit code separates a rejected proof (`1`) from a check that could not run (`2`) or whose kernel was killed (`3`).
 
-`tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation`, and transitions against `cutover_gate.py` driving `epoch-flip.sh` through each of its failure paths.
+`tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation`, and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart.
 
 ```bash
 export PATH="$(bash formal/install_lean.sh)/bin:$PATH"
@@ -61,9 +61,25 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 ## Verification (`[run]` in CI)
 
-- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including offline `epoch-flip.sh` tests against a fake `kubectl`.
+- **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of Pod Security `baseline` in all 5 rings, `ValidatingAdmissionPolicy` type check and probes in all 5 rings while `baseline` is off, live datapath/DNS/air-gap checks, a flip refused because `baseline` is off, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, and live replay rejection.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of Pod Security `baseline` in all 5 rings, `ValidatingAdmissionPolicy` type check and probes in all 5 rings while `baseline` is off, live datapath/DNS/air-gap checks, a flip refused because `baseline` is off, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, live replay rejection, and a flip that reports a policy added meanwhile.
+
+## Check Running Pods
+
+The guard and `baseline` do not touch pods that are already running. These two dry runs change nothing. They list the running pods that break the current rules, also those admitted under older ones:
+
+```bash
+# baseline, whether or not its label is on yet (for a version newer than the cluster, its latest rules apply)
+kubectl label --dry-run=server --overwrite ns -l ring \
+  pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/enforce-version=v1.99 >/dev/null
+# the guard, once it is installed
+for ns in ring0-identity ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
+  kubectl -n "$ns" label --dry-run=server pods --all recheck=1 >/dev/null
+done
+```
+
+They only find such pods. Whether to delete them, to drain their nodes or to accept the risk is up to the operator. A deleted pod of a `Job` stops, but stays listed as `Terminating` if it breaks a rule of the guard: Kubernetes has to update the pod to release it, and the guard refuses that.
 
 ## Honest Limits
 
@@ -73,7 +89,7 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 - The guard and `baseline` see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule; the guard then refuses any update to such a pod, `baseline` only a new image or a debug container.
 - Attestation signatures bind the `manifests/` directory and `[run]` artifacts, not the repository scripts (`validate-cnp.sh`, `epoch-flip.sh`) themselves.
 - `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository; for out-of-band verification, pin a release commit or tag (`v12.3.0`).
-- Live drift check and JSON-patch are atomic per policy object, not across the full cluster inventory.
+- The drift check reads one object after the other, before the flip and again after it. A change that is undone before the second check, or made after it, goes unnoticed. Each JSON-patch is atomic for its own policy only.
 
 ## Verify Bundle Integrity
 

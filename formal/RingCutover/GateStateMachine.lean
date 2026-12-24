@@ -143,8 +143,8 @@ structure Faults where
   undoR2 : Patch
   /-- The live specs can be read back after a rollback. -/
   readBack : Bool
-  /-- No cluster-wide policy appeared during the flip. -/
-  noLateCcnp : Bool
+  /-- After the barrier, everything still matches the signed manifests. -/
+  noPostDrift : Bool
 
 /-- Undo both policies, then report `code` only if both are seen to be back on the old epoch.
 Undoing a policy that never changed is refused by the patch's `test` and leaves it as it is. -/
@@ -162,7 +162,7 @@ def flip (l : Live) (target : Epoch) (f : Faults) : Prod Live Nat :=
   else if !f.patchR2.reported then rollback l one f 4
   else if !f.patchR0.reported then rollback l two f 4
   else if !f.barrier then rollback l two f 5
-  else (two, if f.noLateCcnp then 0 else 7)
+  else (two, if f.noPostDrift then 0 else 7)
 
 theorem rollback_outcome (old now : Live) (f : Faults) (code : Nat) :
     (rollback old now f code).2 = 6 \/ rollback old now f code = (old, code) := by
@@ -195,7 +195,7 @@ theorem flip_outcome (l : Live) (target : Epoch) (f : Faults) :
   case lost => exact weaken (undone _ 4 (by omega) (by omega))
   cases f.barrier
   case false => exact weaken (undone _ 5 (by omega) (by omega))
-  cases f.noLateCcnp <;> simp [Patch.applied, Patch.reported]
+  cases f.noPostDrift <;> simp [Patch.applied, Patch.reported]
 
 /-! ## The gate as a transition system -/
 
@@ -297,7 +297,7 @@ theorems quantify over all `Live`, so they still hold there; `r4_single_epoch` d
 theorem failed_rollback_splits_epochs :
     flip { r0 := .t, r2 := .t } .tPlus1
       { preflight := true, preflightExit := 0, patchR2 := .ok, patchR0 := .refused, barrier := true,
-        undoR0 := .refused, undoR2 := .refused, readBack := true, noLateCcnp := true }
+        undoR0 := .refused, undoR2 := .refused, readBack := true, noPostDrift := true }
       = ({ r0 := .t, r2 := .tPlus1 }, 6) := by
   decide
 

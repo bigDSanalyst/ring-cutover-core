@@ -151,13 +151,18 @@ def _read_last_seq(state_file: Path) -> int:
     return v
 
 
+def _nofollow(path, flags):
+    """Opener for open(): refuses a symlink. Writing through one would empty the file it points to."""
+    return os.open(path, flags | os.O_NOFOLLOW, 0o666)
+
+
 def _write_seq_unlocked(state_file: Path, seq: int) -> None:
     """Atomic fsync+replace write; caller must hold exclusive flock on state_file.lock."""
     last = _read_last_seq(state_file)
     if seq <= last:
         raise ValueError(f"Replay detected: cutover_seq={seq} <= last_seq={last}")
     tmp = state_file.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as tf:
+    with open(tmp, "w", encoding="utf-8", opener=_nofollow) as tf:
         tf.write(json.dumps({"last_seq": seq}) + "\n")
         tf.flush()
         os.fsync(tf.fileno())
@@ -166,7 +171,7 @@ def _write_seq_unlocked(state_file: Path, seq: int) -> None:
 
 def _advance_state_atomic(state_file: Path, seq: int) -> None:
     lock_path = state_file.with_suffix(".lock")
-    with open(lock_path, "w", encoding="utf-8") as lf:
+    with open(lock_path, "w", encoding="utf-8", opener=_nofollow) as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
             _write_seq_unlocked(state_file, seq)
@@ -374,7 +379,8 @@ def verify_attestation(
         )
 
     if init_state and not state_file.is_file():
-        state_file.write_text(json.dumps({"last_seq": 0}) + "\n", encoding="utf-8")
+        with open(state_file, "w", encoding="utf-8", opener=_nofollow) as sf:
+            sf.write(json.dumps({"last_seq": 0}) + "\n")
 
     return target_epoch, seq
 
@@ -412,7 +418,12 @@ def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None)
 
     lock_path = args.state_file.with_suffix(".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock_path, "w", encoding="utf-8") as lf:
+    try:
+        lock = open(lock_path, "w", encoding="utf-8", opener=_nofollow)
+    except OSError as exc:
+        print(f"GATE BLOCKED: {exc}", file=sys.stderr)
+        return 1
+    with lock as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
             with tempfile.TemporaryDirectory(prefix="cutover-manifests-") as snap_root:
@@ -444,7 +455,11 @@ def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None)
                     print("DRY-RUN COMPLETE: pass --execute to invoke epoch-flip.sh.")
                     return 0
 
-                _write_seq_unlocked(args.state_file, seq)
+                try:
+                    _write_seq_unlocked(args.state_file, seq)
+                except (OSError, ValueError) as exc:
+                    print(f"GATE BLOCKED: cutover_seq={seq} not consumed, nothing flipped: {exc}", file=sys.stderr)
+                    return 1
 
                 flip = subprocess.run(["bash", str(flip_script), epoch, str(snap_dir)])
                 if flip.returncode != 0:

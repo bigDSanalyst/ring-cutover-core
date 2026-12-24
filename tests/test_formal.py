@@ -378,7 +378,7 @@ def test_gate_acceptance_matches_model(site, stub_oqs):
 def fault_cases():
     """Every distinguishable path through epoch-flip.sh, as the model's `Faults`. A patch is applied (1),
     refused (0), or applied but reported as failed because the reply was lost (?)."""
-    ok = {"preflight": "1", "barrier": "1", "read_back": "1", "late_ok": "1",
+    ok = {"preflight": "1", "barrier": "1", "read_back": "1", "no_post_drift": "1",
           "patch_r2": "1", "patch_r0": "1", "undo_r0": "1", "undo_r2": "1"}
 
     def rollback(cause, *undone):
@@ -386,7 +386,7 @@ def fault_cases():
         for how in itertools.product("10?", repeat=len(undone)):
             yield {**ok, **cause, **dict(zip(undone, how, strict=True))}
 
-    yield from (ok, {**ok, "preflight": "0"}, {**ok, "late_ok": "0"})
+    yield from (ok, {**ok, "preflight": "0"}, {**ok, "no_post_drift": "0"})
     yield from rollback({"patch_r2": "0"})
     yield from rollback({"patch_r2": "?"}, "undo_r2")
     yield from rollback({"patch_r0": "0"}, "undo_r2")
@@ -412,7 +412,8 @@ def test_gate_step_matches_model(site, stub_oqs, monkeypatch, faults, target):
     if faults["preflight"] == "0":
         cluster["ccnp"] = [{"metadata": {"name": "rogue"}}]
     cluster["stale"] = faults["barrier"] == "0"
-    cluster["late_ccnp"] = faults["late_ok"] == "0"
+    if faults["no_post_drift"] == "0":
+        cluster["late"] = {"ccnp": [{"metadata": {"name": "late"}}]}
     cluster["fail_read_back"] = faults["read_back"] == "0"
     # A patch is identified by the policy and the epoch it sets.
     patches = {"patch_r2": [R4_KEYS[1], target], "patch_r0": [R4_KEYS[0], target],
