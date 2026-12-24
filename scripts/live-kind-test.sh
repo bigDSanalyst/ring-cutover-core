@@ -3,7 +3,8 @@
 # Requires: docker, kind, kubectl, yq, cilium CLI.
 # Flips the remaining [LOOK] items to [run]:
 #   1. kubectl apply --dry-run=server against real Cilium CRDs
-#   2. ValidatingAdmissionPolicy anti-spoofing + service account token, hostPort & capability guard in all 5 rings
+#   2. Pod Security level baseline and, on its own, the ValidatingAdmissionPolicy guard (spoofing, tokens, hostPort,
+#      capabilities) in all 5 rings
 #   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed, OLD_EPOCH / R4->R1 / unlabeled / external DNS dropped)
 #   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion
 set -euo pipefail
@@ -59,14 +60,68 @@ kubectl apply -f manifests/admission-ring-guard.yaml
 kubectl apply -f manifests/r0-identity.yaml -f manifests/r1-store-ot.yaml \
               -f manifests/r2-inventory.yaml -f manifests/r3-pii.yaml -f manifests/r4-edge.yaml
 
-echo "[5/7] Verifying ValidatingAdmissionPolicy anti-spoofing & token guard..."
-# Wait for API server ValidatingAdmissionPolicy informer/CEL compiler to sync
+echo "[5/7] Verifying Pod Security level baseline and the ValidatingAdmissionPolicy guard..."
+# Wait for API server ValidatingAdmissionPolicy informer/CEL compiler to sync. Any other refusal does not count: a new
+# namespace refuses every pod until Kubernetes has created its service account.
 for _ in $(seq 1 15); do
-  if ! kubectl -n ring4-edge run vap-sync-probe --dry-run=server --image=busybox --labels="ring=r0-identity" --restart=Never -- sleep 1 >/dev/null 2>&1; then
-    break
-  fi
+  out=$(kubectl -n ring4-edge run vap-sync-probe --dry-run=server --image=busybox --labels="ring=r0-identity" --restart=Never -- sleep 1 2>&1) || true
+  if [[ "$out" == *ring-label-integrity-guard* ]]; then break; fi
   sleep 1
 done
+
+# Server-side dry run of a harmless pod plus what the caller adds: <ring> <automount token> <volume> <container fields>
+dry_run_pod() {
+  local ring="$1" epoch=""
+  [ "$ring" != r4-edge ] || epoch=", epoch: t-plus-1"
+  kubectl apply --dry-run=server -f - 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata: { name: probe, namespace: ring${ring#r}, labels: { ring: $ring$epoch } }
+spec:
+  automountServiceAccountToken: $2
+  volumes: [{ name: empty, projected: {} }${3:+, $3}]
+  initContainers: [{ name: init, image: busybox:1.36 }]
+  containers:
+    - { name: plain, image: busybox:1.36, securityContext: {} }
+    - { name: harmless, image: busybox:1.36, ports: [{ containerPort: 81, hostPort: 0 }], securityContext: { capabilities: { add: [CHOWN], drop: [ALL] } } }
+    - { name: probe, image: busybox:1.36$4 }
+EOF
+}
+expect_admitted() {
+  local out
+  out=$(dry_run_pod "$@") || { echo "FAIL: refused a pod that must be admitted ($*): $out" >&2; exit 1; }
+}
+expect_refused() { # <text that shows who refused> <dry_run_pod arguments>
+  local out by="$1"; shift
+  if out=$(dry_run_pod "$@"); then echo "FAIL: admitted, expected '$by': $*" >&2; exit 1; fi
+  [[ "$out" == *"$by"* ]] || { echo "FAIL: refused, but not with '$by' ($*): $out" >&2; exit 1; }
+}
+adds() { echo ", securityContext: { capabilities: { add: [$1] } }"; }
+
+RINGS="r0-identity r1-store-ot r2-inventory r3-pii r4-edge"
+TOKEN="{ name: token, projected: { sources: [{ serviceAccountToken: { path: token } }] } }"
+
+# Both checks are on, as the manifests set them. The guard lets SYS_MODULE and BPF pass, so baseline has to refuse them.
+for ring in $RINGS; do
+  expect_admitted "$ring" false "" ""
+  for cap in SYS_MODULE BPF; do
+    expect_refused 'violates PodSecurity "baseline:latest"' "$ring" false "" "$(adds "$cap")"
+  done
+done
+expect_admitted r0-identity true "" ""
+expect_admitted r0-identity false "$TOKEN" ""
+echo "  OK: Pod Security level baseline denied SYS_MODULE and BPF in all 5 rings; R0 keeps its token."
+
+# Kubernetes asks baseline before the guard. It is off from here to the flip, so that the guard has to refuse by itself.
+kubectl label ns -l ring pod-security.kubernetes.io/enforce-
+for ring in $RINGS; do
+  for _ in $(seq 1 15); do
+    if dry_run_pod "$ring" false "" "$(adds SYS_MODULE)" >/dev/null; then break; fi
+    sleep 1
+  done
+  expect_admitted "$ring" false "" "$(adds SYS_MODULE)"
+done
+
 if kubectl -n ring4-edge apply -f - >/tmp/adm-spoof.out 2>&1 <<'EOF'
 apiVersion: v1
 kind: Pod
@@ -177,49 +232,20 @@ kubectl wait --for=jsonpath='{.status.typeChecking}' validatingadmissionpolicy/r
 WARNINGS=$(kubectl get validatingadmissionpolicy ring-label-integrity-guard -o jsonpath='{.status.typeChecking.expressionWarnings}')
 [ -z "$WARNINGS" ] || { echo "FAIL: type errors in ring-label-integrity-guard: $WARNINGS" >&2; exit 1; }
 
-# Server-side dry run of a harmless pod plus what the caller adds: <ring> <automount token> <volume> <container fields>
-dry_run_pod() {
-  local ring="$1" epoch=""
-  [ "$ring" != r4-edge ] || epoch=", epoch: t-plus-1"
-  kubectl apply --dry-run=server -f - 2>&1 <<EOF
-apiVersion: v1
-kind: Pod
-metadata: { name: probe, namespace: ring${ring#r}, labels: { ring: $ring$epoch } }
-spec:
-  automountServiceAccountToken: $2
-  volumes: [{ name: empty, projected: {} }${3:+, $3}]
-  initContainers: [{ name: init, image: busybox:1.36 }]
-  containers:
-    - { name: plain, image: busybox:1.36, securityContext: {} }
-    - { name: harmless, image: busybox:1.36, ports: [{ containerPort: 81, hostPort: 0 }], securityContext: { capabilities: { add: [CHOWN], drop: [ALL] } } }
-    - { name: probe, image: busybox:1.36$4 }
-EOF
-}
-expect_admitted() {
-  local out
-  out=$(dry_run_pod "$@") || { echo "FAIL: refused a pod that must be admitted ($*): $out" >&2; exit 1; }
-}
-expect_refused() {
-  local out
-  if out=$(dry_run_pod "$@"); then echo "FAIL: ValidatingAdmissionPolicy admitted: $*" >&2; exit 1; fi
-  [[ "$out" == *ring-label-integrity-guard* ]] || { echo "FAIL: refused, but not by the guard ($*): $out" >&2; exit 1; }
-}
-
-for ring in r0-identity r1-store-ot r2-inventory r3-pii r4-edge; do
+for ring in $RINGS; do
   expect_admitted "$ring" false "" ""
-  expect_refused "$ring" false "" ", ports: [{ containerPort: 80, hostPort: 80 }]"
+  expect_refused ring-label-integrity-guard "$ring" false "" ", ports: [{ containerPort: 80, hostPort: 80 }]"
   for cap in ALL SYS_ADMIN sys_admin CAP_NET_ADMIN SYS_PTRACE; do
-    expect_refused "$ring" false "" ", securityContext: { capabilities: { add: [$cap] } }"
+    expect_refused ring-label-integrity-guard "$ring" false "" "$(adds "$cap")"
   done
 done
 echo "  OK: ValidatingAdmissionPolicy denied hostPort and dangerous capabilities in all 5 rings."
 
 # R0 needs a token to reach the API server, whether Kubernetes mounts it (as a projected volume) or the pod does.
-TOKEN="{ name: token, projected: { sources: [{ serviceAccountToken: { path: token } }] } }"
 expect_admitted r0-identity true "" ""
 expect_admitted r0-identity false "$TOKEN" ""
 for ring in r1-store-ot r2-inventory r3-pii r4-edge; do
-  expect_refused "$ring" false "$TOKEN" ""
+  expect_refused ring-label-integrity-guard "$ring" false "$TOKEN" ""
 done
 echo "  OK: ValidatingAdmissionPolicy denied projected service account tokens outside ring0-identity."
 
@@ -314,6 +340,14 @@ fi
 echo "[7/7] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
 GATE_TMP=$(mktemp -d)
 trap 'rm -rf "$GATE_TMP"; kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
+
+# The ring namespaces still lack the baseline label, so the flip must not start.
+if bash scripts/epoch-flip.sh t manifests >/tmp/flip-labels.out 2>&1; then
+  echo "FAIL: epoch-flip.sh ran although baseline is off in the ring namespaces!" >&2; exit 1
+fi
+grep -q "labels drifted" /tmp/flip-labels.out || { echo "FAIL: flip stopped, but not at the missing label:" >&2; cat /tmp/flip-labels.out >&2; exit 1; }
+kubectl apply -f manifests/namespaces.yaml
+echo "  OK: epoch-flip.sh refused to run without the baseline label."
 
 # Rollback first: the r0 patch reaches the API server, but kubectl reports failure (as when the reply is lost).
 mkdir "$GATE_TMP/lossy"

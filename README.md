@@ -13,11 +13,11 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
 - **Strict Allowlist Validator (`scripts/validate-cnp.sh`):**
   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirectories, and non-regular files).
   - Strict YAML loader (rejects duplicate mapping keys and content on `---` separator lines), top-level key allowlist (blocks `specs:` plural), pinned `apiVersion` and `metadata` keys per kind, and unique `(kind, namespace, name)` identity.
-  - Exact `Namespace` labels, `ValidatingAdmissionPolicy` (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and `ValidatingAdmissionPolicyBinding` (`Deny`, all 5 rings, no `matchLabels`).
+  - Exact `Namespace` labels (`ring` and `pod-security.kubernetes.io/enforce: baseline`), `ValidatingAdmissionPolicy` (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and `ValidatingAdmissionPolicyBinding` (`Deny`, all 5 rings, no `matchLabels`).
   - Strict per-direction CNP rule-key allowlists (blocks `fromNodes`/`toNodes`/CIDRs/etc.), exact `(port, protocol)` allowlists (blocks `endPort` and empty `toPorts`), single-`toPorts` L7 DNS lock (`**.svc.cluster.local`), exact ring-to-ring topology matrix, and single-policy/single-peer `r4-edge` epoch lock.
   - `--require-cluster` fails closed if `kubectl apply --dry-run=server` cannot reach a cluster.
 - **Live Drift Check & Atomic Epoch Flip (`scripts/epoch-flip.sh`):**
-  - Full-cluster live-vs-disk drift check across all 5 ring namespaces: `CiliumNetworkPolicy` specs, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `Namespace` `ring` labels, and `ValidatingAdmissionPolicy` / `Binding`.
+  - Full-cluster live-vs-disk drift check across all 5 ring namespaces: `CiliumNetworkPolicy` specs, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, and `ValidatingAdmissionPolicy` / `Binding`.
   - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure, confirmed by reading the live specs back (a failed `kubectl patch` may still have been applied).
   - The exit code says which epoch is live:
 
@@ -63,13 +63,14 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including offline `epoch-flip.sh` tests against a fake `kubectl`.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, `ValidatingAdmissionPolicy` type check and probes in all 5 rings, live datapath/DNS/air-gap checks, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, and live replay rejection.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of Pod Security `baseline` in all 5 rings, `ValidatingAdmissionPolicy` type check and probes in all 5 rings while `baseline` is off, live datapath/DNS/air-gap checks, a flip refused because `baseline` is off, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, and live replay rejection.
 
 ## Honest Limits
 
 - The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
-- The admission guard rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring, and automounted or projected service account tokens outside `ring0-identity`. It does not reject other powerful capabilities (e.g. `SYS_MODULE`), or a token stored in a `Secret`.
-- The guard sees a pod when it is created or updated. Pods that were running before the guard was applied keep running, and updates to those that break a rule are refused.
+- The admission guard rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring, and automounted or projected service account tokens outside `ring0-identity`. Other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings are left to the Kubernetes Pod Security level `baseline`, which still allows 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`. Neither rejects a token stored in a `Secret`.
+- `baseline` is Kubernetes' own code: the Lean model does not cover it, and its rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
+- The guard and `baseline` see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule; the guard then refuses any update to such a pod, `baseline` only a new image or a debug container.
 - Attestation signatures bind the `manifests/` directory and `[run]` artifacts, not the repository scripts (`validate-cnp.sh`, `epoch-flip.sh`) themselves.
 - `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository; for out-of-band verification, pin a release commit or tag (`v12.3.0`).
 - Live drift check and JSON-patch are atomic per policy object, not across the full cluster inventory.

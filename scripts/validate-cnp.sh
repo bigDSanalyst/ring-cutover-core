@@ -3,7 +3,7 @@
 #   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirs)
 #   - Strict YAML loader rejecting duplicate mapping keys
 #   - Top-level key allowlist (blocks specs: plural on CNPs)
-#   - Exact Namespace labels (blocks pod-security.kubernetes.io/enforce: privileged, etc.)
+#   - Exact Namespace labels: ring and pod-security.kubernetes.io/enforce: baseline (blocks privileged, enforce-version, etc.)
 #   - Strict ValidatingAdmissionPolicy & Binding checks (blocks matchConditions, matchLabels)
 #   - Strict per-direction CNP rule-key allowlists (blocks fromNodes/toNodes/icmps/etc.)
 #   - Exact (port, protocol) allowlists (blocks endPort & protocol wildcards)
@@ -255,7 +255,7 @@ for p in sorted(DIR.glob("*.yaml")):
                 fail_msg(f"{p.name}: unexpected Namespace {name!r}")
                 continue
             labels = meta.get("labels") or {}
-            expected_labels = {"ring": RING_FOR_NS[name]}
+            expected_labels = {"ring": RING_FOR_NS[name], "pod-security.kubernetes.io/enforce": "baseline"}
             if labels != expected_labels:
                 fail_msg(f"{p.name}: Namespace {name!r} labels must be exact {expected_labels!r} (got {labels!r})")
             found_ns[name] = labels

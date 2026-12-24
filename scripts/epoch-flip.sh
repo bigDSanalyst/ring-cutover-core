@@ -87,7 +87,7 @@ for key, disk_spec in disk_cnps.items():
         print(f"ERROR: live CNP {key[0]}/{key[1]} spec drifted from signed manifests!", file=sys.stderr)
         sys.exit(4)
 
-# Live default-deny NetworkPolicy, Namespace ring label and admission guard checks
+# Live default-deny NetworkPolicy, Namespace label and admission guard checks
 def drift(msg):
     print(f"ERROR: {msg}", file=sys.stderr)
     sys.exit(4)
@@ -131,9 +131,13 @@ if live_np != disk_np:
     drift(f"live NetworkPolicy inventory drifted! extra={sorted(live_np - disk_np)}, missing={sorted(disk_np - live_np)}")
 
 for ns, ring in RING_FOR_NS.items():
-    ns_labels = (kget("get", "ns", ns).get("metadata") or {}).get("labels") or {}
-    if ns_labels.get("ring") != ring:
-        drift(f"live Namespace {ns} has ring={ns_labels.get('ring')!r}, expected {ring!r} (admission guard would not bind)")
+    labels = (kget("get", "ns", ns).get("metadata") or {}).get("labels") or {}
+    # Kubernetes and other tools add labels of their own. Only these decide what is enforced: `ring` binds the guard,
+    # and an old enforce-version would weaken baseline.
+    got = {k: v for k, v in labels.items() if k == "ring" or k.startswith("pod-security.kubernetes.io/")}
+    want = {"ring": ring, "pod-security.kubernetes.io/enforce": "baseline"}
+    if got != want:
+        drift(f"live Namespace {ns} labels drifted: got {got}, expected {want}")
 
 vap = kget("get", "validatingadmissionpolicy", "ring-label-integrity-guard").get("spec") or {}
 mc = vap.get("matchConstraints") or {}
