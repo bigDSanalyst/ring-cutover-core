@@ -26,7 +26,8 @@ import pytest
 import yaml
 from celpy.adapter import json_to_cel
 
-from test_cutover_gate import MANIFESTS, R4_KEYS, REPO, _fake_cluster, _install_fake_kubectl, _live_epochs, gate
+from test_cutover_gate import (
+    MANIFESTS, R4_KEYS, REPO, SCRIPTS, _fake_cluster, _install_fake_kubectl, _live_epochs, gate)
 
 EVALUATOR = REPO / "formal/.lake/build/bin/ring_cutover_check"
 RING_OF_NS = {
@@ -288,6 +289,7 @@ def site(tmp_path):
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts/a.txt").write_bytes(ARTIFACT)
     (tmp_path / "pubkeys").mkdir()
+    shutil.copytree(SCRIPTS, tmp_path / "scripts")
     for epochs in EPOCH_PAIRS:
         shutil.copytree(MANIFESTS, tmp_path / "+".join(epochs))
         for name, epoch in zip(("r0-identity.yaml", "r2-inventory.yaml"), epochs, strict=True):
@@ -303,7 +305,7 @@ def clean_case():
         "pubkeys": {"alice": "ka", "bob": "kb", "carol": "kc"},
         "record": {
             "ring": "R2-inventory", "target_epoch": "t-plus-1", "cutover_seq": 5, "ttl_seconds": 600,
-            "hash_ok": True, "degraded_or_look": [],
+            "manifests_ok": True, "scripts_ok": True, "degraded_or_look": [],
             "checks": [{"id": "c0", "tag": "[run]", "status": "PASS", "artifact_ok": True}],
             "sigs": [("alice", True), ("bob", True)],
         },
@@ -329,7 +331,8 @@ def single_changes():
         ("record", "target_epoch"): (*EPOCHS, "t-plus-2"),
         ("record", "cutover_seq"): (-1, 0, 1, 3, 4, 5, 6, 2**70),
         ("record", "ttl_seconds"): (-1, 0, 1, 899, 900, 901, 3600, 3601),
-        ("record", "hash_ok"): (False,),
+        ("record", "manifests_ok"): (False,),
+        ("record", "scripts_ok"): (False,),
         ("record", "degraded_or_look"): (["lag"],),
         ("record", "checks"): ([],),
         ("record", "sigs"): ([], [("alice", True)]),
@@ -352,7 +355,7 @@ def single_changes():
 
 def gate_accepts(site, case):
     """Write the case to disk and run the real verify_attestation on it."""
-    rec, man = case["record"], site / "+".join(case["manifests"])
+    rec, man, scripts = case["record"], site / "+".join(case["manifests"]), site / "scripts"
     for f in (site / "pubkeys").iterdir():
         f.unlink()
     for who, key in case["pubkeys"].items():
@@ -363,7 +366,8 @@ def gate_accepts(site, case):
     (site / "record.yaml").write_text(yaml.safe_dump({
         "ring": rec["ring"], "target_epoch": rec["target_epoch"], "cutover_seq": rec["cutover_seq"],
         "expires_at": (NOW + timedelta(seconds=rec["ttl_seconds"])).isoformat(),
-        "manifests_sha384": gate.manifests_sha384(man) if rec["hash_ok"] else "0" * 96,
+        "manifests_sha384": gate.manifests_sha384(man) if rec["manifests_ok"] else "0" * 96,
+        "scripts_sha384": gate.scripts_sha384(scripts) | ({} if rec["scripts_ok"] else {"epoch-flip.sh": "0" * 96}),
         "degraded_or_look": rec["degraded_or_look"],
         "checks": [{"id": c["id"], "tag": c["tag"], "status": c["status"], "artifact_file": "a.txt",
                     "artifact_sha384": good if c["artifact_ok"] else "0" * 96} for c in rec["checks"]],
@@ -374,14 +378,14 @@ def gate_accepts(site, case):
     try:
         gate.verify_attestation(
             site / "record.yaml", site / "artifacts", site / "pubkeys", site / "trusted.json",
-            site / "state.json", man, case["min_quorum"], case["max_ttl"], now_utc=NOW)
+            site / "state.json", man, scripts, case["min_quorum"], case["max_ttl"], now_utc=NOW)
     except ValueError:  # Anything else is a crash, not a verdict, and should fail the test.
         return False
     return True
 
 
 def model_fields(case):
-    """The same case in the evaluator's line format (first 15 fields of STEP)."""
+    """The same case in the evaluator's line format (first 16 fields of STEP)."""
     rec = case["record"]
 
     def rows(items):
@@ -389,8 +393,8 @@ def model_fields(case):
 
     return [
         case["last_seq"], case["min_quorum"], case["max_ttl"], 0, rec["ttl_seconds"],
-        bits(rec["ring"] != "R9-rogue"), rec["target_epoch"], rec["cutover_seq"], bits(rec["hash_ok"]),
-        *case["manifests"], len(rec["degraded_or_look"]),
+        bits(rec["ring"] != "R9-rogue"), rec["target_epoch"], rec["cutover_seq"], bits(rec["manifests_ok"]),
+        bits(rec["scripts_ok"]), *case["manifests"], len(rec["degraded_or_look"]),
         rows(f"{w}:{k}" for w, k in case["trusted"].items()),
         rows(f"{c['id']}:{bits(c['status'] == 'PASS', c['tag'] == '[run]', c['artifact_ok'])}" for c in rec["checks"]),
         # An approver without a public key file is presented as holding a key nobody pinned.
@@ -493,12 +497,13 @@ def test_flip_failure_exit_codes_stay_disjoint():
     assert gate._post_consume_exit(-signal.SIGKILL) == 20 + 128 + 9
 
 
-@pytest.mark.parametrize("name", ["record.yaml", "trusted.json", "state.json", "t-plus-1+t-plus-1/r4-edge.yaml"])
+@pytest.mark.parametrize("name", ["record.yaml", "trusted.json", "state.json", "t-plus-1+t-plus-1/r4-edge.yaml",
+                                  "scripts/epoch-flip.sh"])
 def test_gate_inputs_must_be_regular_files(site, stub_oqs, name):
     case = clean_case()
     assert gate_accepts(site, case)
     args = (site / "record.yaml", site / "artifacts", site / "pubkeys", site / "trusted.json",
-            site / "state.json", site / "t-plus-1+t-plus-1", 2)
+            site / "state.json", site / "t-plus-1+t-plus-1", site / "scripts", 2)
     real = site / "real"
     (site / name).rename(real)
     (site / name).symlink_to(real)

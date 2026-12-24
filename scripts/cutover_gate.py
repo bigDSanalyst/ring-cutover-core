@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """
-cutover_gate.py -- v12.3 fail-closed DFIR ring cutover gate.
+cutover_gate.py -- v12.4 fail-closed DFIR ring cutover gate.
 ASD ISM (post-2030) & NSA CNSA 2.0 aligned: ML-DSA-87 + SHA-384.
-Holds exclusive flock across private manifest snapshot -> verify -> validate -> seq-consume -> epoch-flip.
+Holds exclusive flock across private snapshot (manifests, scripts) -> verify -> validate -> seq-consume -> epoch-flip.
 """
+import os
+import sys
+
+# Python looks for imports next to this file first. Nobody has signed, say, a yaml.py that lies there.
+sys.path[:] = [p for p in sys.path if p != os.path.dirname(os.path.realpath(__file__))]
+
 import argparse
 import stat
 import base64
@@ -11,10 +17,8 @@ import contextlib
 import fcntl
 import hashlib
 import json
-import os
 import re
 import subprocess
-import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +37,7 @@ APPROVER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 HEX_SHA384_RE = re.compile(r"^[0-9a-f]{96}$")
 DEFAULT_MAX_TTL_MIN = 15
 REQUIRED_SIG_ALG = "ML-DSA-87"
+SCRIPTS = ("cutover_gate.py", "epoch-flip.sh", "validate-cnp.sh")
 
 
 class _StrictLoader(yaml.SafeLoader):
@@ -104,6 +109,11 @@ def manifests_sha384(root: Path) -> str:
         h.update(_read_regular_nofollow(p))
         h.update(b"\x00")
     return h.hexdigest()
+
+
+def scripts_sha384(root: Path) -> dict:
+    """SHA-384 of each script that takes part in a cutover, as listed in SHA384SUMS."""
+    return {name: sha384_file(root / name) for name in SCRIPTS}
 
 
 def _extract_manifests_epoch(root: Path) -> str:
@@ -208,6 +218,13 @@ def _snapshot_manifests(src: Path, dst: Path) -> None:
         (dst / p.name).write_bytes(_read_regular_nofollow(p))
 
 
+def _snapshot_scripts(src: Path, dst: Path) -> None:
+    """Likewise the scripts: bash reads a script while running it, so a change would take effect even then."""
+    dst.mkdir(mode=0o700)
+    for name in SCRIPTS:
+        (dst / name).write_bytes(_read_regular_nofollow(src / name))
+
+
 def verify_attestation(
     record_path: Path,
     artifacts_dir: Path,
@@ -215,6 +232,7 @@ def verify_attestation(
     trusted_keys_path: Path,
     state_file: Path,
     manifests_dir: Path,
+    scripts_dir: Path,
     min_quorum: int,
     max_ttl_minutes: int = DEFAULT_MAX_TTL_MIN,
     init_state: bool = False,
@@ -285,6 +303,10 @@ def verify_attestation(
         raise ValueError(
             f"manifests_sha384 mismatch: signed={signed_mhash}, on-disk={actual_mhash}"
         )
+
+    signed_scripts, actual_scripts = record.get("scripts_sha384"), scripts_sha384(scripts_dir)
+    if actual_scripts != signed_scripts:
+        raise ValueError(f"scripts_sha384 mismatch: signed={signed_scripts}, on-disk={actual_scripts}")
 
     # Unconditional degraded_or_look block (epoch-flip.sh always patches R0 and R2)
     if "degraded_or_look" not in record:
@@ -398,8 +420,8 @@ def _post_consume_exit(flip_returncode: int) -> int:
     return min(20 + code, 255)
 
 
-def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None) -> int:
-    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.3, ML-DSA-87 + SHA-384).")
+def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None) -> int:
+    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.4, ML-DSA-87 + SHA-384).")
     ap.add_argument("--record", required=True, type=Path)
     ap.add_argument("--artifacts-dir", required=True, type=Path)
     ap.add_argument("--pubkeys-dir", required=True, type=Path)
@@ -412,8 +434,7 @@ def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None)
     ap.add_argument("--execute", action="store_true")
     args = ap.parse_args(argv)
 
-    repo = Path(__file__).resolve().parent.parent
-    flip_script = _flip_script or (repo / "scripts" / "epoch-flip.sh")
+    scripts_dir = _scripts_dir or Path(__file__).resolve().parent
     req_cluster = args.execute if _require_cluster is None else _require_cluster
 
     lock_path = args.state_file.with_suffix(".lock")
@@ -426,20 +447,22 @@ def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None)
     with lock as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            with tempfile.TemporaryDirectory(prefix="cutover-manifests-") as snap_root:
+            with tempfile.TemporaryDirectory(prefix="cutover-") as snap_root:
                 snap_dir = Path(snap_root) / "manifests"
+                snap_scripts = Path(snap_root) / "scripts"
                 try:
                     _snapshot_manifests(args.manifests_dir, snap_dir)
+                    _snapshot_scripts(scripts_dir, snap_scripts)
                     epoch, seq = verify_attestation(
                         args.record, args.artifacts_dir, args.pubkeys_dir,
-                        args.trusted_keys, args.state_file, snap_dir,
+                        args.trusted_keys, args.state_file, snap_dir, snap_scripts,
                         args.min_quorum, args.max_ttl_minutes, args.init_state,
                     )
                 except Exception as exc:
                     print(f"GATE BLOCKED: {exc}", file=sys.stderr)
                     return 1
 
-                val_cmd = ["bash", str(repo / "scripts" / "validate-cnp.sh")]
+                val_cmd = ["bash", str(snap_scripts / "validate-cnp.sh")]
                 if req_cluster:
                     val_cmd.append("--require-cluster")
                 val_cmd.append(str(snap_dir))
@@ -461,7 +484,7 @@ def run_cli(argv=None, _flip_script: Path = None, _require_cluster: bool = None)
                     print(f"GATE BLOCKED: cutover_seq={seq} not consumed, nothing flipped: {exc}", file=sys.stderr)
                     return 1
 
-                flip = subprocess.run(["bash", str(flip_script), epoch, str(snap_dir)])
+                flip = subprocess.run(["bash", str(snap_scripts / "epoch-flip.sh"), epoch, str(snap_dir)])
                 if flip.returncode != 0:
                     code = _post_consume_exit(flip.returncode)
                     warning = (

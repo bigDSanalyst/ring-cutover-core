@@ -24,7 +24,9 @@ READY=$(kubectl -n ring4-edge get pods -l "ring=r4-edge,epoch=$NEW_EPOCH" \
 # With $2 and $3, also write the patches to epoch $2 and back into directory $3.
 drift_check() {
   python3 - "$MANIFESTS_DIR" "$@" <<'PY'
-import copy, json, pathlib, subprocess, sys, yaml
+import sys
+sys.path = [p for p in sys.path if p]  # no imports from the current directory: nobody has signed a yaml.py there
+import copy, json, pathlib, subprocess, yaml
 
 class _StrictLoader(yaml.SafeLoader):
     pass
@@ -202,7 +204,7 @@ apply_patch_file() {
 undo() {
   local ns="$1" name="$2"
   apply_patch_file "$ns" "$name" "$PATCH_TMP/$name.rev.json" || true
-  kubectl -n "$ns" get cnp "$name" -o json | python3 -c '
+  kubectl -n "$ns" get cnp "$name" -o json | python3 -I -c '
 import json, sys
 old_spec = json.load(open(sys.argv[1]))[0]["value"]
 sys.exit(json.load(sys.stdin)["spec"] != old_spec)' "$PATCH_TMP/$name.fwd.json"

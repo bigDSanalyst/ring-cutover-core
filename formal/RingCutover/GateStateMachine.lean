@@ -38,6 +38,8 @@ structure Record where
   seq : Int
   expires : Int
   manifestHashOk : Bool
+  /-- `scripts_sha384` fits the gate, the validator and the flip script that are about to run. -/
+  scriptsHashOk : Bool
   manifests : Live
   degraded : Nat
   checks : List Check
@@ -57,7 +59,7 @@ def accepts (env : Env) (lastSeq : Nat) (r : Record) : Bool :=
   decide (env.maxTtlMinutes <= 60) && r.ringKnown &&
   decide (1 <= r.seq) && decide ((lastSeq : Int) < r.seq) &&
   decide (env.now <= r.expires) && decide (r.expires - env.now <= env.maxTtlMinutes * 60) &&
-  r.manifestHashOk && r.degraded == 0 && evidenceOk r.checks &&
+  r.manifestHashOk && r.scriptsHashOk && r.degraded == 0 && evidenceOk r.checks &&
   sigsOk env r.sigs && decide (env.minQuorum <= r.sigs.length) &&
   r.target == some r.manifests.r0 && r.target == some r.manifests.r2
 
@@ -248,6 +250,16 @@ theorem run_seq_monotone {s s' : State} {codes : List Nat} (h : Run s codes s') 
   | done _ => exact Nat.le_refl _
   | next a _ ih => exact Nat.le_trans (step_seq_monotone _ a) ih
 
+/-- Nothing changes without an accepted record that fits both the manifests and the scripts in use. -/
+theorem change_needs_signed_files (s : State) (a : Attempt) (h : Not ((step s a).1 = s)) :
+    accepts a.env s.lastSeq a.record = true /\ a.record.manifestHashOk = true /\
+    a.record.scriptsHashOk = true := by
+  cases hacc : accepts a.env s.lastSeq a.record with
+  | false => exact absurd (by simp [step, hacc]) h
+  | true =>
+    simp only [accepts, Bool.and_eq_true] at hacc
+    grind
+
 /-- Once an attempt reaches the flip, no record with that sequence number or a lower one is
 ever accepted again: not after a failed flip, and not under another quorum, clock or TTL. -/
 theorem replay_impossible (s s' : State) (a : Attempt) (codes : List Nat)
@@ -309,7 +321,7 @@ def sampleEnv : Env :=
 
 def sampleRecord : Record :=
   { ringKnown := true, target := some .tPlus1, seq := 1, expires := 600, manifestHashOk := true,
-    manifests := { r0 := .tPlus1, r2 := .tPlus1 }, degraded := 0,
+    scriptsHashOk := true, manifests := { r0 := .tPlus1, r2 := .tPlus1 }, degraded := 0,
     checks := [{ id := "c", passed := true, run := true, artifactOk := true }],
     sigs := [{ approver := "alice", key := "ka", valid := true },
              { approver := "bob", key := "kb", valid := true }] }

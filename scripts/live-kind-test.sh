@@ -504,6 +504,7 @@ rec = {
     "cutover_seq": 1,
     "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "manifests_sha384": gate.manifests_sha384(man),
+    "scripts_sha384": gate.scripts_sha384(Path("scripts")),
     "degraded_or_look": [],
     "checks": [{
         "id": "live-dry-run", "tag": "[run]", "status": "PASS",
@@ -528,28 +529,15 @@ for approver in ("alice", "bob"):
 (tmp / "attestation.yaml").write_text(yaml.safe_dump(rec, sort_keys=False), encoding="ascii")
 PY
 
-python3 scripts/cutover_gate.py \
-  --record "$GATE_TMP/attestation.yaml" \
-  --artifacts-dir "$GATE_TMP/artifacts" \
-  --pubkeys-dir "$GATE_TMP/pubkeys" \
-  --trusted-keys "$GATE_TMP/trusted_keys.json" \
-  --state-file "$GATE_TMP/state.json" \
-  --manifests-dir "$GATE_TMP/manifests" \
-  --init-state --execute
-
-if python3 scripts/cutover_gate.py \
-  --record "$GATE_TMP/attestation.yaml" \
-  --artifacts-dir "$GATE_TMP/artifacts" \
-  --pubkeys-dir "$GATE_TMP/pubkeys" \
-  --trusted-keys "$GATE_TMP/trusted_keys.json" \
-  --state-file "$GATE_TMP/state.json" \
-  --manifests-dir "$GATE_TMP/manifests" \
-  --execute >/tmp/replay.out 2>&1; then
-  echo "FAIL: replayed ML-DSA-87 attestation was not blocked!" >&2
-  exit 1
-fi
-grep -q "Replay detected" /tmp/replay.out || { echo "FAIL: replay failed without Replay detected:" >&2; cat /tmp/replay.out >&2; exit 1; }
-echo "  OK: live ML-DSA-87 gate --execute flipped epoch and blocked replay."
+GATE_ARGS=(--record "$GATE_TMP/attestation.yaml" --artifacts-dir "$GATE_TMP/artifacts"
+  --pubkeys-dir "$GATE_TMP/pubkeys" --trusted-keys "$GATE_TMP/trusted_keys.json"
+  --state-file "$GATE_TMP/state.json" --manifests-dir "$GATE_TMP/manifests" --execute)
+cp -r scripts "$GATE_TMP/scripts"
+echo "# changed" >> "$GATE_TMP/scripts/epoch-flip.sh"
+expect_refused "scripts_sha384 mismatch" python3 "$GATE_TMP/scripts/cutover_gate.py" "${GATE_ARGS[@]}" --init-state
+python3 scripts/cutover_gate.py "${GATE_ARGS[@]}" --init-state
+expect_refused "Replay detected" python3 scripts/cutover_gate.py "${GATE_ARGS[@]}"
+echo "  OK: live ML-DSA-87 gate refused a changed flip script, flipped the epoch and blocked the replay."
 
 wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443
 if kubectl -n ring4-edge exec r4-new -- nc -zv -w 3 r2-svc.ring2-inventory.svc.cluster.local 8443 >/dev/null 2>&1; then

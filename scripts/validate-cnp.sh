@@ -48,10 +48,11 @@ for f in "$DIR"/*.yaml; do yq -e '.' "$f" >/dev/null || bad "parse error: $f"; d
 
 echo "== 2. Structural & security invariants (strict allowlist, namespace-keyed) =="
 python3 - "$DIR" <<'PY' || fail=1
+import sys
+sys.path = [p for p in sys.path if p]  # no imports from the current directory: nobody has signed a yaml.py there
 import pathlib
 import stat
 import os
-import sys
 import yaml
 
 def _read_text_nofollow(path):

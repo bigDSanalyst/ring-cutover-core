@@ -1,13 +1,14 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.3.0)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.4.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
 ## Core Components
 
 - **Post-Quantum Quorum Gate (`scripts/cutover_gate.py`):**
-  - Pure hedged **`ML-DSA-87`** (FIPS 204 algorithm via `liboqs 0.16.0` + `liboqs-python==0.16.*`; `liboqs` is not a FIPS 140-3 validated cryptographic module) with **`SHA-384`** manifest, artifact, and public-key pinning (rejects duplicate public-key hashes across approvers).
+  - Pure hedged **`ML-DSA-87`** (FIPS 204 algorithm via `liboqs 0.16.0` + `liboqs-python==0.16.*`; `liboqs` is not a FIPS 140-3 validated cryptographic module) with **`SHA-384`** manifest, script, artifact, and public-key pinning (rejects duplicate public-key hashes across approvers).
   - Strictly monotonic `cutover_seq`, 15-minute `expires_at` TTL, unconditional `degraded_or_look: []` enforcement, `target_epoch` binding to signed manifests, duplicate-key-rejecting YAML loader, and `allow_nan=False`.
-  - Holds exclusive `fcntl.flock` over a private `0700` TOCTOU-free manifest snapshot across `snapshot -> verify -> validate (--require-cluster under --execute) -> seq-consume -> epoch-flip`.
+  - The signed field `scripts_sha384` lists the gate, the validator and the flip script with their hashes from `SHA384SUMS`. If one of them differs, the gate stops. Otherwise it runs its own copies of them, and Python imports nothing from their directory or the current one.
+  - Holds exclusive `fcntl.flock` over a private `0700` TOCTOU-free snapshot of manifests and scripts across `snapshot -> verify -> validate (--require-cluster under --execute) -> seq-consume -> epoch-flip`.
   - Disjoint post-consumption exit codes (`20 + flip exit`, capped at 255; see the table below) so flip failures after sequence consumption never collide with `0`, `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
   - Every input file is opened with `O_NOFOLLOW` and must be a regular file. Directory arguments may be symlinks, and so may an artifact that stays inside `--artifacts-dir`: its signed SHA-384 is what counts. The lock and state files are never written through a symlink.
 - **Admission Guard (`manifests/admission-ring-guard.yaml`):**
@@ -49,6 +50,7 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | `r2_cuts_r1` | every multi-hop path into R1 goes through R2 |
 | `flip_revokes_old_epoch` | a completed flip cuts off every R4 pod that had access before |
 | `accepts_quorum` | acceptance needs two valid, pinned signatures by distinct approvers with distinct keys |
+| `change_needs_signed_files` | nothing changes without an accepted record that fits both the manifests and the scripts in use |
 | `replay_impossible` | once a flip is attempted, that `cutover_seq` and all lower ones are rejected for good |
 | `exit_code_determines_epochs` | the table above, except the signal row, which is not modelled |
 | `run_coherent` | R0 and R2 stay on the same epoch unless some run exited `26` |
@@ -69,7 +71,7 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, live datapath/DNS/air-gap checks, the capabilities that the runtime leaves to the canary pods, a flip refused because the Pod Security labels are missing, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, live replay rejection, and a flip that reports a policy added meanwhile.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, live datapath/DNS/air-gap checks, the capabilities that the runtime leaves to the canary pods, a flip refused because the Pod Security labels are missing, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, live replay rejection, and a flip that reports a policy added meanwhile.
 
 ## Upgrade from v12.3.0
 
@@ -85,6 +87,11 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 2. `kubectl apply -f manifests/namespaces.yaml -f manifests/admission-ring-guard.yaml`. Until this is done, `epoch-flip.sh` refuses to run, because the cluster differs from the manifests.
 3. Delete the old service account token `Secrets` in R1-R4 once nothing uses them any more.
+4. The gate refuses records without the new signed field `scripts_sha384`. This prints it for the scripts in a copy of this repository; each approver should use a copy that they have checked themselves (see "Verify Bundle Integrity").
+
+   ```bash
+   (cd scripts && echo "scripts_sha384:" && sha384sum cutover_gate.py epoch-flip.sh validate-cnp.sh | awk '{ print "  " $2 ": " $1 }')
+   ```
 
 ## Check Existing Pods and Secrets
 
@@ -117,13 +124,17 @@ None of them changes anything. Whether to delete the pods, to drain their nodes 
 - `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`. Since version 1.37, Kubernetes also lets a pod request a certificate through a `podCertificate` volume. The guard admits that; in 1.38, Kubernetes itself has no signer that would turn it into a login to the API server.
 - Both levels are Kubernetes' own code: the Lean model does not cover them, and their rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
 - The guard and the levels see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule. If they break `ring-label-integrity-guard`, any update to them is refused; if they break their level, a new image or a debug container; if they break `ring-capability-guard`, only a debug container.
-- Attestation signatures bind the `manifests/` directory and `[run]` artifacts, not the repository scripts (`validate-cnp.sh`, `epoch-flip.sh`) themselves.
-- `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository; for out-of-band verification, pin a release commit or tag (`v12.3.0`).
+- Attestation signatures bind the manifests, the `[run]` artifacts and the three scripts of a cutover, but the gate cannot vouch for itself: whoever can change `cutover_gate.py` can also remove its checks. Only a check from outside finds that (see "Verify Bundle Integrity"). `bash`, Python, PyYAML, `liboqs`, `yq` and `kubectl` are not covered at all.
+- `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository. What proves its origin is the attestation that GitHub issues for the release.
 - The drift check reads one object after the other, before the flip and again after it. A change that is undone before the second check, or made after it, goes unnoticed. Each JSON-patch is atomic for its own policy only.
 
 ## Verify Bundle Integrity
 
 ```bash
+# Is this the SHA384SUMS that was published with the release? (Use gh 2.93.0 or later: older versions leak your GitHub
+# token, CVE-2026-48501.)
+gh release verify-asset v12.4.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+# Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```
 

@@ -7,6 +7,7 @@ import pytest, yaml
 REPO = Path(__file__).resolve().parents[1]
 GATE = REPO / "scripts" / "cutover_gate.py"
 MANIFESTS = REPO / "manifests"
+SCRIPTS = REPO / "scripts"
 RINGS = ["r0-identity", "r1-store-ot", "r2-inventory", "r3-pii", "r4-edge"]
 LEVELS = {ring: "baseline" if ring == "r0-identity" else "restricted" for ring in RINGS}
 ENFORCE = "pod-security.kubernetes.io/enforce"
@@ -37,6 +38,7 @@ def base_record(man_dir: Path):
         "cutover_seq": 1,
         "expires_at": future_utc(10),
         "manifests_sha384": gate.manifests_sha384(man_dir),
+        "scripts_sha384": gate.scripts_sha384(SCRIPTS),
         "degraded_or_look": [],
         "checks": [{
             "id": "cnp-validate", "tag": "[run]", "status": "PASS",
@@ -67,7 +69,7 @@ def run(world, record, min_quorum=2, init_state=False, max_ttl=15):
     tmp, man = world
     return gate.verify_attestation(
         write_record(tmp, record), tmp/"artifacts", tmp/"pubkeys",
-        tmp/"trusted_keys.json", tmp/"state.json", man,
+        tmp/"trusted_keys.json", tmp/"state.json", man, SCRIPTS,
         min_quorum, max_ttl, init_state,
     )
 
@@ -247,7 +249,7 @@ def test_non_mapping_record_blocked(world):
     p = tmp / "attestation.yaml"; p.write_text("- a\n- b\n")
     with pytest.raises(ValueError, match="mapping"):
         gate.verify_attestation(p, tmp/"artifacts", tmp/"pubkeys",
-            tmp/"trusted_keys.json", tmp/"state.json", man, 2)
+            tmp/"trusted_keys.json", tmp/"state.json", man, SCRIPTS, 2)
 
 def test_clean_record_reaches_quorum(world):
     rec = base_record(world[1])
@@ -294,6 +296,22 @@ def test_missing_manifests_hash_blocked(world):
     rec = base_record(world[1]); del rec["manifests_sha384"]
     blocked(world, rec, "manifests_sha384")
 
+_SIGNED = gate.scripts_sha384(SCRIPTS)
+
+@pytest.mark.parametrize("value", [
+    pytest.param(None, id="none"), pytest.param(list(_SIGNED.values()), id="list"), pytest.param({}, id="empty"),
+    pytest.param({**_SIGNED, "other.sh": "0" * 96}, id="extra"),
+    *[pytest.param({**_SIGNED, name: "0" * 96}, id=f"wrong-{name}") for name in _SIGNED],
+    *[pytest.param({n: _SIGNED[n] for n in _SIGNED if n != name}, id=f"without-{name}") for name in _SIGNED],
+])
+def test_wrong_scripts_hash_blocked(world, value):
+    blocked(world, {**base_record(world[1]), "scripts_sha384": value}, "scripts_sha384 mismatch")
+
+def test_missing_scripts_hash_blocked(world):
+    """Every record that was made for v12.3."""
+    rec = base_record(world[1]); del rec["scripts_sha384"]
+    blocked(world, rec, "scripts_sha384 mismatch: signed=None")
+
 def test_duplicate_yaml_key_blocked(world):
     tmp, _ = world
     rec = base_record(world[1])
@@ -302,7 +320,7 @@ def test_duplicate_yaml_key_blocked(world):
     p = tmp / "attestation.yaml"; p.write_text(body)
     with pytest.raises(Exception, match="duplicate key"):
         gate.verify_attestation(p, tmp/"artifacts", tmp/"pubkeys",
-            tmp/"trusted_keys.json", tmp/"state.json", world[1], 2)
+            tmp/"trusted_keys.json", tmp/"state.json", world[1], SCRIPTS, 2)
 
 def test_nan_in_record_blocked(world):
     rec = base_record(world[1])
@@ -327,16 +345,35 @@ def _sign(record, approver, keys_dir, trusted_map):
             "sig_b64": base64.b64encode(sig).decode("ascii")}
 
 
+def _sign_all(tmp, rec):
+    """Alice and Bob sign the record as it is now, with new keys."""
+    trusted = {}
+    rec["quorum_signatures"] = [_sign(rec, approver, tmp/"pubkeys", trusted) for approver in ("alice", "bob")]
+    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+
+
 @pytest.fixture
 def signed(world):
     tmp, man = world
-    rec = base_record(man); trusted = {}
-    rec["quorum_signatures"] = [
-        _sign(rec, "alice", tmp/"pubkeys", trusted),
-        _sign(rec, "bob",   tmp/"pubkeys", trusted),
-    ]
-    (tmp / "trusted_keys.json").write_text(json.dumps(trusted))
+    rec = base_record(man)
+    _sign_all(tmp, rec)
     return world, rec
+
+
+def _copy_scripts(tmp, changes=()):
+    """A copy of the scripts, some with another content."""
+    scripts = tmp / "scripts"; shutil.copytree(SCRIPTS, scripts)
+    for name, content in dict(changes).items():
+        (scripts / name).write_text(content)
+    return scripts
+
+
+def _sign_scripts(tmp, rec, changes):
+    """The same, but this is what Alice and Bob have signed."""
+    scripts = _copy_scripts(tmp, changes)
+    rec["scripts_sha384"] = gate.scripts_sha384(scripts)
+    _sign_all(tmp, rec)
+    return scripts
 
 
 @needs_oqs
@@ -423,9 +460,9 @@ def test_manifests_swap_after_signing_blocked(signed):
 
 # ---------- Tier C: CLI + execute replay lock + validator bypass mutants ----------
 
-def _cli_args(tmp, rec, man, extra=None):
+def _cli_args(tmp, rec, man, extra=None, script=GATE):
     cmd = [
-        sys.executable, str(GATE),
+        sys.executable, str(script),
         "--record", str(write_record(tmp, rec)),
         "--artifacts-dir", str(tmp/"artifacts"),
         "--pubkeys-dir", str(tmp/"pubkeys"),
@@ -449,13 +486,12 @@ def test_cli_happy(signed):
 @needs_yq
 def test_cli_execute_advances_state_and_blocks_replay(signed, capsys):
     world, rec = signed; tmp, man = world
-    mock_flip = tmp / "mock_flip.sh"
-    mock_flip.write_text("#!/usr/bin/env bash\nexit 0\n")
+    scripts = _sign_scripts(tmp, rec, {"epoch-flip.sh": "exit 0\n"})
     argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
-    rc1 = gate.run_cli(argv, _flip_script=mock_flip, _require_cluster=False)
+    rc1 = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc1 == 0
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
-    rc2 = gate.run_cli(argv, _flip_script=mock_flip, _require_cluster=False)
+    rc2 = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc2 == 1
     assert "Replay detected" in capsys.readouterr().err
 
@@ -463,13 +499,12 @@ def test_cli_execute_advances_state_and_blocks_replay(signed, capsys):
 @needs_yq
 def test_cli_execute_consumes_seq_on_barrier_timeout(signed, capsys):
     world, rec = signed; tmp, man = world
-    mock_timeout = tmp / "mock_timeout.sh"
-    mock_timeout.write_text("#!/usr/bin/env bash\nexit 5\n")
+    scripts = _sign_scripts(tmp, rec, {"epoch-flip.sh": "exit 5\n"})
     argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
-    rc1 = gate.run_cli(argv, _flip_script=mock_timeout, _require_cluster=False)
+    rc1 = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc1 == 25
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
-    rc2 = gate.run_cli(argv, _flip_script=mock_timeout, _require_cluster=False)
+    rc2 = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc2 == 1
     assert "Replay detected" in capsys.readouterr().err
 
@@ -480,12 +515,7 @@ def test_cli_broken_airgap_blocks(signed):
     p = man/"r1-store-ot.yaml"
     p.write_text(p.read_text().replace("ring: r2-inventory", "ring: r4-edge"))
     rec["manifests_sha384"] = gate.manifests_sha384(man)
-    trusted = json.loads((tmp/"trusted_keys.json").read_text())
-    rec["quorum_signatures"] = [
-        _sign(rec, "alice", tmp/"pubkeys", trusted),
-        _sign(rec, "bob",   tmp/"pubkeys", trusted),
-    ]
-    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+    _sign_all(tmp, rec)
     r = subprocess.run(_cli_args(tmp, rec, man), capture_output=True, text=True)
     assert r.returncode == 2
     assert "validate-cnp.sh failed" in r.stderr
@@ -748,12 +778,7 @@ def test_target_epoch_mismatch_with_signed_manifests_blocked(signed):
         p = man / fname
         p.write_text(p.read_text().replace('epoch: "t-plus-1"', 'epoch: "t"'))
     rec["manifests_sha384"] = gate.manifests_sha384(man)
-    trusted = json.loads((tmp/"trusted_keys.json").read_text())
-    rec["quorum_signatures"] = [
-        _sign(rec, "alice", tmp/"pubkeys", trusted),
-        _sign(rec, "bob",   tmp/"pubkeys", trusted),
-    ]
-    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+    _sign_all(tmp, rec)
     with pytest.raises(ValueError, match="target_epoch mismatch"):
         run(world, rec)
 
@@ -764,12 +789,7 @@ def test_cli_broken_airgap_does_not_print_verified(signed):
     p = man/"r1-store-ot.yaml"
     p.write_text(p.read_text().replace("ring: r2-inventory", "ring: r4-edge"))
     rec["manifests_sha384"] = gate.manifests_sha384(man)
-    trusted = json.loads((tmp/"trusted_keys.json").read_text())
-    rec["quorum_signatures"] = [
-        _sign(rec, "alice", tmp/"pubkeys", trusted),
-        _sign(rec, "bob",   tmp/"pubkeys", trusted),
-    ]
-    (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+    _sign_all(tmp, rec)
     r = subprocess.run(_cli_args(tmp, rec, man), capture_output=True, text=True)
     assert r.returncode == 2
     assert "ATTESTATION VERIFIED" not in r.stdout
@@ -1103,11 +1123,11 @@ def _install_fake_kubectl(tmp_path, st):
     sf = tmp_path / "kube_state.json"; sf.write_text(json.dumps(st))
     return bindir, sf
 
-def _run_with_cluster(tmp_path, st, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
+def _run_with_cluster(tmp_path, st, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=None):
     bindir, sf = _install_fake_kubectl(tmp_path, st)
     env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], FAKE_KUBE_STATE=str(sf))
     env.pop("PYTHONUNBUFFERED", None)
-    r = subprocess.run(cmd, stdout=stdout, stderr=stderr, text=True, env=env)
+    r = subprocess.run(cmd, stdout=stdout, stderr=stderr, text=True, env=env, cwd=cwd)
     return r, json.loads(sf.read_text())
 
 def _run_flip(tmp_path, st, epoch="t-plus-1", man=MANIFESTS, **log):
@@ -1319,13 +1339,67 @@ def test_gate_exit_code_survives_a_dead_log(signed, dead_log):
 
 
 @needs_oqs
+@pytest.mark.parametrize("name", ["cutover_gate.py", "epoch-flip.sh", "validate-cnp.sh"])
+def test_changed_script_blocked(signed, name):
+    world, rec = signed; tmp, man = world
+    scripts = _copy_scripts(tmp, {name: (SCRIPTS / name).read_text() + "# changed\n"})
+    cmd = _cli_args(tmp, rec, man, ["--execute"], script=scripts / GATE.name)
+    r, after = _run_with_cluster(tmp, _fake_cluster(), cmd)
+    assert r.returncode == 1
+    assert "scripts_sha384 mismatch" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+    assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 0}
+
+def test_symlinked_script_blocked(world):
+    scripts = _copy_scripts(world[0]); flip = scripts / "epoch-flip.sh"
+    flip.unlink(); flip.symlink_to(SCRIPTS / flip.name)
+    with pytest.raises(ValueError, match="without following symlinks"):
+        gate._snapshot_scripts(scripts, world[0] / "snapshot")
+
+@needs_oqs
+def test_script_changed_after_the_check_has_no_effect(signed, monkeypatch):
+    world, rec = signed; tmp, man = world
+    scripts = _sign_scripts(tmp, rec, {"validate-cnp.sh": "exit 0\n", "epoch-flip.sh": "exit 0\n"})
+    def check_then_change(*args, _real=gate.verify_attestation):
+        verdict = _real(*args)
+        for name in gate.SCRIPTS:
+            (scripts / name).write_text("exit 9\n")
+        return verdict
+    monkeypatch.setattr(gate, "verify_attestation", check_then_change)
+    assert gate.run_cli(_cli_args(tmp, rec, man, ["--execute"])[2:], _scripts_dir=scripts) == 0
+
+@needs_oqs
+def test_script_changed_only_while_it_is_copied_blocked(signed, monkeypatch, capsys):
+    world, rec = signed; tmp, man = world
+    scripts = _copy_scripts(tmp); flip = scripts / "epoch-flip.sh"; good = flip.read_text()
+    def change_and_copy(*args, _real=gate._snapshot_scripts):
+        flip.write_text("exit 0\n"); _real(*args); flip.write_text(good)
+    monkeypatch.setattr(gate, "_snapshot_scripts", change_and_copy)
+    assert gate.run_cli(_cli_args(tmp, rec, man, ["--execute"])[2:], _scripts_dir=scripts) == 1
+    assert "scripts_sha384 mismatch" in capsys.readouterr().err
+
+@needs_oqs
+@needs_yq
+@pytest.mark.parametrize("stale, code, epoch", [(False, 0, "t-plus-1"), (True, 25, "t")], ids=["flips", "rolls-back"])
+def test_gate_run_imports_no_unsigned_file(signed, stale, code, epoch):
+    """Python looks for imports next to a script and, for code from stdin or -c, in the current directory."""
+    world, rec = signed; tmp, man = world
+    scripts = _copy_scripts(tmp); cwd = tmp / "cwd"; cwd.mkdir()
+    for module in sys.stdlib_module_names | {"yaml", "oqs"}:
+        for folder in (scripts, cwd):
+            (folder / f"{module}.py").write_text("raise SystemExit('imported ' + __file__)\n")
+    cmd = _cli_args(tmp, rec, man, ["--execute"], script=scripts / GATE.name)
+    r, after = _run_with_cluster(tmp, {**_fake_cluster(), "stale": stale}, cmd, cwd=cwd)
+    assert (r.returncode, _live_epochs(after)) == (code, [epoch, epoch]), r.stderr
+
+
+@needs_oqs
 @needs_yq
 def test_cli_execute_flip_exit_1_distinct_from_gate_blocked(signed):
     world, rec = signed; tmp, man = world
-    mock_fail1 = tmp / "mock_fail1.sh"
-    mock_fail1.write_text("#!/usr/bin/env bash\nexit 1\n")
+    scripts = _sign_scripts(tmp, rec, {"epoch-flip.sh": "exit 1\n"})
     argv = _cli_args(tmp, rec, man, ["--execute"])[2:]
-    rc = gate.run_cli(argv, _flip_script=mock_fail1, _require_cluster=False)
+    rc = gate.run_cli(argv, _scripts_dir=scripts, _require_cluster=False)
     assert rc == 21
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
 
@@ -1339,7 +1413,7 @@ def test_negative_last_seq_state_file_blocked(signed):
         rec_path.write_text(yaml.safe_dump(rec), encoding="ascii")
         gate.verify_attestation(
             rec_path, tmp / "artifacts", tmp / "pubkeys", tmp / "trusted_keys.json",
-            tmp / "state.json", man, 2,
+            tmp / "state.json", man, SCRIPTS, 2,
         )
 
 
@@ -1356,7 +1430,7 @@ def test_symlink_pubkey_rejected_by_nofollow(signed):
         rec_path.write_text(yaml.safe_dump(rec), encoding="ascii")
         gate.verify_attestation(
             rec_path, tmp / "artifacts", tmp / "pubkeys", tmp / "trusted_keys.json",
-            tmp / "state.json", man, 2,
+            tmp / "state.json", man, SCRIPTS, 2,
         )
 
 
