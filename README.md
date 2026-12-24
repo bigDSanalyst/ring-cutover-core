@@ -13,10 +13,11 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
 - **Admission Guard (`manifests/admission-ring-guard.yaml`):**
   - `ring-label-integrity-guard` admits a pod only with the labels of its ring. It rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring, and automounted or projected service account tokens outside `ring0-identity`.
   - `ring-secret-guard` rejects new service account token `Secrets` outside `ring0-identity`. One that is already there can still be managed, but not moved to another service account.
+  - `ring-capability-guard` rejects new pods and debug containers outside `ring0-identity` unless every container drops `ALL` capabilities and adds at most `NET_BIND_SERVICE`.
 - **Strict Allowlist Validator (`scripts/validate-cnp.sh`):**
   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirectories, and non-regular files).
   - Strict YAML loader (rejects duplicate mapping keys and content on `---` separator lines), top-level key allowlist (blocks `specs:` plural), pinned `apiVersion` and `metadata` keys per kind, and unique `(kind, namespace, name)` identity.
-  - Exact `Namespace` labels (`ring` and `pod-security.kubernetes.io/enforce: baseline`), every `ValidatingAdmissionPolicy` of the guard (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and its `ValidatingAdmissionPolicyBinding` (`Deny`, all 5 rings, no `matchLabels`).
+  - Exact `Namespace` labels (`ring` and `pod-security.kubernetes.io/enforce`: `baseline` for R0, `restricted` for R1-R4), every `ValidatingAdmissionPolicy` of the guard (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and its `ValidatingAdmissionPolicyBinding` (`Deny`, all 5 rings, no `matchLabels`).
   - Strict per-direction CNP rule-key allowlists (blocks `fromNodes`/`toNodes`/CIDRs/etc.), exact `(port, protocol)` allowlists (blocks `endPort` and empty `toPorts`), single-`toPorts` L7 DNS lock (`**.svc.cluster.local`), exact ring-to-ring topology matrix, and single-policy/single-peer `r4-edge` epoch lock.
   - `--require-cluster` fails closed if `kubectl apply --dry-run=server` cannot reach a cluster.
 - **Live Drift Check & Atomic Epoch Flip (`scripts/epoch-flip.sh`):**
@@ -42,6 +43,7 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | `r0_token_exempt` | whether an R0 pod is admitted never depends on how it gets its service account token |
 | `no_token_outside_r0` | outside R0, Kubernetes gives an admitted pod no service account token: none mounted, none projected and, if there was none to begin with, none in a `Secret` of its namespace |
 | `blocked_caps_unreachable` | no admitted pod gets `ALL`, `SYS_ADMIN`, `NET_ADMIN` or `SYS_PTRACE`, however the name is spelled |
+| `only_net_bind_outside_r0` | outside R0, no container of an admitted pod gets any capability but `NET_BIND_SERVICE`, whatever the runtime grants by default |
 | `edge_iff` | the eight permitted ring-to-ring edges; every other pair is blocked |
 | `r4_r1_airgap` | R4 never reaches R1 directly, whatever epochs are live, so also mid-flip and after a failed rollback |
 | `r2_cuts_r1` | every multi-hop path into R1 goes through R2 |
@@ -67,17 +69,34 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of Pod Security `baseline` in all 5 rings, type check of the guard's policies and probes of each in all 5 rings while `baseline` is off, live datapath/DNS/air-gap checks, a flip refused because `baseline` is off, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, live replay rejection, and a flip that reports a policy added meanwhile.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, live datapath/DNS/air-gap checks, the capabilities that the runtime leaves to the canary pods, a flip refused because the Pod Security labels are missing, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, post-flip datapath inversion, live replay rejection, and a flip that reports a policy added meanwhile.
+
+## Upgrade from v12.3.0
+
+1. In R1-R4, every pod now needs the settings below, or Kubernetes refuses it the next time it is created. Change the workloads first. The next section shows how to find running pods that lack something; a `CronJob` or a workload scaled to zero has no pod to find.
+
+   ```yaml
+   spec:
+     automountServiceAccountToken: false
+     securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+     containers:            # the same for initContainers
+       - securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+   ```
+
+2. `kubectl apply -f manifests/namespaces.yaml -f manifests/admission-ring-guard.yaml`. Until this is done, `epoch-flip.sh` refuses to run, because the cluster differs from the manifests.
+3. Delete the old service account token `Secrets` in R1-R4 once nothing uses them any more.
 
 ## Check Existing Pods and Secrets
 
-The guard and `baseline` do not touch what is already there. The first two commands are dry runs that find the running pods that break the current rules, also those admitted under older ones. If several pods in a namespace break the same `baseline` rules, the first command names only one of them and counts the others; once that one is gone, it names the next. The second command names every pod that breaks the guard. The third lists the service account token `Secrets` outside R0 and the day each token was last used. Such a token works until its `Secret` is deleted.
+The guard and the Pod Security levels do not touch what is already there. The first three commands are dry runs that find the running pods that break the current rules, also those admitted under older ones. If several pods in a namespace break the same rules of a level, Kubernetes names only one of them and counts the others; once that one is gone, it names the next. The third command names every pod that breaks `ring-label-integrity-guard`. `ring-capability-guard` needs none of its own: a Linux pod that breaks it breaks `restricted`, too. The last command lists the service account token `Secrets` outside R0 and the day each token was last used. Such a token works until its `Secret` is deleted.
 
 ```bash
-# baseline, whether or not its label is on yet (for a version newer than the cluster, its latest rules apply)
-kubectl label --dry-run=server --overwrite ns -l ring \
+# the levels, whether or not their labels are on yet (for a version newer than the cluster, its latest rules apply)
+kubectl label --dry-run=server --overwrite ns ring0-identity \
   pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/enforce-version=v1.99 >/dev/null
-# the guard, once it is installed
+kubectl label --dry-run=server --overwrite ns ring1-store-ot ring2-inventory ring3-pii ring4-edge \
+  pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=v1.99 >/dev/null
+# ring-label-integrity-guard, once it is installed
 for ns in ring0-identity ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
   kubectl -n "$ns" label --dry-run=server pods --all recheck=1 >/dev/null
 done
@@ -88,15 +107,16 @@ for ns in ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
 done
 ```
 
-None of them changes anything. Whether to delete the pods, to drain their nodes or to accept the risk is up to the operator. A deleted pod of a `Job` stops, but stays listed as `Terminating` if it breaks a rule of the guard: Kubernetes has to update the pod to release it, and the guard refuses that.
+None of them changes anything. Whether to delete the pods, to drain their nodes or to accept the risk is up to the operator. A deleted pod of a `Job` stops, but stays listed as `Terminating` if it breaks `ring-label-integrity-guard`: Kubernetes has to update the pod to release it, and the guard refuses that.
 
 ## Honest Limits
 
 - The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
-- Powerful capabilities that the guard does not name (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings are left to the Kubernetes Pod Security level `baseline`, which still allows 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
+- R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
+- R1-R4 are on `restricted`. It still allows the capability `NET_BIND_SERVICE` and, from Kubernetes 1.35 on, containers that run as root if their pod has a user namespace of its own (`hostUsers: false`).
 - `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`. Since version 1.37, Kubernetes also lets a pod request a certificate through a `podCertificate` volume. The guard admits that; in 1.38, Kubernetes itself has no signer that would turn it into a login to the API server.
-- `baseline` is Kubernetes' own code: the Lean model does not cover it, and its rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
-- The guard and `baseline` see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule; the guard then refuses any update to such a pod, `baseline` only a new image or a debug container.
+- Both levels are Kubernetes' own code: the Lean model does not cover them, and their rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
+- The guard and the levels see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule. If they break `ring-label-integrity-guard`, any update to them is refused; if they break their level, a new image or a debug container; if they break `ring-capability-guard`, only a debug container.
 - Attestation signatures bind the `manifests/` directory and `[run]` artifacts, not the repository scripts (`validate-cnp.sh`, `epoch-flip.sh`) themselves.
 - `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository; for out-of-band verification, pin a release commit or tag (`v12.3.0`).
 - The drift check reads one object after the other, before the flip and again after it. A change that is undone before the second check, or made after it, goes unnoticed. Each JSON-patch is atomic for its own policy only.

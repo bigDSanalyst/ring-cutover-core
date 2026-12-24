@@ -130,3 +130,65 @@ spec:
         - r2-inventory
         - r3-pii
         - r4-edge
+---
+# Kubernetes never lets an update change the capabilities of a pod. It can only add a debug container. This policy does
+# not look at other updates, because Kubernetes needs them to finish the Jobs that are already running.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-capability-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      resources:
+      - pods
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - UPDATE
+      resources:
+      - pods/ephemeralcontainers
+  validations:
+  - expression: >-
+      object.metadata.namespace == 'ring0-identity' || (object.spec.containers.all(c, has(c.securityContext) &&
+      has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in
+      c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) ||
+      c.securityContext.capabilities.add.all(n, n == 'NET_BIND_SERVICE'))) && (!has(object.spec.initContainers) ||
+      object.spec.initContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) &&
+      has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop &&
+      (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, n ==
+      'NET_BIND_SERVICE')))) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c,
+      has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) &&
+      'ALL' in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) ||
+      c.securityContext.capabilities.add.all(n, n == 'NET_BIND_SERVICE')))))
+    message: 'ring-capability-guard: outside ring0-identity, every container must drop ALL capabilities and may add only
+      NET_BIND_SERVICE'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-capability-guard-binding
+spec:
+  policyName: ring-capability-guard
+  validationActions:
+  - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: ring
+        operator: In
+        values:
+        - r0-identity
+        - r1-store-ot
+        - r2-inventory
+        - r3-pii
+        - r4-edge

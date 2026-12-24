@@ -3,8 +3,8 @@
 # Requires: docker, kind, kubectl, yq, cilium CLI.
 # Flips the remaining [LOOK] items to [run]:
 #   1. kubectl apply --dry-run=server against real Cilium CRDs
-#   2. Pod Security level baseline and, on its own, the admission guard (spoofing, tokens, hostPort, capabilities, token
-#      Secrets) in all 5 rings
+#   2. Pod Security levels baseline (R0) and restricted (R1-R4) and, each on its own, the policies of the admission
+#      guard (spoofing, tokens, hostPort, capabilities, token Secrets) in all 5 rings
 #   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed, OLD_EPOCH / R4->R1 / unlabeled / external DNS dropped)
 #   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion
 set -euo pipefail
@@ -68,23 +68,23 @@ kubectl apply -f manifests/admission-ring-guard.yaml
 kubectl apply -f manifests/r0-identity.yaml -f manifests/r1-store-ot.yaml \
               -f manifests/r2-inventory.yaml -f manifests/r3-pii.yaml -f manifests/r4-edge.yaml
 
-echo "[5/7] Verifying Pod Security level baseline and the ValidatingAdmissionPolicy guard..."
-# Server-side dry run of a harmless pod plus what the caller adds: <ring> <automount token> <volume> <container fields>
+echo "[5/7] Verifying the Pod Security levels and the ValidatingAdmissionPolicy guard..."
+# Server-side dry run of a pod that passes every check, after the caller's changes to it: <ring> [yq expression]
 pod() {
-  local ring="$1" epoch=""
+  local ring="$1" epoch="" safe="securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }"
   [ "$ring" != r4-edge ] || epoch=", epoch: t-plus-1"
-  kubectl apply --dry-run=server -f - 2>&1 <<EOF
+  yq "${2:-.}" <<EOF | kubectl apply --dry-run=server -f - 2>&1
 apiVersion: v1
 kind: Pod
 metadata: { name: probe, namespace: ring${ring#r}, labels: { ring: $ring$epoch } }
 spec:
-  automountServiceAccountToken: $2
-  volumes: [{ name: empty, projected: {} }${3:+, $3}]
-  initContainers: [{ name: init, image: busybox:1.36 }]
+  automountServiceAccountToken: false
+  securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+  volumes: [{ name: tmp, emptyDir: {} }, { name: empty, projected: {} }]
+  initContainers: [{ name: init, image: busybox:1.36, $safe }]
   containers:
-    - { name: plain, image: busybox:1.36, securityContext: {} }
-    - { name: harmless, image: busybox:1.36, ports: [{ containerPort: 81, hostPort: 0 }], securityContext: { capabilities: { add: [CHOWN], drop: [ALL] } } }
-    - { name: probe, image: busybox:1.36$4 }
+    - { name: other, image: busybox:1.36, ports: [{ containerPort: 81, hostPort: 0 }], $safe }
+    - { name: probe, image: busybox:1.36, $safe }
 EOF
 }
 # Server-side dry run of a new Secret: <ring> <type>
@@ -114,33 +114,51 @@ wait_refused() { # <text that shows who refused> <command>
     sleep 1
   done
 }
-adds() { echo ", securityContext: { capabilities: { add: [$1] } }"; }
+adds() { echo ".spec.containers[1].securityContext.capabilities.add = [\"$1\"]"; }
 
 RINGS="r0-identity r1-store-ot r2-inventory r3-pii r4-edge"
-TOKEN="{ name: token, projected: { sources: [{ serviceAccountToken: { path: token } }] } }"
+AUTOMOUNT='.spec.automountServiceAccountToken = true'
+PROJECT='.spec.volumes += [{"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]'
 TOKEN_SECRET=kubernetes.io/service-account-token
-wait_refused ring-label-integrity-guard pod r4-edge true "" ""
+# A pod as many are written: fields left out or empty, and a harmless capability.
+PLAIN='del(.spec.securityContext) | .spec.containers[0].securityContext.capabilities.add = ["CHOWN"]
+  | .spec.initContainers += [{"name": "a", "image": "x"}, {"name": "b", "image": "x", "securityContext": {}}]
+  | .spec.containers += [{"name": "c", "image": "x"}, {"name": "d", "image": "x", "securityContext": {}}]'
+wait_refused ring-label-integrity-guard pod r4-edge "$AUTOMOUNT"
 wait_refused ring-secret-guard secret r4-edge "$TOKEN_SECRET"
 
-# Both checks are on, as the manifests set them. The guard lets SYS_MODULE and BPF pass, so baseline has to refuse them.
+# Everything is on, as the manifests set it. Kubernetes asks the Pod Security level before the guard.
 for ring in $RINGS; do
-  expect_admitted pod "$ring" false "" ""
+  level=restricted
+  [ "$ring" != r0-identity ] || level=baseline
+  expect_admitted pod "$ring"
+  expect_admitted pod "$ring" "$(adds NET_BIND_SERVICE)"
   for cap in SYS_MODULE BPF; do
-    expect_refused 'violates PodSecurity "baseline:latest"' pod "$ring" false "" "$(adds "$cap")"
+    expect_refused "violates PodSecurity \"$level:latest\"" pod "$ring" "$(adds "$cap")"
+  done
+  for field in '.spec.securityContext.runAsNonRoot' '.spec.securityContext.seccompProfile' \
+      '.spec.containers[1].securityContext.allowPrivilegeEscalation' '.spec.containers[1].securityContext.capabilities'; do
+    if [ "$level" = baseline ]; then
+      expect_admitted pod "$ring" "del($field)"
+    else
+      expect_refused 'violates PodSecurity "restricted:latest"' pod "$ring" "del($field)"
+    fi
   done
 done
-expect_admitted pod r0-identity true "" ""
-expect_admitted pod r0-identity false "$TOKEN" ""
-echo "  OK: Pod Security level baseline denied SYS_MODULE and BPF in all 5 rings; R0 keeps its token."
+expect_admitted pod r0-identity "$AUTOMOUNT"
+expect_admitted pod r0-identity "$PROJECT"
+echo "  OK: Pod Security levels denied SYS_MODULE and BPF in all 5 rings and loose settings in R1-R4; R0 keeps its token."
 
-# Kubernetes asks baseline before the guard. It is off from here to the flip, so that the guard has to refuse by itself.
+# If several checks refuse a pod, Kubernetes names only one of them. So that every policy has to refuse by itself, the
+# levels are off from here to the flip, and the capability guard until its own turn. Without both, SYS_MODULE passes.
 kubectl label ns -l ring pod-security.kubernetes.io/enforce-
+kubectl delete validatingadmissionpolicybinding ring-capability-guard-binding
 for ring in $RINGS; do
   for _ in $(seq 1 15); do
-    if pod "$ring" false "" "$(adds SYS_MODULE)" >/dev/null; then break; fi
+    if pod "$ring" "$(adds SYS_MODULE)" >/dev/null; then break; fi
     sleep 1
   done
-  expect_admitted pod "$ring" false "" "$(adds SYS_MODULE)"
+  expect_admitted pod "$ring" "$(adds SYS_MODULE)"
 done
 
 if kubectl -n ring4-edge apply -f - >/tmp/adm-spoof.out 2>&1 <<'EOF'
@@ -249,26 +267,26 @@ echo "  OK: ValidatingAdmissionPolicy denied pod missing ring label."
 
 # The API server accepts a rule that reads a misspelt field, and that rule then never refuses anything. Kubernetes
 # type-checks the policy in the background and reports it here.
-for policy in ring-label-integrity-guard ring-secret-guard; do
+for policy in ring-label-integrity-guard ring-secret-guard ring-capability-guard; do
   kubectl wait --for=jsonpath='{.status.typeChecking}' "validatingadmissionpolicy/$policy" --timeout=60s >/dev/null
   WARNINGS=$(kubectl get validatingadmissionpolicy "$policy" -o jsonpath='{.status.typeChecking.expressionWarnings}')
   [ -z "$WARNINGS" ] || { echo "FAIL: type errors in $policy: $WARNINGS" >&2; exit 1; }
 done
 
 for ring in $RINGS; do
-  expect_admitted pod "$ring" false "" ""
-  expect_refused ring-label-integrity-guard pod "$ring" false "" ", ports: [{ containerPort: 80, hostPort: 80 }]"
+  expect_admitted pod "$ring" "$PLAIN"
+  expect_refused ring-label-integrity-guard pod "$ring" '.spec.containers[1].ports = [{"containerPort": 80, "hostPort": 80}]'
   for cap in ALL SYS_ADMIN sys_admin CAP_NET_ADMIN SYS_PTRACE; do
-    expect_refused ring-label-integrity-guard pod "$ring" false "" "$(adds "$cap")"
+    expect_refused ring-label-integrity-guard pod "$ring" "$(adds "$cap")"
   done
 done
 echo "  OK: ValidatingAdmissionPolicy denied hostPort and dangerous capabilities in all 5 rings."
 
 # R0 needs a token to reach the API server, whether Kubernetes mounts it (as a projected volume) or the pod does.
-expect_admitted pod r0-identity true "" ""
-expect_admitted pod r0-identity false "$TOKEN" ""
+expect_admitted pod r0-identity "$AUTOMOUNT"
+expect_admitted pod r0-identity "$PROJECT"
 for ring in r1-store-ot r2-inventory r3-pii r4-edge; do
-  expect_refused ring-label-integrity-guard pod "$ring" false "$TOKEN" ""
+  expect_refused ring-label-integrity-guard pod "$ring" "$PROJECT"
 done
 echo "  OK: ValidatingAdmissionPolicy denied projected service account tokens outside ring0-identity."
 
@@ -295,11 +313,13 @@ kind: Pod
 metadata: { name: r2-svc, namespace: ring2-inventory, labels: { ring: r2-inventory } }
 spec:
   automountServiceAccountToken: false
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
   containers:
     - name: srv
       image: busybox:1.36
       command: ["sh", "-c", "while true; do printf 'HTTP/1.1 200 OK\\r\\n\\r\\nok\\n' | nc -l -p 8443; done"]
       ports: [{ containerPort: 8443 }]
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL], add: [NET_BIND_SERVICE] } }
 ---
 apiVersion: v1
 kind: Service
@@ -313,11 +333,13 @@ kind: Pod
 metadata: { name: r1-ot, namespace: ring1-store-ot, labels: { ring: r1-store-ot } }
 spec:
   automountServiceAccountToken: false
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
   containers:
     - name: srv
       image: busybox:1.36
       command: ["sh", "-c", "while true; do printf 'ok\\n' | nc -l -p 8444; done"]
       ports: [{ containerPort: 8444 }]
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
 ---
 apiVersion: v1
 kind: Service
@@ -331,14 +353,24 @@ kind: Pod
 metadata: { name: r4-old, namespace: ring4-edge, labels: { ring: r4-edge, epoch: t } }
 spec:
   automountServiceAccountToken: false
-  containers: [{ name: c, image: busybox:1.36, command: ["sleep", "600"] }]
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: c
+      image: busybox:1.36
+      command: ["sleep", "600"]
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
 ---
 apiVersion: v1
 kind: Pod
 metadata: { name: r4-new, namespace: ring4-edge, labels: { ring: r4-edge, epoch: t-plus-1 } }
 spec:
   automountServiceAccountToken: false
-  containers: [{ name: c, image: busybox:1.36, command: ["sleep", "600"] }]
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: c
+      image: busybox:1.36
+      command: ["sleep", "600"]
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
 EOF
 
 kubectl -n ring2-inventory wait --for=condition=Ready pod/r2-svc --timeout=90s
@@ -358,6 +390,22 @@ if kubectl -n ring4-edge exec r4-new -- nslookup example.com >/dev/null 2>&1; th
 fi
 echo "  OK: pre-flip canary + OT air-gap + default-deny + L7 DNS lock verified."
 
+# What the runtime left them: nothing, or for r2-svc the NET_BIND_SERVICE it asks for (bit 10).
+for expected in "ring1-store-ot r1-ot 0000000000000000" "ring2-inventory r2-svc 0000000000000400" \
+    "ring4-edge r4-old 0000000000000000" "ring4-edge r4-new 0000000000000000"; do
+  read -r ns name want <<<"$expected"
+  got=$(kubectl -n "$ns" exec "$name" -- awk '/^CapBnd:/ { print $2 }' /proc/1/status)
+  [ "$got" = "$want" ] || { echo "FAIL: $ns/$name has the capabilities $got, expected $want!" >&2; exit 1; }
+done
+echo "  OK: canary pods run without capabilities, except for the one that r2-svc asks for."
+
+# The dry run from the README. It must not name the canary pods, only later the one that gets a loose debug container.
+violations() {
+  { kubectl label --dry-run=server --overwrite ns ring1-store-ot ring2-inventory ring3-pii ring4-edge \
+    pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=v1.99 >/dev/null; } 2>&1
+}
+FOUND=$(violations)
+[ -z "$FOUND" ] || { echo "FAIL: canary pods break restricted: $FOUND" >&2; exit 1; }
 
 # Live VAP probe: privileged or NET_ADMIN ephemeralContainer injection on running ring2-inventory pod must be denied
 R2_POD=$(kubectl -n ring2-inventory get pods -o jsonpath='{.items[0].metadata.name}')
@@ -373,20 +421,43 @@ if [ -n "$R2_POD" ]; then
   done
   kubectl -n ring2-inventory debug "pod/$R2_POD" --image=busybox:1.36 --profile=baseline --attach=false -- sleep 60 \
     >/tmp/ephem.out 2>&1 || { echo "FAIL: refused a harmless ephemeralContainer:" >&2; cat /tmp/ephem.out >&2; exit 1; }
+  FOUND=$(violations)
+  [[ "$FOUND" == *"$R2_POD"* ]] || { echo "FAIL: the dry run did not find $R2_POD: $FOUND" >&2; exit 1; }
   echo "  OK: ValidatingAdmissionPolicy denied privileged and NET_ADMIN pods/ephemeralcontainers, admitted a harmless one."
 fi
+
+# The capability guard's turn.
+kubectl apply -f manifests/admission-ring-guard.yaml
+wait_refused ring-capability-guard pod r4-edge "$PLAIN"
+for ring in $RINGS; do
+  expect_admitted pod "$ring"
+  expect_admitted pod "$ring" "$(adds NET_BIND_SERVICE)"
+  for change in "$PLAIN" "$(adds SYS_MODULE)" 'del(.spec.containers[1].securityContext.capabilities.drop)' \
+      '.spec.containers[1].securityContext.capabilities.drop = ["SYS_MODULE"]' \
+      'del(.spec.initContainers[0].securityContext)'; do
+    if [ "$ring" = r0-identity ]; then
+      expect_admitted pod "$ring" "$change"
+    else
+      expect_refused ring-capability-guard pod "$ring" "$change"
+    fi
+  done
+done
+debug_r1() { kubectl -n ring1-store-ot debug pod/r1-ot --image=busybox:1.36 --profile="$1" --attach=false -- sleep 60; }
+expect_refused ring-capability-guard debug_r1 baseline
+expect_admitted debug_r1 restricted
+echo "  OK: ValidatingAdmissionPolicy denied containers outside ring0-identity that keep or add capabilities."
 
 echo "[7/7] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
 GATE_TMP=$(mktemp -d)
 trap 'rm -rf "$GATE_TMP"; kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
 
-# The ring namespaces still lack the baseline label, so the flip must not start.
+# The ring namespaces still lack their Pod Security labels, so the flip must not start.
 if bash scripts/epoch-flip.sh t manifests >/tmp/flip-labels.out 2>&1; then
-  echo "FAIL: epoch-flip.sh ran although baseline is off in the ring namespaces!" >&2; exit 1
+  echo "FAIL: epoch-flip.sh ran although the ring namespaces lack their Pod Security labels!" >&2; exit 1
 fi
 grep -q "labels drifted" /tmp/flip-labels.out || { echo "FAIL: flip stopped, but not at the missing label:" >&2; cat /tmp/flip-labels.out >&2; exit 1; }
 kubectl apply -f manifests/namespaces.yaml
-echo "  OK: epoch-flip.sh refused to run without the baseline label."
+echo "  OK: epoch-flip.sh refused to run without the Pod Security labels."
 
 # Rollback first: the r0 patch reaches the API server, but kubectl reports failure (as when the reply is lost).
 mkdir "$GATE_TMP/lossy"

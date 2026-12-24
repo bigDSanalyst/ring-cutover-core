@@ -100,17 +100,15 @@ def kget(*args):
 def norm(s):
     return " ".join((s or "").split())
 
-RING_FOR_NS = {
-    "ring0-identity": "r0-identity", "ring1-store-ot": "r1-store-ot", "ring2-inventory": "r2-inventory",
-    "ring3-pii": "r3-pii", "ring4-edge": "r4-edge",
-}
-disk_np, disk_vaps, disk_vapbs = set(), {}, {}
+disk_np, disk_ns, disk_vaps, disk_vapbs = set(), {}, {}, {}
 for p in sorted(mdir.glob("*.yaml")):
     for doc in _strict_load_all(p.read_text(encoding="utf-8")):
         if not isinstance(doc, dict):
             continue
         if doc.get("kind") == "NetworkPolicy":
             disk_np.add((doc["metadata"]["namespace"], doc["metadata"]["name"]))
+        elif doc.get("kind") == "Namespace":
+            disk_ns[doc["metadata"]["name"]] = doc["metadata"]["labels"]
         elif doc.get("kind") == "ValidatingAdmissionPolicy":
             disk_vaps[doc["metadata"]["name"]] = doc["spec"]
         elif doc.get("kind") == "ValidatingAdmissionPolicyBinding":
@@ -129,14 +127,13 @@ for ns in RING_NS:
 if live_np != disk_np:
     drift(f"live NetworkPolicy inventory drifted! extra={sorted(live_np - disk_np)}, missing={sorted(disk_np - live_np)}")
 
-for ns, ring in RING_FOR_NS.items():
+for ns in RING_NS:
     labels = (kget("get", "ns", ns).get("metadata") or {}).get("labels") or {}
     # Kubernetes and other tools add labels of their own. Only these decide what is enforced: `ring` binds the guard,
-    # and an old enforce-version would weaken baseline.
+    # and an old enforce-version would weaken the Pod Security level.
     got = {k: v for k, v in labels.items() if k == "ring" or k.startswith("pod-security.kubernetes.io/")}
-    want = {"ring": ring, "pod-security.kubernetes.io/enforce": "baseline"}
-    if got != want:
-        drift(f"live Namespace {ns} labels drifted: got {got}, expected {want}")
+    if got != disk_ns.get(ns):
+        drift(f"live Namespace {ns} labels drifted: got {got}, expected {disk_ns.get(ns)}")
 
 for name, disk in disk_vaps.items():
     live = kget("get", "validatingadmissionpolicy", name).get("spec") or {}

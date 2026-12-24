@@ -8,8 +8,10 @@ REPO = Path(__file__).resolve().parents[1]
 GATE = REPO / "scripts" / "cutover_gate.py"
 MANIFESTS = REPO / "manifests"
 RINGS = ["r0-identity", "r1-store-ot", "r2-inventory", "r3-pii", "r4-edge"]
+LEVELS = {ring: "baseline" if ring == "r0-identity" else "restricted" for ring in RINGS}
 ENFORCE = "pod-security.kubernetes.io/enforce"
-POD_GUARD, SECRET_GUARD = "ring-label-integrity-guard", "ring-secret-guard"
+POD_GUARD, SECRET_GUARD, CAPABILITY_GUARD = GUARDS = (
+    "ring-label-integrity-guard", "ring-secret-guard", "ring-capability-guard")
 
 _spec = importlib.util.spec_from_file_location("cutover_gate", GATE)
 gate = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(gate)
@@ -894,10 +896,10 @@ def test_mutant_duplicate_yaml_key_in_manifest_blocked(tmp_path):
 @needs_yq
 @pytest.mark.parametrize("old, new", [
     ("ring: r3-pii, ", ""),
-    *[(f"{ring}, {ENFORCE}: baseline", ring) for ring in RINGS],
-    (f"{ENFORCE}: baseline", f"{ENFORCE}: privileged"),
-    (f"{ENFORCE}: baseline", f"{ENFORCE}: baseline, {ENFORCE}-version: v1.18"),
-    (f"{ENFORCE}: baseline", f"{ENFORCE}: baseline, team: x"),
+    *[(f"{ring}, {ENFORCE}: {level}", f"{ring}{weaker}") for ring, level in LEVELS.items()
+      for weaker in ("", f", {ENFORCE}: {'privileged' if level == 'baseline' else 'baseline'}")],
+    (f"{ENFORCE}: restricted", f"{ENFORCE}: restricted, {ENFORCE}-version: v1.18"),
+    (f"{ENFORCE}: restricted", f"{ENFORCE}: restricted, team: x"),
 ])
 def test_mutant_namespace_labels_blocked(tmp_path, old, new):
     r = _mutant(tmp_path, "namespaces.yaml", old, new)
@@ -1153,7 +1155,8 @@ def test_flip_rogue_networkpolicy_blocked(tmp_path):
 @pytest.mark.parametrize("ring, label, value", [
     ("r4-edge", "ring", None),
     *[(ring, ENFORCE, None) for ring in RINGS],
-    ("r2-inventory", ENFORCE, "privileged"),
+    ("r0-identity", ENFORCE, "privileged"),
+    *[(ring, ENFORCE, "baseline") for ring in RINGS[1:]],
     ("r2-inventory", ENFORCE + "-version", "v1.18"),
 ])
 def test_flip_namespace_label_drift_blocked(tmp_path, ring, label, value):
@@ -1182,6 +1185,7 @@ WEAKER_POLICY = {
     "conditions": _set("matchConditions", [{"name": "off", "expression": "false"}]),
     "expression": _set("validations", 0, "expression", "true"),
     "no-rules": _set("validations", []),
+    "fewer-objects": lambda spec: spec["matchConstraints"]["resourceRules"].pop(),
     "operations": _set("matchConstraints", "resourceRules", 0, "operations", ["DELETE"]),
     "resources": _set("matchConstraints", "resourceRules", 0, "resources", ["configmaps"]),
     "api-version": _set("matchConstraints", "resourceRules", 0, "apiVersions", ["v2"]),
@@ -1197,7 +1201,7 @@ WEAKER_BINDING = {
     "selector": _set("matchResources", "objectSelector", {"matchLabels": {"x": "y"}}),
 }
 weaker_guards = pytest.mark.parametrize("name, change", [
-    pytest.param(guard + suffix, change, id=f"{guard}{suffix}-{what}") for guard in (POD_GUARD, SECRET_GUARD)
+    pytest.param(guard + suffix, change, id=f"{guard}{suffix}-{what}") for guard in GUARDS
     for suffix, changes in (("", WEAKER_POLICY), ("-binding", WEAKER_BINDING)) for what, change in changes.items()])
 
 @weaker_guards
@@ -1208,7 +1212,7 @@ def test_flip_guard_drift_blocked(tmp_path, name, change):
     assert f"{name} drifted from signed manifests" in r.stderr
     assert _live_epochs(after) == ["t", "t"]
 
-@pytest.mark.parametrize("name", [POD_GUARD, POD_GUARD + "-binding", SECRET_GUARD, SECRET_GUARD + "-binding"])
+@pytest.mark.parametrize("name", [guard + suffix for guard in GUARDS for suffix in ("", "-binding")])
 def test_flip_without_live_guard_blocked(tmp_path, name):
     st = _fake_cluster(); del st["guards"][name]
     r, after = _run_flip(tmp_path, st)
@@ -1399,7 +1403,7 @@ def test_mutant_guard_blocked(tmp_path, name, change):
 
 
 @needs_yq
-@pytest.mark.parametrize("guard", [POD_GUARD, SECRET_GUARD])
+@pytest.mark.parametrize("guard", GUARDS)
 @pytest.mark.parametrize("old, new", [("", "-2"), ("-binding", "-binding-2"), ("-binding", "")],
                          ids=["policy", "binding", "binding-like-policy"])
 def test_mutant_guard_renamed_blocked(tmp_path, guard, old, new):
@@ -1420,6 +1424,7 @@ def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
     ("!has(s.serviceAccountToken)", "true"), ("!has(p.hostPort)", "true"), ("|SYS_PTRACE", ""),
     ("(?i)", ""), ("(CAP_)?", ""), ("[^A-Za-z_]", "[^A-Za-z_ ]"),
     ("!= 'kubernetes.io/service-account-token'", "!= 'kubernetes.io/token'"), ("request.operation == 'UPDATE' &&", ""),
+    ("'ALL' in", "true ||"), ("n == 'NET_BIND_SERVICE'", "n != 'SYS_ADMIN'"),
 ])
 def test_mutant_vap_weakened_rule_blocked(tmp_path, old, new):
     r = _mutant(tmp_path, "admission-ring-guard.yaml", old, new)

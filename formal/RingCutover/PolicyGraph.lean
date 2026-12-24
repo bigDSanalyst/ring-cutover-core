@@ -49,11 +49,12 @@ theorem Epoch.label_injective (a b : Epoch) (h : a.label = b.label) : a = b := b
 
 /-! ## Admission: `ring-label-integrity-guard`, one definition per CEL validation -/
 
-/-- What the guard reads from a container. Capability names are raw strings, as written in the pod. -/
+/-- What the guards read from a container. Capability names are raw strings, as written in the pod. -/
 structure Container where
   privileged : Bool
   hostPort : Bool
   addedCaps : List String
+  droppedCaps : List String
 
 structure Pod where
   ring : Ring
@@ -206,6 +207,34 @@ theorem no_token_outside_r0 (p : Pod) (h : admits p = true) (hr : Not (p.ring = 
   have ht := ((admits_iff p).mp h).2.2.1.resolve_left hr
   exact And.intro ht.1 (And.intro ht.2 fun s hs ht =>
     h0 s (no_new_token_secret p.ring hr writes start s hs ht) ht)
+
+/-! ## Admission: `ring-capability-guard` -/
+
+def admitsCaps (p : Pod) : Bool :=
+  p.ring = .r0 || p.allContainers.all fun c =>
+    c.droppedCaps.contains "ALL" && c.addedCaps.all (. == "NET_BIND_SERVICE")
+
+/-- Whether containerd gives a container the capability `cap`. A privileged one gets them all. Any other one starts
+with the runtime's `default` set, or with all of them if it adds `ALL`, or with none if it drops `ALL`. Then the names
+it adds come on top, and the names it drops go. `upper` is the runtime's case mapping. -/
+def Container.gets (c : Container) (default : List String) (upper : String -> String) (cap : String) : Bool :=
+  let add := c.addedCaps.map upper
+  let drop := c.droppedCaps.map upper
+  c.privileged || !drop.contains cap &&
+    (add.contains cap || !drop.contains "ALL" && (add.contains "ALL" || default.contains cap))
+
+/-- Outside R0, no container of a pod that passes both guards gets any capability but `NET_BIND_SERVICE`. -/
+theorem only_net_bind_outside_r0 (p : Pod) (h : admits p = true) (hc : admitsCaps p = true)
+    (hr : Not (p.ring = .r0)) (c : Container) (hm : List.Mem c p.allContainers) (default : List String)
+    (upper : String -> String) (hu : forall name, List.Mem name ["ALL", "NET_BIND_SERVICE"] -> upper name = name)
+    (cap : String) (hg : c.gets default upper cap = true) : cap = "NET_BIND_SERVICE" := by
+  have hp := (((admits_iff p).mp h).2.2.2.2 c hm).1
+  simp only [admitsCaps, hr, decide_false, Bool.false_or, List.all_eq_true] at hc
+  have hc := hc c hm
+  have hall := hu "ALL" (.head _)
+  have hnet := hu "NET_BIND_SERVICE" (.tail _ (.head _))
+  simp only [Container.gets, hp] at hg
+  grind
 
 /-! ## Inter-ring flows: default-deny plus the CiliumNetworkPolicy allow rules -/
 

@@ -3,7 +3,7 @@
 #   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirs)
 #   - Strict YAML loader rejecting duplicate mapping keys
 #   - Top-level key allowlist (blocks specs: plural on CNPs)
-#   - Exact Namespace labels: ring and pod-security.kubernetes.io/enforce: baseline (blocks privileged, enforce-version, etc.)
+#   - Exact Namespace labels: ring and pod-security.kubernetes.io/enforce (blocks weaker levels, enforce-version, etc.)
 #   - Strict ValidatingAdmissionPolicy & Binding checks (blocks matchConditions, matchLabels)
 #   - Strict per-direction CNP rule-key allowlists (blocks fromNodes/toNodes/icmps/etc.)
 #   - Exact (port, protocol) allowlists (blocks endPort & protocol wildcards)
@@ -176,6 +176,9 @@ POD_GUARD_EXPRS = [
 SECRET_GUARD_EXPRS = [
     "object.metadata.namespace == 'ring0-identity' || object.type != 'kubernetes.io/service-account-token' || (request.operation == 'UPDATE' && object.metadata.annotations['kubernetes.io/service-account.name'] == oldObject.metadata.annotations['kubernetes.io/service-account.name'])",
 ]
+CAPABILITY_GUARD_EXPRS = [
+    "object.metadata.namespace == 'ring0-identity' || (object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, n == 'NET_BIND_SERVICE'))) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, n == 'NET_BIND_SERVICE')))) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, n == 'NET_BIND_SERVICE')))))",
+]
 
 def vap_rule(operations, resources):
     return {"apiGroups": [""], "apiVersions": ["v1"], "operations": operations, "resources": resources}
@@ -184,6 +187,8 @@ def vap_rule(operations, resources):
 EXPECTED_VAPS = {
     "ring-label-integrity-guard": ([vap_rule(["CREATE", "UPDATE"], ["pods", "pods/ephemeralcontainers"])], POD_GUARD_EXPRS),
     "ring-secret-guard": ([vap_rule(["CREATE", "UPDATE"], ["secrets"])], SECRET_GUARD_EXPRS),
+    "ring-capability-guard": ([vap_rule(["CREATE"], ["pods"]), vap_rule(["UPDATE"], ["pods/ephemeralcontainers"])],
+                              CAPABILITY_GUARD_EXPRS),
 }
 R4_INGRESS_POLICY_FOR_NS = {
     "ring0-identity": "r0-allow-r4-edge",
@@ -260,7 +265,8 @@ for p in sorted(DIR.glob("*.yaml")):
                 fail_msg(f"{p.name}: unexpected Namespace {name!r}")
                 continue
             labels = meta.get("labels") or {}
-            expected_labels = {"ring": RING_FOR_NS[name], "pod-security.kubernetes.io/enforce": "baseline"}
+            level = "baseline" if name == "ring0-identity" else "restricted"
+            expected_labels = {"ring": RING_FOR_NS[name], "pod-security.kubernetes.io/enforce": level}
             if labels != expected_labels:
                 fail_msg(f"{p.name}: Namespace {name!r} labels must be exact {expected_labels!r} (got {labels!r})")
             found_ns[name] = labels

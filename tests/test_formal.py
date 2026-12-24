@@ -89,7 +89,7 @@ def test_edge_tables_match_manifests(direction, peers):
 
 # ---------- Admission ----------
 
-POD_GUARD = "ring-label-integrity-guard"
+POD_GUARD, CAPABILITY_GUARD = "ring-label-integrity-guard", "ring-capability-guard"
 GROUPS = ("containers", "initContainers", "ephemeralContainers")
 # Everything the guard looks for in the spec of a pod.
 FAULTS = ("projectedToken", "hostNetwork", "hostPID", "hostIPC", "hostPath",
@@ -107,6 +107,8 @@ ADMITTED_CAPS = (*"""CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGI
 BLOCKED_CAPS = sorted({prefix + name for cap in ("ALL", "SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE")
                        for name in (cap, cap.lower(), cap.title(), cap.replace("S", "\u017f"), cap.replace("I", "\u0131"))
                        for prefix in ("", "CAP_", "cap_")} | {"SYS_ADMIN ", "SYS-ADMIN", "CHOWN1"})
+# The capability guard looks for "ALL" here, in capitals.
+DROPS = ([], ["ALL"], ["KILL", "ALL"], ["all"], ["CAP_ALL"], ["KILL"])
 
 
 def mix(rng, harmless, *faults):
@@ -127,7 +129,7 @@ def container_object(rng, fault=None, cap=None):
             (context, "privileged", privileged, privileged),
             (context, "capabilities", capabilities, caps),
             (capabilities, "add", mix(rng, ADMITTED_CAPS, *caps), caps),
-            (capabilities, "drop", ["ALL"], False)):
+            (capabilities, "drop", rng.choice(DROPS), False)):
         if needed or rng.random() < 0.5:
             parent[key] = value
     return container
@@ -164,8 +166,9 @@ def admit_query(pod):
     def row(container):
         context = container.get("securityContext", {})
         host_port = any(p.get("hostPort", 0) for p in container.get("ports", []))
-        caps = context.get("capabilities", {}).get("add", [])
-        return f"{bits(context.get('privileged', False))}:{bits(host_port)}:{'+'.join(caps) or '-'}"
+        caps = context.get("capabilities", {})
+        added, dropped = ("+".join(caps.get(key, [])) or "-" for key in ("add", "drop"))
+        return f"{bits(context.get('privileged', False))}:{bits(host_port)}:{added}:{dropped}"
 
     return ["ADMIT", pod["metadata"]["namespace"], labels.get("ring", "-"), labels.get("epoch", "-"),
             {None: "-", True: "1", False: "0"}[spec.get("automountServiceAccountToken")],
@@ -207,11 +210,12 @@ def test_admission_model_matches_real_cel(cel_admits):
     pods += [pod_object(rng, ns, ring, valid_epoch(ring), faults=faults) for ns, ring in RING_OF_NS.items()
              for n in range(3) for faults in itertools.combinations(FAULTS, n)]
     model = lean([admit_query(pod) for pod in pods])
-    for pod, verdict in zip(pods, model, strict=True):
-        assert (verdict == "true") == cel_admits(POD_GUARD, pod), pod
-    # First sweep: R0 with any token setting, three inner rings, R4 with either epoch.
+    for pod, verdicts in zip(pods, model, strict=True):
+        for policy, verdict in zip((POD_GUARD, CAPABILITY_GUARD), verdicts.split(), strict=True):
+            assert (verdict == "true") == cel_admits(policy, pod), (policy, pod)
+    # What the pod guard admits. First sweep: R0 with any token setting, three inner rings, R4 with either epoch.
     # Second sweep: each ring without a fault, and R0 with a projected token.
-    assert model.count("true") == (3 + 3 + 2) + (5 + 1)
+    assert sum(verdicts.startswith("true ") for verdicts in model) == (3 + 3 + 2) + (5 + 1)
 
 
 @pytest.mark.parametrize("group", GROUPS)
@@ -220,8 +224,24 @@ def test_capabilities_are_blocked_in_any_spelling(cel_admits, group):
     for names, admitted in ((BLOCKED_CAPS, False), (ADMITTED_CAPS, True)):
         pods = [pod_object(rng, ns, ring, valid_epoch(ring), faults=[(group, "capability")], cap=name)
                 for name in names for ns, ring in [rng.choice(list(RING_OF_NS.items()))]]
-        for name, pod, verdict in zip(names, pods, lean([admit_query(pod) for pod in pods]), strict=True):
-            assert (verdict == "true", cel_admits(POD_GUARD, pod)) == (admitted, admitted), name
+        for name, pod, verdicts in zip(names, pods, lean([admit_query(pod) for pod in pods]), strict=True):
+            assert (verdicts.startswith("true "), cel_admits(POD_GUARD, pod)) == (admitted, admitted), name
+
+
+def test_capability_guard_model_matches_real_cel(cel_admits):
+    """Every mix of dropped and added capabilities, on one container of a pod whose other containers, if any, are fine."""
+    adds = ([], ["NET_BIND_SERVICE"], ["net_bind_service"], ["CAP_NET_BIND_SERVICE"], ["NET_BIND_SERVICE", "CHOWN"], ["ALL"])
+    capabilities = [{k: v for k, v in (("drop", drop), ("add", add)) if v is not None}
+                    for drop in (None, *DROPS) for add in (None, *adds)]
+    containers = [{}, {"securityContext": {}}, *({"securityContext": {"capabilities": c}} for c in capabilities)]
+    fine = {"securityContext": {"capabilities": {"drop": ["ALL"]}}}
+    pods = [{"metadata": {"name": "x", "namespace": ns}, "spec": {g: [fine, *[container] * (g == group)] for g in present}}
+            for ns in RING_OF_NS for group in GROUPS for present in (GROUPS, {"containers", group}) for container in containers]
+    model = [verdicts.split()[1] for verdicts in lean([admit_query(pod) for pod in pods])]
+    for pod, verdict in zip(pods, model, strict=True):
+        assert (verdict == "true") == cel_admits(CAPABILITY_GUARD, pod), pod
+    # Outside R0: two ways to drop ALL, and three to add nothing else than NET_BIND_SERVICE.
+    assert model.count("true") == len(GROUPS) * 2 * (len(containers) + 4 * 2 * 3)
 
 
 def secret_object(ns, secret_type, account):

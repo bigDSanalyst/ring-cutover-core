@@ -64,12 +64,13 @@ def showEdge (e : Edge) : String :=
 
 def showEdges (es : List Edge) : String := ",".intercalate (es.map showEdge)
 
-/-- `privileged:hostPort:capabilities`, with the added capabilities joined by `+`. -/
+/-- `privileged:hostPort:added:dropped`, with the names of the capabilities joined by `+`. -/
 def parseContainers (s : String) : Option (List Container) := do
-  (<- parseRows 3 s).mapM fun
-    | [privileged, hostPort, caps] => do
+  let caps (s : String) : List String := if s == "-" then [] else s.splitOn "+"
+  (<- parseRows 4 s).mapM fun
+    | [privileged, hostPort, added, dropped] => do
       some { privileged := (<- parseBool privileged), hostPort := (<- parseBool hostPort),
-             addedCaps := if caps == "-" then [] else caps.splitOn "+" }
+             addedCaps := caps added, droppedCaps := caps dropped }
     | _ => none
 
 def evalAdmit : List String -> Option String
@@ -82,7 +83,7 @@ def evalAdmit : List String -> Option String
       hostNetwork, hostPID, hostIPC, hostPath, containers := (<- parseContainers containers),
       initContainers := (<- parseContainers initContainers),
       ephemeralContainers := (<- parseContainers ephemeralContainers) }
-    some s!"{admits pod}"
+    some s!"{admits pod} {admitsCaps pod}"
   | _ => none
 
 /-- `oldAccount` is absent for a new Secret. -/
