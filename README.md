@@ -244,6 +244,10 @@ gh release verify-asset v12.5.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 sha384sum -c SHA384SUMS
 ```
 
+## Cite
+
+The DOI of this project is [10.5281/zenodo.25618809](https://doi.org/10.5281/zenodo.25618809). It always leads to the newest version on Zenodo, where each version from v12.4.0 on also has a DOI of its own. To say exactly which version you used, cite that one. Versions before v12.4.0 have only their git tag.
+
 ## License
 
 Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
