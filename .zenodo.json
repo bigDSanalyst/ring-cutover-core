@@ -4,7 +4,7 @@
     { "name": "Maino, Nicholas Clifford" }
   ],
   "license": "Apache-2.0",
-  "description": "<p>Keeps the pods of a Kubernetes cluster in five separate zones (rings) and moves the access of the outermost ring from old pods to new ones, but only with a change that two approvers have signed (ML-DSA-87). Contains the network and admission policies, the gate that checks the signatures, a Lean 4 model of these rules with machine-checked proofs, and tests that compare the model with the real code.</p><p><strong>Use of AI:</strong> The project comes from the author's own ideas, worked out with several AI assistants. One of them, Claude, wrote about half of its lines, among them the Lean model and its proofs.</p>",
+  "description": "<p>Keeps the pods of a Kubernetes cluster in five separate zones (rings) and moves the access of the outermost ring from old pods to new ones, but only with a change that two approvers have signed (ML-DSA-87). Contains the network and admission policies, the gate that checks the signatures, a Lean 4 model of these rules with machine-checked proofs, and tests that compare the model with the real code.</p><p>AI-assisted.</p>",
   "keywords": ["Kubernetes", "Cilium", "network segmentation", "admission control", "post-quantum signatures", "ML-DSA-87", "Lean 4", "formal verification"],
   "related_identifiers": [
     { "relation": "isSupplementTo", "identifier": "https://github.com/bigDSanalyst/ring-cutover-core/tree/v12.4.0", "resource_type": "software" },
