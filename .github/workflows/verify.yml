@@ -21,33 +21,8 @@ jobs:
       - name: Verify bundle SHA-384 integrity manifest
         run: sha384sum -c SHA384SUMS
 
-      - name: Install pinned yq v4.45.1 & kubectl v1.36.4 (SHA-256 verified)
-        run: |
-          set -euo pipefail
-          YQ_SHA256="654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049"
-          curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /tmp/yq
-          echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -
-          sudo install -m 0755 /tmp/yq /usr/local/bin/yq
-
-          KVER="v1.36.4"
-          KUBECTL_SHA256="8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a"
-          curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl" -o /tmp/kubectl
-          echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c -
-          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
-
-      - name: Build liboqs 0.16.0 (ML-DSA-87 only) & install liboqs-python==0.16.*
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build jq >/dev/null
-          git clone -q --depth 1 -b 0.16.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
-          cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
-            -DBUILD_SHARED_LIBS=ON -DOQS_USE_OPENSSL=OFF -DOQS_BUILD_ONLY_LIB=ON \
-            -DOQS_MINIMAL_BUILD="SIG_ml_dsa_87" -DCMAKE_INSTALL_PREFIX=/usr/local
-          cmake --build /tmp/liboqs/build
-          sudo cmake --install /tmp/liboqs/build
-          sudo ldconfig
-          pip install -q pyyaml pytest "liboqs-python==0.16.*"
-          python3 -W error::UserWarning -c "import oqs; assert oqs.oqs_version().startswith('0.16'); assert 'ML-DSA-87' in oqs.get_enabled_sig_mechanisms()"
+      - name: Install yq, kubectl & liboqs
+        uses: ./.github/actions/tools
 
       - name: Run offline gate & validator mutation suite
         run: pytest -v tests/test_cutover_gate.py
@@ -84,18 +59,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install pinned yq, Lean, bubblewrap & Python deps
+      - name: Install yq, kubectl & liboqs
+        uses: ./.github/actions/tools
+
+      - name: Install pinned Lean, bubblewrap & Python deps
         run: |
           set -euo pipefail
-          YQ_SHA256="654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049"
-          curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /tmp/yq
-          echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -
-          sudo install -m 0755 /tmp/yq /usr/local/bin/yq
-          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap >/dev/null
+          sudo apt-get install -y -qq bubblewrap >/dev/null
           # `lake check` sandboxes with bwrap, which needs unprivileged user namespaces. -e: older or
           # newer kernels may not have this switch; check_kernels.sh reports it if bwrap still cannot start.
           sudo sysctl -qe kernel.apparmor_restrict_unprivileged_userns=0
-          pip install -q pyyaml pytest "cel-python==0.5.0"
+          pip install -q "cel-python==0.5.0"
           echo "$(bash formal/install_lean.sh)/bin" >> "$GITHUB_PATH"
 
       # Pull requests check our theorems and all they depend on; main re-checks all of Lean's Init too.
@@ -128,21 +102,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install pinned yq, kubectl, kind & Cilium CLI
-        env:
-          KVER: ${{ matrix.version }}
-          KUBECTL_SHA256: ${{ matrix.kubectl_sha256 }}
+      - name: Install yq, kubectl & liboqs
+        uses: ./.github/actions/tools
+        with:
+          kubectl: ${{ matrix.version }}
+          kubectl_sha256: ${{ matrix.kubectl_sha256 }}
+
+      - name: Install pinned kind & Cilium CLI (SHA-256 verified)
         run: |
           set -euo pipefail
-          YQ_SHA256="654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049"
-          curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /tmp/yq
-          echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -
-          sudo install -m 0755 /tmp/yq /usr/local/bin/yq
-
-          curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl" -o /tmp/kubectl
-          echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c -
-          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
-
           KIND_SHA256="aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
           curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o /tmp/kind
           echo "${KIND_SHA256}  /tmp/kind" | sha256sum -c -
@@ -153,18 +121,6 @@ jobs:
           echo "${CILIUM_CLI_SHA256}  /tmp/cilium.tar.gz" | sha256sum -c -
           sudo tar xzfC /tmp/cilium.tar.gz /usr/local/bin cilium
           rm -f /tmp/cilium.tar.gz
-
-      - name: Install liboqs 0.16.0 (ML-DSA-87) & Python deps for live gate execution
-        run: |
-          pip install -q pyyaml "liboqs-python==0.16.*"
-          git clone -q --depth 1 -b 0.16.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
-          cmake -S /tmp/liboqs -B /tmp/liboqs/build \
-            -DBUILD_SHARED_LIBS=ON -DOQS_USE_OPENSSL=OFF -DOQS_BUILD_ONLY_LIB=ON \
-            -DOQS_MINIMAL_BUILD="SIG_ml_dsa_87" -DCMAKE_INSTALL_PREFIX=/usr/local
-          cmake --build /tmp/liboqs/build -j"$(nproc)" >/dev/null
-          sudo cmake --install /tmp/liboqs/build >/dev/null
-          sudo ldconfig
-          rm -rf /tmp/liboqs
 
       - name: Run live kind + Cilium integration canary
         env:

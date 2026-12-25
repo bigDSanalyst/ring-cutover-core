@@ -1,0 +1,43 @@
+name: Tools
+description: yq, kubectl, liboqs and Python packages, in the versions that all jobs use
+inputs:
+  kubectl:
+    description: Version of kubectl
+    default: v1.36.4
+  kubectl_sha256:
+    description: SHA-256 of that kubectl for linux/amd64
+    default: 8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a
+runs:
+  using: composite
+  steps:
+    - name: Install pinned yq v4.45.1 & kubectl (SHA-256 verified)
+      shell: bash
+      env:
+        KVER: ${{ inputs.kubectl }}
+        KUBECTL_SHA256: ${{ inputs.kubectl_sha256 }}
+      run: |
+        set -euo pipefail
+        YQ_SHA256="654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049"
+        curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.45.1/yq_linux_amd64 -o /tmp/yq
+        echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -
+        sudo install -m 0755 /tmp/yq /usr/local/bin/yq
+
+        curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl" -o /tmp/kubectl
+        echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c -
+        sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+
+    - name: Build liboqs 0.16.0 (ML-DSA-87 only) & install liboqs-python==0.16.*
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build jq >/dev/null
+        git clone -q --depth 1 -b 0.16.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
+        cmake -S /tmp/liboqs -B /tmp/liboqs/build -GNinja \
+          -DBUILD_SHARED_LIBS=ON -DOQS_USE_OPENSSL=OFF -DOQS_BUILD_ONLY_LIB=ON \
+          -DOQS_MINIMAL_BUILD="SIG_ml_dsa_87" -DCMAKE_INSTALL_PREFIX=/usr/local >/dev/null
+        cmake --build /tmp/liboqs/build >/dev/null
+        sudo cmake --install /tmp/liboqs/build >/dev/null
+        sudo ldconfig
+        rm -rf /tmp/liboqs
+        pip install -q pyyaml pytest "liboqs-python==0.16.*"
+        python3 -W error::UserWarning -c "import oqs; assert oqs.oqs_version().startswith('0.16'); assert 'ML-DSA-87' in oqs.get_enabled_sig_mechanisms()"
