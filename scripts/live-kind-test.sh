@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # live-kind-test.sh -- Live cluster integration harness for v12.
-# Requires: docker, kind, kubectl, yq, cilium CLI.
+# Requires: docker, kind, kubectl, yq, cilium CLI. NODE_IMAGE picks the version of Kubernetes (kindest/node:...).
 # Flips the remaining [LOOK] items to [run]:
 #   1. kubectl apply --dry-run=server against real Cilium CRDs
 #   2. Pod Security levels baseline (R0) and restricted (R1-R4) and, each on its own, the policies of the admission
@@ -25,7 +25,7 @@ CLUSTER="${CLUSTER:-ring-confinement-test}"
 trap 'kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
 
 echo "[1/7] Creating kind cluster ($CLUSTER) without default CNI..."
-kind create cluster --name "$CLUSTER" --config - <<'EOF'
+kind create cluster --name "$CLUSTER" ${NODE_IMAGE:+--image "$NODE_IMAGE"} --config - <<'EOF'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 networking:
@@ -34,9 +34,10 @@ nodes:
   - role: control-plane
   - role: worker
 EOF
+kubectl version
 
 echo "[2/7] Installing Cilium with SPIRE mutual authentication..."
-if ! cilium install --version 1.20.3 \
+if ! cilium install --version 1.20.6 \
   --set authentication.enabled=true \
   --set authentication.mutual.spire.enabled=true \
   --set authentication.mutual.spire.install.enabled=true \
@@ -403,6 +404,19 @@ if kubectl -n ring4-edge exec r4-new -- nslookup example.com >/dev/null 2>&1; th
   echo "FAIL: external DNS lookup succeeded (L7 DNS exfiltration lock failed)!" >&2; exit 1
 fi
 echo "  OK: pre-flip canary + OT air-gap + default-deny + L7 DNS lock verified."
+
+# Everything above also passes if Cilium ignores `authentication: required`, as 1.21 does with rules from before its update.
+# An agent notes who has proved their identity to whom: <local identity> <remote identity> <node> spire <until>.
+identity() { kubectl -n "$1" get cep "$2" -o jsonpath='{.status.identity.id}'; }
+R4_ID=$(identity ring4-edge r4-new) R2_ID=$(identity ring2-inventory r2-svc)
+PROVED=$(for agent in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
+  kubectl -n kube-system exec "$agent" -c cilium-agent -- cilium-dbg bpf auth list 2>&1 || true
+done)
+for pair in "$R4_ID +$R2_ID" "$R2_ID +$R4_ID"; do
+  grep -qE "^$pair +[0-9]+ +spire " <<<"$PROVED" || {
+    echo "FAIL: R4 reached R2, but they did not authenticate ($R4_ID, $R2_ID): $PROVED" >&2; exit 1; }
+done
+echo "  OK: R4 and R2 proved their identities to each other."
 
 # Nor do the rings reach an address on the internet. A pod outside them does, so the address answers.
 kubectl run outside --image=busybox:1.36 --restart=Never -- sleep 600

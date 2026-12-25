@@ -21,7 +21,7 @@ jobs:
       - name: Verify bundle SHA-384 integrity manifest
         run: sha384sum -c SHA384SUMS
 
-      - name: Install pinned yq v4.45.1 & kubectl v1.31.4 (SHA-256 verified)
+      - name: Install pinned yq v4.45.1 & kubectl v1.36.4 (SHA-256 verified)
         run: |
           set -euo pipefail
           YQ_SHA256="654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049"
@@ -29,10 +29,10 @@ jobs:
           echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -
           sudo install -m 0755 /tmp/yq /usr/local/bin/yq
 
-          KVER="v1.31.4"
+          KVER="v1.36.4"
+          KUBECTL_SHA256="8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a"
           curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl" -o /tmp/kubectl
-          KSHA=$(curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl.sha256")
-          echo "${KSHA}  /tmp/kubectl" | sha256sum -c -
+          echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c -
           sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
 
       - name: Build liboqs 0.16.0 (ML-DSA-87 only) & install liboqs-python==0.16.*
@@ -106,14 +106,32 @@ jobs:
         run: pytest -v tests/test_formal.py
 
   live-kind-cilium-canary:
-    name: Live kind + Cilium (CRD dry-run, Admission, Datapath/DNS Canary & Epoch Flip)
+    name: Live kind + Cilium, Kubernetes ${{ matrix.version }} (CRD dry-run, Admission, Datapath/DNS Canary & Epoch Flip)
     runs-on: ubuntu-latest
     needs: offline-pqc-and-mutations
+    strategy:
+      fail-fast: false
+      matrix:
+        # Three of the node images that kind 0.33.0 was released with: its oldest, the newest that Cilium 1.20 guarantees to
+        # work with (1.33 to 1.36), and the first version in which pods can get certificates.
+        include:
+          - version: v1.34.11
+            node_image: kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d
+            kubectl_sha256: 8efbb9435132a190920eb65a47a8c1ecf755ad85ab57a600c9bedbab460bb7a8
+          - version: v1.36.4
+            node_image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+            kubectl_sha256: 8b8f088da2dab964f853b38464033b1be15ede2839eca751482357c45abdd05a
+          - version: v1.37.0
+            node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+            kubectl_sha256: 6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install pinned yq, kubectl, kind & Cilium CLI
+        env:
+          KVER: ${{ matrix.version }}
+          KUBECTL_SHA256: ${{ matrix.kubectl_sha256 }}
         run: |
           set -euo pipefail
           YQ_SHA256="654d2943ca1d3be2024089eb4f270f4070f491a0610481d128509b2834870049"
@@ -121,18 +139,19 @@ jobs:
           echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -
           sudo install -m 0755 /tmp/yq /usr/local/bin/yq
 
-          KVER="v1.31.4"
           curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl" -o /tmp/kubectl
-          KSHA=$(curl -fsSL "https://dl.k8s.io/release/${KVER}/bin/linux/amd64/kubectl.sha256")
-          echo "${KSHA}  /tmp/kubectl" | sha256sum -c -
+          echo "${KUBECTL_SHA256}  /tmp/kubectl" | sha256sum -c -
           sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
 
-          curl -fsSL https://kind.sigs.k8s.io/dl/v0.25.0/kind-linux-amd64 -o /tmp/kind
+          KIND_SHA256="aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
+          curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o /tmp/kind
+          echo "${KIND_SHA256}  /tmp/kind" | sha256sum -c -
           sudo install -m 0755 /tmp/kind /usr/local/bin/kind
 
-          CILIUM_CLI_VERSION=$(curl -fsSL https://raw.githubusercontent.com/cilium/cilium-cli/main/stable.txt)
-          curl -fsSL "https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/cilium-linux-amd64.tar.gz" -o /tmp/cilium.tar.gz
-          sudo tar xzvfC /tmp/cilium.tar.gz /usr/local/bin
+          CILIUM_CLI_SHA256="b987ad0d195310d3fc96553aa7bcd41d1e97b64713ecdfee3eb48dd27e1ec7d7"
+          curl -fsSL https://github.com/cilium/cilium-cli/releases/download/v0.20.3/cilium-linux-amd64.tar.gz -o /tmp/cilium.tar.gz
+          echo "${CILIUM_CLI_SHA256}  /tmp/cilium.tar.gz" | sha256sum -c -
+          sudo tar xzfC /tmp/cilium.tar.gz /usr/local/bin cilium
           rm -f /tmp/cilium.tar.gz
 
       - name: Install liboqs 0.16.0 (ML-DSA-87) & Python deps for live gate execution
@@ -148,4 +167,6 @@ jobs:
           rm -rf /tmp/liboqs
 
       - name: Run live kind + Cilium integration canary
+        env:
+          NODE_IMAGE: ${{ matrix.node_image }}
         run: bash scripts/live-kind-test.sh
