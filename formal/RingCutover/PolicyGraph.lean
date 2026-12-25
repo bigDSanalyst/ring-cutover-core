@@ -306,6 +306,39 @@ theorem pulled_image_has_named_digest {Content : Type} (sha256 : Content -> List
   have hp : pinned image = true := by grind [Pod.images, Pod.allContainers, admitsImages]
   cases hd : digest image <;> simp_all [pinned, pull]
 
+/-! ## Admission: `ring-relabel-guard` -/
+
+/-- A pod as the network policies see it. -/
+structure Endpoint where
+  ring : Ring
+  ringLabel : Option String
+  epochLabel : Option String
+
+/-- What a write brings along for the labels `ring` and `epoch`. An update, also through a subresource of the pod,
+replaces them. A `Binding` overwrites those that it has itself. -/
+inductive Relabel where
+  | update (ring epoch : Option String)
+  | bind (ring epoch : Option String)
+
+def admitsRelabel (pod : Endpoint) : Relabel -> Bool
+  | .update ring epoch => ring == pod.ringLabel && epoch == pod.epochLabel
+  | .bind ring epoch => ring.isNone && epoch.isNone
+
+/-- The pod after a write, which has no effect if the guard refuses it. -/
+def Endpoint.relabel (pod : Endpoint) (write : Relabel) : Endpoint :=
+  if admitsRelabel pod write then
+    match write with
+    | .update ring epoch => { pod with ringLabel := ring, epochLabel := epoch }
+    | .bind ring epoch => { pod with ringLabel := ring <|> pod.ringLabel, epochLabel := epoch <|> pod.epochLabel }
+  else pod
+
+/-- A pod keeps both labels for life. -/
+theorem labels_are_fixed (writes : List Relabel) (pod : Endpoint) : writes.foldl Endpoint.relabel pod = pod := by
+  have h (write : Relabel) : pod.relabel write = pod := by
+    simp only [Endpoint.relabel]
+    split <;> cases write <;> simp_all [admitsRelabel]
+  induction writes <;> simp_all
+
 /-! ## Inter-ring flows: default-deny plus the CiliumNetworkPolicy allow rules -/
 
 /-- One ring-to-ring allow rule. `auth` is `authentication.mode: required`;
@@ -341,11 +374,6 @@ structure Live where
 def Live.at (l : Live) (dst : Ring) : Epoch := if dst = .r2 then l.r2 else l.r0
 
 def Live.coherent (l : Live) : Prop := l.r0 = l.r2
-
-structure Endpoint where
-  ring : Ring
-  ringLabel : Option String
-  epochLabel : Option String
 
 def Endpoint.is (e : Endpoint) (r : Ring) : Bool := e.ring = r && e.ringLabel == some r.label
 
@@ -429,11 +457,12 @@ theorem r4_single_epoch (l : Live) (hl : l.coherent) (src dst : Endpoint) (port 
     rw [hep, <- hl]
     simp
 
-/-- A completed flip cuts off every R4 pod that had access before it. -/
+/-- A completed flip cuts off every R4 pod that had access before it, whatever anyone writes to its labels. -/
 theorem flip_revokes_old_epoch (l l' : Live) (hl : l.coherent) (hl' : l'.coherent)
     (hne : Not (l.r0 = l'.r0)) (src dst dst' : Endpoint) (port port' : Nat) (authed authed' : Bool)
-    (hs : src.ring = .r4) (h : flow l src dst port authed = true) :
-    flow l' src dst' port' authed' = false := by
+    (hs : src.ring = .r4) (h : flow l src dst port authed = true) (writes : List Relabel) :
+    flow l' (writes.foldl Endpoint.relabel src) dst' port' authed' = false := by
+  rw [labels_are_fixed]
   cases h' : flow l' src dst' port' authed' with
   | false => rfl
   | true =>

@@ -252,3 +252,59 @@ spec:
         - ring2-inventory
         - ring3-pii
         - ring4-edge
+---
+# A pod keeps its ring and its epoch for life. Otherwise, one that a flip has cut off could be moved to the live epoch. The
+# labels can also change through pods/status and, in newer versions of Kubernetes, a Binding. No label can have the value '/'.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-relabel-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - UPDATE
+      resources:
+      - pods
+      - pods/*
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      resources:
+      - pods/binding
+      - bindings
+  validations:
+  - expression: >-
+      ['ring', 'epoch'].all(l, request.operation == 'CREATE' ? !has(object.metadata.labels) ||
+      !(l in object.metadata.labels) : (has(object.metadata.labels) && l in object.metadata.labels ?
+      object.metadata.labels[l] : '/') == (has(oldObject.metadata.labels) && l in oldObject.metadata.labels ?
+      oldObject.metadata.labels[l] : '/'))
+    message: 'ring-relabel-guard: a pod keeps its labels ring and epoch for life'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-relabel-guard-binding
+spec:
+  policyName: ring-relabel-guard
+  validationActions:
+  - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: In
+        values:
+        - ring0-identity
+        - ring1-store-ot
+        - ring2-inventory
+        - ring3-pii
+        - ring4-edge

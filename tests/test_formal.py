@@ -30,8 +30,8 @@ import yaml
 from celpy.adapter import json_to_cel
 
 from test_cutover_gate import (  # noqa: F401 (signed and world are fixtures)
-    MANIFESTS, R4_KEYS, REPO, SCRIPTS, _cli_args, _fake_cluster, _install_fake_kubectl, _live_epochs, gate, needs_oqs,
-    needs_yq, signed, world)
+    CAPABILITY_GUARD, IMAGE_GUARD, MANIFESTS, POD_GUARD, R4_KEYS, RELABEL_GUARD, REPO, SCRIPTS, SECRET_GUARD, _cli_args,
+    _fake_cluster, _install_fake_kubectl, _live_epochs, gate, needs_oqs, needs_yq, signed, world)
 
 _spec = importlib.util.spec_from_file_location("check_decision", REPO / "formal/check_decision.py")
 checker = importlib.util.module_from_spec(_spec)
@@ -117,8 +117,7 @@ def test_edge_tables_match_manifests(direction, peers):
 
 # ---------- Admission ----------
 
-POD_GUARDS = POD_GUARD, CAPABILITY_GUARD, IMAGE_GUARD = (
-    "ring-label-integrity-guard", "ring-capability-guard", "ring-image-guard")
+POD_GUARDS = POD_GUARD, CAPABILITY_GUARD, IMAGE_GUARD
 GROUPS = ("containers", "initContainers", "ephemeralContainers")
 # Everything the guard looks for in the spec of a pod. The last two projected sources: a kind that no Kubernetes has yet,
 # and none, which Kubernetes also makes of a kind that is switched off.
@@ -335,6 +334,24 @@ def test_image_guard_model_matches_real_cel(cel_admits):
     assert model.count("false") == len(RING_OF_NS) * len(NOT_PINNED) * (len(GROUPS) * 4 + 1)
 
 
+def test_relabel_model_matches_real_cel(cel_admits):
+    """Every change of the two labels, by an update of a pod and by a Binding for it."""
+    values = itertools.product((None, "", "r4-edge"), (None, "", *EPOCHS), (None, "x"))
+    # None: there is no field `labels`.
+    label_sets = [None, *({k: v for k, v in zip(("ring", "epoch", "other"), row) if v is not None} for row in values)]
+    pods = [{"metadata": {"name": "x", "namespace": "ring4-edge"} | ({} if labels is None else {"labels": labels})}
+            for labels in label_sets]
+    shown = [[(labels or {}).get(name, "-") for name in ("ring", "epoch")] for labels in label_sets]
+    cases = list(itertools.product(range(len(pods)), ("UPDATE", "BIND"), range(len(pods))))
+    model = lean([["RELABEL", "ring4-edge", *shown[old], write, *shown[new]] for old, write, new in cases])
+    for (old, write, new), verdict in zip(cases, model, strict=True):
+        before = pods[old] if write == "UPDATE" else None
+        assert (verdict == "true") == cel_admits(RELABEL_GUARD, pods[new], before), (pods[old], write, pods[new])
+    # Three pods here have neither label, and two each share any other pair. Admitted: updates that keep the pair, and
+    # Bindings with neither label.
+    assert model.count("true") == (3 * 3 + 11 * 2 * 2) + len(pods) * 3
+
+
 def secret_object(ns, secret_type, account):
     annotations = {} if account is None else {"kubernetes.io/service-account.name": account}
     return {"metadata": {"name": "s", "namespace": ns, "annotations": annotations}, "type": secret_type}
@@ -349,7 +366,7 @@ def test_secret_model_matches_real_cel(cel_admits):
     model = lean([["SECRET", ns, kind, account or "", "-" if old is False else old or ""] for ns, kind, account, old in cases])
     for (ns, kind, account, old), verdict in zip(cases, model, strict=True):
         before = None if old is False else secret_object(ns, kind, old)
-        assert (verdict == "true") == cel_admits("ring-secret-guard", secret_object(ns, kind, account), before), (ns, kind, account, old)
+        assert (verdict == "true") == cel_admits(SECRET_GUARD, secret_object(ns, kind, account), before), (ns, kind, account, old)
     # Refused: in each of the four rings, two new token Secrets and two that change their account.
     assert model.count("false") == 4 * (2 + 2)
 

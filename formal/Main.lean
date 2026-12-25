@@ -101,6 +101,18 @@ def evalSecret : List String -> Option String
     some s!"{admitsSecret (<- parseRing ring) ((parseLabel oldAccount).map secret) (secret account)}"
   | _ => none
 
+/-- The labels `ring` and `epoch` of a pod, then those that a write brings along. -/
+def evalRelabel : List String -> Option String
+  | [ring, ringLabel, epochLabel, write, newRingLabel, newEpochLabel] => do
+    let pod : Endpoint := {
+      ring := (<- parseRing ring), ringLabel := parseLabel ringLabel, epochLabel := parseLabel epochLabel }
+    let write <- match write with
+      | "UPDATE" => some Relabel.update
+      | "BIND" => some Relabel.bind
+      | _ => none
+    some s!"{admitsRelabel pod (write (parseLabel newRingLabel) (parseLabel newEpochLabel))}"
+  | _ => none
+
 /-- The first 17 fields of `STEP`: environment, stored sequence number and record. -/
 def parseAttempt : List String -> Option (Prod Env (Prod Nat Record))
   | [lastSeq, minQuorum, maxTtl, now, schemaVersion, expires, ringKnown, target, seq, manifestHashOk, scriptsHashOk,
@@ -141,6 +153,7 @@ def evalLine (line : String) : Option String :=
   | ["INGRESS"] => some (showEdges ingress)
   | "ADMIT" :: fields => evalAdmit fields
   | "SECRET" :: fields => evalSecret fields
+  | "RELABEL" :: fields => evalRelabel fields
   | "ACCEPTS" :: fields => evalAccepts fields
   | "STEP" :: fields => evalStep fields
   | _ => none

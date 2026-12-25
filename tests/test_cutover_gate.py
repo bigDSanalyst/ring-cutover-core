@@ -12,8 +12,8 @@ RINGS = ["r0-identity", "r1-store-ot", "r2-inventory", "r3-pii", "r4-edge"]
 NAMESPACES = ["ring" + ring[1:] for ring in RINGS]
 LEVELS = {ring: "baseline" if ring == "r0-identity" else "restricted" for ring in RINGS}
 ENFORCE = "pod-security.kubernetes.io/enforce"
-POD_GUARD, SECRET_GUARD, CAPABILITY_GUARD, IMAGE_GUARD = GUARDS = (
-    "ring-label-integrity-guard", "ring-secret-guard", "ring-capability-guard", "ring-image-guard")
+POD_GUARD, SECRET_GUARD, CAPABILITY_GUARD, IMAGE_GUARD, RELABEL_GUARD = GUARDS = (
+    "ring-label-integrity-guard", "ring-secret-guard", "ring-capability-guard", "ring-image-guard", "ring-relabel-guard")
 
 _spec = importlib.util.spec_from_file_location("cutover_gate", GATE)
 gate = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(gate)
@@ -1610,9 +1610,17 @@ def test_mutant_guard_renamed_blocked(tmp_path, guard, old, new):
     assert f"missing ValidatingAdmissionPolicy or Binding: ['{guard}']" in r.stderr
 
 
+GUARD_MATCHES = [
+    pytest.param(doc["metadata"]["name"], i, key, value, id=f"{doc['metadata']['name']}-{i}-{value}")
+    for doc in yaml.safe_load_all((MANIFESTS / "admission-ring-guard.yaml").read_text(encoding="ascii"))
+    if doc["kind"] == "ValidatingAdmissionPolicy"
+    for i, rule in enumerate(doc["spec"]["matchConstraints"]["resourceRules"])
+    for key in ("operations", "resources") for value in rule[key]]
+
 @needs_yq
-def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
-    r = _validate_guard(tmp_path, POD_GUARD, _set("matchConstraints", "resourceRules", 0, "resources", ["pods"]))
+@pytest.mark.parametrize("guard, i, key, value", GUARD_MATCHES)
+def test_mutant_vap_overlooks_a_write_blocked(tmp_path, guard, i, key, value):
+    r = _validate_guard(tmp_path, guard, lambda spec: spec["matchConstraints"]["resourceRules"][i][key].remove(value))
     assert r.returncode != 0
 
 
@@ -1624,6 +1632,7 @@ def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
     ("!= 'kubernetes.io/service-account-token'", "!= 'kubernetes.io/token'"), ("request.operation == 'UPDATE' &&", ""),
     ("'ALL' in", "true ||"), ("n == 'NET_BIND_SERVICE'", "n != 'SYS_ADMIN'"),
     ("[0-9a-f]{64}$", ""), ("o.image == c.image", "true"), ("!has(v.image)", "true"),
+    ("['ring', 'epoch']", "['ring']"),
 ])
 def test_mutant_vap_weakened_rule_blocked(tmp_path, old, new):
     r = _mutant(tmp_path, "admission-ring-guard.yaml", old, new)

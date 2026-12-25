@@ -183,6 +183,9 @@ CAPABILITY_GUARD_EXPRS = [
 IMAGE_GUARD_EXPRS = [
     "object.spec.containers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' && oldObject.spec.containers.exists(o, o.image == c.image))) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' && has(oldObject.spec.initContainers) && oldObject.spec.initContainers.exists(o, o.image == c.image)))) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' && has(oldObject.spec.ephemeralContainers) && oldObject.spec.ephemeralContainers.exists(o, o.image == c.image)))) && (request.operation == 'UPDATE' || !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.image) || v.image.reference.matches('@sha256:[0-9a-f]{64}$')))",
 ]
+RELABEL_GUARD_EXPRS = [
+    "['ring', 'epoch'].all(l, request.operation == 'CREATE' ? !has(object.metadata.labels) || !(l in object.metadata.labels) : (has(object.metadata.labels) && l in object.metadata.labels ? object.metadata.labels[l] : '/') == (has(oldObject.metadata.labels) && l in oldObject.metadata.labels ? oldObject.metadata.labels[l] : '/'))",
+]
 
 def vap_rule(operations, resources):
     return {"apiGroups": [""], "apiVersions": ["v1"], "operations": operations, "resources": resources}
@@ -194,6 +197,8 @@ EXPECTED_VAPS = {
     "ring-capability-guard": ([vap_rule(["CREATE"], ["pods"]), vap_rule(["UPDATE"], ["pods/ephemeralcontainers"])],
                               CAPABILITY_GUARD_EXPRS),
     "ring-image-guard": ([vap_rule(["CREATE", "UPDATE"], ["pods", "pods/ephemeralcontainers"])], IMAGE_GUARD_EXPRS),
+    "ring-relabel-guard": ([vap_rule(["UPDATE"], ["pods", "pods/*"]), vap_rule(["CREATE"], ["pods/binding", "bindings"])],
+                           RELABEL_GUARD_EXPRS),
 }
 # What every binding covers: the ring namespaces, by the label that the API server sets itself.
 GUARDED_NAMESPACES = {"namespaceSelector": {"matchExpressions": [
