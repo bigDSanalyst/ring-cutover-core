@@ -16,6 +16,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - `ring-label-integrity-guard` admits a pod only with the labels of its ring. It rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring. Outside `ring0-identity`, it also rejects automounted service account tokens and allows projected volumes only for `Secrets`, `ConfigMaps`, the downward API and trust bundles, so not for tokens or certificates.
   - `ring-secret-guard` rejects new service account token `Secrets` outside `ring0-identity`. One that is already there can still be managed, but not moved to another service account.
   - `ring-capability-guard` rejects new pods and debug containers outside `ring0-identity` unless every container drops `ALL` capabilities and adds at most `NET_BIND_SERVICE`.
+  - `ring-image-guard` admits an image only by its digest (`name:tag@sha256:...`), so that a registry cannot serve a changed one later. A pod from before the guard may keep the images it has.
 - **Strict Allowlist Validator (`scripts/validate-cnp.sh`):**
   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirectories, and non-regular files).
   - Strict YAML loader (rejects duplicate mapping keys and content on `---` separator lines), top-level key allowlist (blocks `specs:` plural), pinned `apiVersion` and `metadata` keys per kind, and unique `(kind, namespace, name)` identity.
@@ -83,6 +84,7 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | `no_token_outside_r0` | outside R0, Kubernetes gives an admitted pod no certificate and no service account token: none mounted, none projected and, if there was none to begin with, none in a `Secret` of its namespace |
 | `blocked_caps_unreachable` | no admitted pod gets `ALL`, `SYS_ADMIN`, `NET_ADMIN` or `SYS_PTRACE`, however the name is spelled |
 | `only_net_bind_outside_r0` | outside R0, no container of an admitted pod gets any capability but `NET_BIND_SERVICE`, whatever the runtime grants by default |
+| `pulled_image_has_named_digest` | whatever a registry serves: an image that a node pulls for an admitted pod, also after any updates of the pod, has the digest in the pod's spec |
 | `edge_iff` | the eight permitted ring-to-ring edges; every other pair is blocked |
 | `r4_r1_airgap` | R4 never reaches R1 directly, whatever epochs are live, so also mid-flip and after a failed rollback |
 | `r2_cuts_r1` | every multi-hop path into R1 goes through R2 |
@@ -131,9 +133,16 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 ## Upgrade from v12.4.0
 
 1. Use Cilium 1.20.5 or a later 1.20. In 1.20.2 to 1.20.4, a running pod can lose all its rules for good if a Cilium agent restarts while any policy in the cluster changes ([cilium#49091](https://github.com/cilium/cilium/pull/49091)). Neither Cilium nor the scripts of v12.4.0 report that. Cilium 1.21 refuses the rules of this bundle (see "Honest Limits"). After the update, check which version the agents run, because `helm upgrade --reuse-values` keeps the old one: `kubectl -n kube-system get ds cilium -o jsonpath='{.spec.template.spec.containers[0].image}'`
-2. `kubectl apply -f manifests/admission-ring-guard.yaml`. Until this is done, `epoch-flip.sh` refuses to run, because the cluster differs from the manifests.
-3. `bash scripts/epoch-flip.sh check`. If it names pods without rules, `kubectl -n kube-system rollout restart ds/cilium` gives them back; with Cilium 1.20.2 to 1.20.4, only while no policy changes. It also refuses rules from a Kubernetes `ClusterNetworkPolicy`, which Cilium applies if `k8sClusterNetworkPolicy.enabled` is set: they can overrule those of the rings, and v12.4.0 did not look for them.
-4. Add `schemaVersion: 1` to every new record (see "The Signed Record"). The gate refuses records without it.
+2. Give every image of the workloads in the rings by its digest, as in `name:tag@sha256:...`, also for init containers and for images that are mounted as volumes. The new guard refuses new pods with any other image. This prints the images that the containers in the rings run now, with their digests. Check that they are the ones you want before you copy them.
+
+   ```bash
+   kubectl get pods -A -l ring -o yaml \
+     | yq '.items[].status | (.containerStatuses[], .initContainerStatuses[]) | .image + " " + .imageID' | sort -u
+   ```
+
+3. `kubectl apply -f manifests/admission-ring-guard.yaml`. Until this is done, `epoch-flip.sh` refuses to run, because the cluster differs from the manifests. From then on, `kubectl debug` in the rings needs an image with a digest, too.
+4. `bash scripts/epoch-flip.sh check`. If it names pods without rules, `kubectl -n kube-system rollout restart ds/cilium` gives them back; with Cilium 1.20.2 to 1.20.4, only while no policy changes. It also refuses rules from a Kubernetes `ClusterNetworkPolicy`, which Cilium applies if `k8sClusterNetworkPolicy.enabled` is set: they can overrule those of the rings, and v12.4.0 did not look for them.
+5. Add `schemaVersion: 1` to every new record (see "The Signed Record"). The gate refuses records without it.
 
 ## Upgrade from v12.3.0
 
@@ -161,7 +170,7 @@ Do these steps first, then those from v12.4.0.
 
 ## Check Existing Pods and Secrets
 
-The guard and the Pod Security levels do not touch what is already there. The first three commands are dry runs that find the running pods that break the current rules, also those admitted under older ones. If several pods in a namespace break the same rules of a level, Kubernetes names only one of them and counts the others; once that one is gone, it names the next. The third command names every pod that breaks `ring-label-integrity-guard`. `ring-capability-guard` needs none of its own: a Linux pod that breaks it breaks `restricted`, too. The last command lists the service account token `Secrets` outside R0 and the day each token was last used. Such a token works until its `Secret` is deleted.
+The guard and the Pod Security levels do not touch what is already there. The first three commands are dry runs that find the running pods that break the current rules, also those admitted under older ones. If several pods in a namespace break the same rules of a level, Kubernetes names only one of them and counts the others; once that one is gone, it names the next. The third command names every pod that breaks `ring-label-integrity-guard`. `ring-capability-guard` needs none of its own: a Linux pod that breaks it breaks `restricted`, too. The fourth command lists the images without a digest, which `ring-image-guard` lets such pods keep. The last command lists the service account token `Secrets` outside R0 and the day each token was last used. Such a token works until its `Secret` is deleted.
 
 ```bash
 # the levels, whether or not their labels are on yet (for a version newer than the cluster, its latest rules apply)
@@ -173,6 +182,11 @@ kubectl label --dry-run=server --overwrite ns ring1-store-ot ring2-inventory rin
 for ns in ring0-identity ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
   kubectl -n "$ns" label --dry-run=server pods --all recheck=1 >/dev/null
 done
+# images from before ring-image-guard
+for ns in ring0-identity ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
+  kubectl -n "$ns" get pods -o yaml | yq '.items[] | .metadata.name + " " +
+    (.spec | (.containers[].image, .initContainers[].image, .volumes[].image.reference) | select(.))'
+done | grep -v @sha256:
 # token Secrets from before ring-secret-guard
 for ns in ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
   kubectl -n "$ns" get secrets --field-selector type=kubernetes.io/service-account-token \
@@ -207,6 +221,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 - The proof of a decision covers the step from the facts to the decision, not the facts. `check_decision.py` reads YAML and JSON with the same libraries as the gate, so a fault in one of them can mislead both.
 - R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
 - R1-R4 are on `restricted`. It still allows the capability `NET_BIND_SERVICE` and, from Kubernetes 1.35 on, containers that run as root if their pod has a user namespace of its own (`hostUsers: false`).
+- `ring-image-guard` makes sure that an image stays the same, not that it is a good one. Whoever may create pods in a ring also chooses their images, and nothing here checks where an image comes from or whether anyone has signed it. The node compares the digest when it pulls the image, so whoever controls the node can still run something else. An image without a digest, in a pod from before the guard, can change whenever one of its containers starts again.
 - `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`.
 - Both levels are Kubernetes' own code: the Lean model does not cover them, and their rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
 - The guard and the levels see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule. If they break `ring-label-integrity-guard`, any update to them is refused; if they break their level, a new image or a debug container; if they break `ring-capability-guard`, only a debug container.

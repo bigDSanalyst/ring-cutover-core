@@ -117,7 +117,8 @@ def test_edge_tables_match_manifests(direction, peers):
 
 # ---------- Admission ----------
 
-POD_GUARD, CAPABILITY_GUARD = "ring-label-integrity-guard", "ring-capability-guard"
+POD_GUARDS = POD_GUARD, CAPABILITY_GUARD, IMAGE_GUARD = (
+    "ring-label-integrity-guard", "ring-capability-guard", "ring-image-guard")
 GROUPS = ("containers", "initContainers", "ephemeralContainers")
 # Everything the guard looks for in the spec of a pod. The last two projected sources: a kind that no Kubernetes has yet,
 # and none, which Kubernetes also makes of a kind that is switched off.
@@ -125,7 +126,15 @@ FAULTS = ("hostNetwork", "hostPID", "hostIPC", "hostPath",
           *itertools.product(("projected",), ("serviceAccountToken", "podCertificate", "futureKind", "")),
           *itertools.product(GROUPS, ("privileged", "hostPort", "capability")))
 HARMLESS_SOURCES = tuple({kind: {}} for kind in ("secret", "configMap", "downwardAPI", "clusterTrustBundle"))
-HARMLESS_VOLUMES = ({"emptyDir": {}}, {"projected": {}}, *({"projected": {"sources": [s]}} for s in HARMLESS_SOURCES))
+HEX = "0123456789abcdef" * 4
+PINNED = tuple(f"{name}@sha256:{HEX}" for name in ("busybox", "busybox:1.36", "registry.example:5000/a/b:latest"))
+# The usual ways to write an image, then near-misses of a digest. The last digits: a fullwidth and an Arabic one.
+NOT_PINNED = ("busybox", "busybox:1.36", f"busybox@sha256:{HEX}:1.36", f"busybox:sha256:{HEX}", f"sha256:{HEX}",
+              f"busybox@SHA256:{HEX}", f"busybox@sha512:{HEX}", f"busybox@sha256:{HEX[1:]}", f"busybox@sha256:{HEX}0",
+              *(f"busybox@sha256:{HEX[1:]}{c}" for c in "/:`gAF\uff10\u0661"))
+# Harmless to the pod guard. The image guard refuses the last one.
+HARMLESS_VOLUMES = ({"emptyDir": {}}, {"projected": {}}, *({"projected": {"sources": [s]}} for s in HARMLESS_SOURCES),
+                    {"image": {"reference": PINNED[0]}}, {"image": {"reference": NOT_PINNED[0]}})
 HARMLESS_PORTS = ({"containerPort": 80}, {"containerPort": 80, "hostPort": 0})
 # Every other Linux capability, then near-misses of the blocked ones.
 ADMITTED_CAPS = (*"""CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP LINUX_IMMUTABLE
@@ -151,7 +160,7 @@ def mix(rng, harmless, *faults):
 
 def container_object(rng, fault=None, cap=None):
     """A container with at most one fault. All other fields are randomly absent, empty or harmless."""
-    container, context, capabilities = {"name": "c"}, {}, {}
+    container, context, capabilities = {"name": "c", "image": rng.choice((*PINNED, *NOT_PINNED[:2]))}, {}, {}
     privileged, ports = fault == "privileged", [{"containerPort": 80, "hostPort": 8080}] * (fault == "hostPort")
     caps = [cap or rng.choice(BLOCKED_CAPS)] * (fault == "capability")
     for parent, key, value, needed in (
@@ -188,7 +197,7 @@ def pod_object(rng, ns, ring, epoch, token=False, faults=(), cap=None):
     return {"metadata": meta, "spec": spec}
 
 
-def admit_query(pod):
+def pod_fields(pod):
     """What the model gets to know about a pod. Absent is written as "-"; no label or name in a list here has that value."""
     spec, labels = pod["spec"], pod["metadata"].get("labels", {})
     volumes = spec.get("volumes", [])
@@ -199,14 +208,20 @@ def admit_query(pod):
         host_port = any(p.get("hostPort", 0) for p in container.get("ports", []))
         caps = context.get("capabilities", {})
         added, dropped = ("+".join(caps.get(key, [])) or "-" for key in ("add", "drop"))
-        return f"{bits(context.get('privileged', False))}:{bits(host_port)}:{added}:{dropped}"
+        return f"{bits(context.get('privileged', False))}:{bits(host_port)}:{added}:{dropped}:{container.get('image', '')}"
 
-    return ["ADMIT", pod["metadata"]["namespace"], labels.get("ring", "-"), labels.get("epoch", "-"),
+    return [pod["metadata"]["namespace"], labels.get("ring", "-"), labels.get("epoch", "-"),
             {None: "-", True: "1", False: "0"}[spec.get("automountServiceAccountToken")],
             "+".join(projected) if projected else "-",
+            "+".join(v["image"]["reference"] for v in volumes if "image" in v) or "-",
             bits(*(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
                  any("hostPath" in v for v in volumes)),
             *(",".join(map(row, spec.get(group, []))) or "-" for group in GROUPS)]
+
+
+def admit_query(pod, old=None):
+    """`old` is the pod before an update. The answer has one word for each of POD_GUARDS."""
+    return ["ADMIT", *pod_fields(pod), *(pod_fields(old) if old else ())]
 
 
 def _has(self, exprlist):
@@ -262,10 +277,11 @@ def test_admission_model_matches_real_cel(cel_admits):
     pods = [pod_object(rng, *case) for case in itertools.product(RING_OF_NS, rings, epochs, (None, True, False))]
     pods += [pod_object(rng, ns, ring, valid_epoch(ring), faults=faults) for ns, ring in RING_OF_NS.items()
              for n in range(3) for faults in itertools.combinations(FAULTS, n)]
-    model = lean([admit_query(pod) for pod in pods])
-    for pod, verdicts in zip(pods, model, strict=True):
-        for policy, verdict in zip((POD_GUARD, CAPABILITY_GUARD), verdicts.split(), strict=True):
-            assert (verdict == "true") == cel_admits(policy, pod), (policy, pod)
+    before = [rng.choice((None, rng.choice(pods))) for _ in pods]
+    model = lean([admit_query(*update) for update in zip(pods, before, strict=True)])
+    for pod, old, verdicts in zip(pods, before, model, strict=True):
+        for policy, verdict in zip(POD_GUARDS, verdicts.split(), strict=True):
+            assert (verdict == "true") == cel_admits(policy, pod, old), (policy, pod, old)
     # What the pod guard admits. First sweep: R0 with any token setting, three inner rings, R4 with either epoch.
     # Second sweep: each ring without a fault, and R0 with one or two of the four faults in its projected volumes.
     assert sum(verdicts.startswith("true ") for verdicts in model) == (3 + 3 + 2) + (5 + 4 + 6)
@@ -295,6 +311,28 @@ def test_capability_guard_model_matches_real_cel(cel_admits):
         assert (verdict == "true") == cel_admits(CAPABILITY_GUARD, pod), pod
     # Outside R0: two ways to drop ALL, and three to add nothing else than NET_BIND_SERVICE.
     assert model.count("true") == len(GROUPS) * 2 * (len(containers) + 4 * 2 * 3)
+
+
+def test_image_guard_model_matches_real_cel(cel_admits):
+    """Every image in every place, in a new pod and after an update of a pod that had it there, had it elsewhere, had
+    another image there, or had nothing there."""
+    def pod(ns, place=None, image=PINNED[0]):
+        spec = {group: [{"image": PINNED[0]}, *[{"image": image}] * (group == place)] for group in GROUPS
+                if group in ("containers", place)}
+        return {"metadata": {"name": "x", "namespace": ns},
+                "spec": spec | {"volumes": [{"image": {"reference": image}}] * (place == "volumes")}}
+
+    updates = []
+    for ns, place, image in itertools.product(RING_OF_NS, (*GROUPS, "volumes"), (*PINNED, *NOT_PINNED)):
+        elsewhere = GROUPS[place == "containers"]
+        updates += [(pod(ns, place, image), old) for old in (
+            None, pod(ns, place, image), pod(ns, elsewhere, image), pod(ns, place), pod(ns))]
+    model = [verdicts.split()[2] for verdicts in lean([admit_query(*update) for update in updates])]
+    for update, verdict in zip(updates, model, strict=True):
+        assert (verdict == "true") == cel_admits(IMAGE_GUARD, *update), update
+    # An image without a digest gets in only if it was in this place before. Kubernetes lets no update change a volume, so
+    # the guard does not look at them then.
+    assert model.count("false") == len(RING_OF_NS) * len(NOT_PINNED) * (len(GROUPS) * 4 + 1)
 
 
 def secret_object(ns, secret_type, account):

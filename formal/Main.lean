@@ -67,26 +67,32 @@ def showEdges (es : List Edge) : String := ",".intercalate (es.map showEdge)
 /-- Names joined by `+`. -/
 def parseNames (s : String) : List String := if s == "-" then [] else s.splitOn "+"
 
-/-- `privileged:hostPort:added:dropped`, the last two being names of capabilities. -/
-def parseContainers (s : String) : Option (List Container) := do
-  (<- parseRows 4 s).mapM fun
-    | [privileged, hostPort, added, dropped] => do
-      some { privileged := (<- parseBool privileged), hostPort := (<- parseBool hostPort),
-             addedCaps := parseNames added, droppedCaps := parseNames dropped }
-    | _ => none
+/-- `privileged:hostPort:added:dropped:image`. The capabilities are names, and the image can contain colons. -/
+def parseContainers (s : String) : Option (List Container) :=
+  if s == "-" then some []
+  else (s.splitOn ",").mapM fun row => do
+    let privileged :: hostPort :: added :: dropped :: image := row.splitOn ":" | none
+    some { privileged := (<- parseBool privileged), hostPort := (<- parseBool hostPort),
+           addedCaps := parseNames added, droppedCaps := parseNames dropped, image := ":".intercalate image }
 
-def evalAdmit : List String -> Option String
-  | [ring, ringLabel, epochLabel, token, projected, flags, containers, initContainers, ephemeralContainers] => do
+def parsePod : List String -> Option Pod
+  | [ring, ringLabel, epochLabel, token, projected, imageVolumes, flags, containers, initContainers,
+     ephemeralContainers] => do
     let [hostNetwork, hostPID, hostIPC, hostPath] <- parseBits flags | none
     let automountToken <- if token == "-" then some none else (parseBool token).map some
-    let pod : Pod := {
+    some {
       ring := (<- parseRing ring), ringLabel := parseLabel ringLabel,
       epochLabel := parseLabel epochLabel, automountToken, projected := parseNames projected,
-      hostNetwork, hostPID, hostIPC, hostPath, containers := (<- parseContainers containers),
-      initContainers := (<- parseContainers initContainers),
+      imageVolumes := parseNames imageVolumes, hostNetwork, hostPID, hostIPC, hostPath,
+      containers := (<- parseContainers containers), initContainers := (<- parseContainers initContainers),
       ephemeralContainers := (<- parseContainers ephemeralContainers) }
-    some s!"{admits pod} {admitsCaps pod}"
   | _ => none
+
+/-- A new pod, or a pod after an update and then the same pod before it. The answer has one word per guard. -/
+def evalAdmit (fields : List String) : Option String := do
+  let pod <- parsePod (fields.take 10)
+  let old <- if fields.length = 10 then some none else (parsePod (fields.drop 10)).map some
+  some s!"{admits pod} {admitsCaps pod} {admitsImages old pod}"
 
 /-- `oldAccount` is absent for a new Secret. -/
 def evalSecret : List String -> Option String

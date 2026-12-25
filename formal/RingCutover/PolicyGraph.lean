@@ -55,14 +55,17 @@ structure Container where
   hostPort : Bool
   addedCaps : List String
   droppedCaps : List String
+  image : String
 
-/-- `projected` lists the sources of its projected volumes by kind. Kubernetes allows each source one kind. -/
+/-- `projected` lists the sources of its projected volumes by kind. Kubernetes allows each source one kind.
+`imageVolumes` lists the images that it mounts as volumes. -/
 structure Pod where
   ring : Ring
   ringLabel : Option String
   epochLabel : Option String
   automountToken : Option Bool
   projected : List String
+  imageVolumes : List String
   hostNetwork : Bool
   hostPID : Bool
   hostIPC : Bool
@@ -73,6 +76,8 @@ structure Pod where
 
 def Pod.allContainers (p : Pod) : List Container :=
   p.containers ++ p.initContainers ++ p.ephemeralContainers
+
+def Pod.images (p : Pod) : List String := p.allContainers.map Container.image ++ p.imageVolumes
 
 def admitRing (p : Pod) : Bool := p.ringLabel == some p.ring.label
 
@@ -249,6 +254,57 @@ theorem only_net_bind_outside_r0 (p : Pod) (h : admits p = true) (hc : admitsCap
   have hnet := hu "NET_BIND_SERVICE" (.tail _ (.head _))
   simp only [Container.gets, hp] at hg
   grind
+
+/-! ## Admission: `ring-image-guard` -/
+
+def isHexDigit (c : Char) : Bool := c.isDigit || decide ('a' <= c) && decide (c <= 'f')
+
+/-- The digest at the end of a reference to an image: 64 digits after `@sha256:`. -/
+def digest (image : String) : Option (List Char) :=
+  let start := image.toList.length - 64
+  let hex := image.toList.drop start
+  if "@sha256:".toList.isSuffixOf (image.toList.take start) && hex.all isHexDigit then some hex else none
+
+def pinned (image : String) : Bool := (digest image).isSome
+
+/-- `old` is the pod before an update; a new pod has none. An update may keep the images of the pod. It cannot change
+a volume, so the guard looks at volumes only in a new pod. -/
+def admitsImages (old : Option Pod) (new : Pod) : Bool :=
+  [Pod.containers, Pod.initContainers, Pod.ephemeralContainers].all (fun group => (group new).all fun c =>
+    pinned c.image || old.any fun p => (group p).any fun before => before.image == c.image) &&
+  (old.isSome || new.imageVolumes.all pinned)
+
+/-- The pod after an update, which has no effect if the guard refuses it. -/
+def Pod.update (p new : Pod) : Pod :=
+  if admitsImages (some p) new then { new with imageVolumes := p.imageVolumes } else p
+
+/-- Updates bring only pinned images into a pod. Any others were there from the start. -/
+theorem only_pinned_images_are_new (updates : List Pod) (p : Pod) (image : String)
+    (h : List.Mem image (updates.foldl Pod.update p).images) :
+    pinned image = true \/ List.Mem image p.images := by
+  induction updates generalizing p with
+  | nil => exact .inr h
+  | cons new _ ih =>
+    have h : pinned image = true \/ Membership.mem (p.update new).images image := ih _ h
+    show pinned image = true \/ Membership.mem p.images image
+    simp only [Pod.update, admitsImages, List.all_cons, List.all_nil, List.all_eq_true, Bool.and_eq_true] at h
+    split at h <;> simp only [Pod.images, Pod.allContainers, List.mem_append, List.mem_map] at * <;> grind
+
+/-- What a node gets for an image. The registry may answer anything, but if the reference names a digest, the node
+takes only content that has it. -/
+def pull {Content : Type} (sha256 : Content -> List Char) (registry : String -> Option Content) (image : String) :
+    Option Content :=
+  (registry image).filter fun content => (digest image).all (. == sha256 content)
+
+/-- Whatever a registry serves: each image that a node pulls for a pod created under the guard has the digest that the
+pod names, also after any updates. -/
+theorem pulled_image_has_named_digest {Content : Type} (sha256 : Content -> List Char)
+    (registry : String -> Option Content) (p : Pod) (h : admitsImages none p = true) (updates : List Pod)
+    (image : String) (hi : List.Mem image (updates.foldl Pod.update p).images) (content : Content)
+    (hc : pull sha256 registry image = some content) : digest image = some (sha256 content) := by
+  have hi : pinned image = true \/ Membership.mem p.images image := only_pinned_images_are_new updates p image hi
+  have hp : pinned image = true := by grind [Pod.images, Pod.allContainers, admitsImages]
+  cases hd : digest image <;> simp_all [pinned, pull]
 
 /-! ## Inter-ring flows: default-deny plus the CiliumNetworkPolicy allow rules -/
 

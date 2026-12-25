@@ -198,3 +198,57 @@ spec:
         - ring2-inventory
         - ring3-pii
         - ring4-edge
+---
+# A registry can serve another image under the same tag at any time, but not under the same digest. An update may keep the
+# images that the pod already has. Otherwise, Kubernetes could not finish the Jobs that are already running.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-image-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - pods
+      - pods/ephemeralcontainers
+  validations:
+  - expression: >-
+      object.spec.containers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' &&
+      oldObject.spec.containers.exists(o, o.image == c.image))) && (!has(object.spec.initContainers) ||
+      object.spec.initContainers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' &&
+      has(oldObject.spec.initContainers) && oldObject.spec.initContainers.exists(o, o.image == c.image)))) &&
+      (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c,
+      c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' &&
+      has(oldObject.spec.ephemeralContainers) && oldObject.spec.ephemeralContainers.exists(o, o.image == c.image)))) &&
+      (request.operation == 'UPDATE' || !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.image) ||
+      v.image.reference.matches('@sha256:[0-9a-f]{64}$')))
+    message: 'ring-image-guard: every image, also one that is mounted as a volume, must be given by its digest, as in
+      name:tag@sha256:...'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-image-guard-binding
+spec:
+  policyName: ring-image-guard
+  validationActions:
+  - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: In
+        values:
+        - ring0-identity
+        - ring1-store-ot
+        - ring2-inventory
+        - ring3-pii
+        - ring4-edge

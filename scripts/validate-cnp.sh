@@ -180,6 +180,9 @@ SECRET_GUARD_EXPRS = [
 CAPABILITY_GUARD_EXPRS = [
     "object.metadata.namespace == 'ring0-identity' || (object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, n == 'NET_BIND_SERVICE'))) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, n == 'NET_BIND_SERVICE')))) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop && (!has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, n == 'NET_BIND_SERVICE')))))",
 ]
+IMAGE_GUARD_EXPRS = [
+    "object.spec.containers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' && oldObject.spec.containers.exists(o, o.image == c.image))) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' && has(oldObject.spec.initContainers) && oldObject.spec.initContainers.exists(o, o.image == c.image)))) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' && has(oldObject.spec.ephemeralContainers) && oldObject.spec.ephemeralContainers.exists(o, o.image == c.image)))) && (request.operation == 'UPDATE' || !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.image) || v.image.reference.matches('@sha256:[0-9a-f]{64}$')))",
+]
 
 def vap_rule(operations, resources):
     return {"apiGroups": [""], "apiVersions": ["v1"], "operations": operations, "resources": resources}
@@ -190,6 +193,7 @@ EXPECTED_VAPS = {
     "ring-secret-guard": ([vap_rule(["CREATE", "UPDATE"], ["secrets"])], SECRET_GUARD_EXPRS),
     "ring-capability-guard": ([vap_rule(["CREATE"], ["pods"]), vap_rule(["UPDATE"], ["pods/ephemeralcontainers"])],
                               CAPABILITY_GUARD_EXPRS),
+    "ring-image-guard": ([vap_rule(["CREATE", "UPDATE"], ["pods", "pods/ephemeralcontainers"])], IMAGE_GUARD_EXPRS),
 }
 # What every binding covers: the ring namespaces, by the label that the API server sets itself.
 GUARDED_NAMESPACES = {"namespaceSelector": {"matchExpressions": [

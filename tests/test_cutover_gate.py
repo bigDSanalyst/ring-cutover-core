@@ -12,8 +12,8 @@ RINGS = ["r0-identity", "r1-store-ot", "r2-inventory", "r3-pii", "r4-edge"]
 NAMESPACES = ["ring" + ring[1:] for ring in RINGS]
 LEVELS = {ring: "baseline" if ring == "r0-identity" else "restricted" for ring in RINGS}
 ENFORCE = "pod-security.kubernetes.io/enforce"
-POD_GUARD, SECRET_GUARD, CAPABILITY_GUARD = GUARDS = (
-    "ring-label-integrity-guard", "ring-secret-guard", "ring-capability-guard")
+POD_GUARD, SECRET_GUARD, CAPABILITY_GUARD, IMAGE_GUARD = GUARDS = (
+    "ring-label-integrity-guard", "ring-secret-guard", "ring-capability-guard", "ring-image-guard")
 
 _spec = importlib.util.spec_from_file_location("cutover_gate", GATE)
 gate = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(gate)
@@ -1623,6 +1623,7 @@ def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
     ("(?i)", ""), ("(CAP_)?", ""), ("[^A-Za-z_]", "[^A-Za-z_ ]"),
     ("!= 'kubernetes.io/service-account-token'", "!= 'kubernetes.io/token'"), ("request.operation == 'UPDATE' &&", ""),
     ("'ALL' in", "true ||"), ("n == 'NET_BIND_SERVICE'", "n != 'SYS_ADMIN'"),
+    ("[0-9a-f]{64}$", ""), ("o.image == c.image", "true"), ("!has(v.image)", "true"),
 ])
 def test_mutant_vap_weakened_rule_blocked(tmp_path, old, new):
     r = _mutant(tmp_path, "admission-ring-guard.yaml", old, new)
