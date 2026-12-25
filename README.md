@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.4.0)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.5.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -75,7 +75,15 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
 - **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
 
+## Upgrade from v12.4.0
+
+1. Use Cilium 1.20.5 or a later 1.20. In 1.20.2 to 1.20.4, a running pod can lose all its rules for good if a Cilium agent restarts while any policy in the cluster changes ([cilium#49091](https://github.com/cilium/cilium/pull/49091)). Neither Cilium nor the scripts of v12.4.0 report that. Cilium 1.21 refuses the rules of this bundle (see "Honest Limits"). After the update, check which version the agents run, because `helm upgrade --reuse-values` keeps the old one: `kubectl -n kube-system get ds cilium -o jsonpath='{.spec.template.spec.containers[0].image}'`
+2. `kubectl apply -f manifests/admission-ring-guard.yaml`. Until this is done, `epoch-flip.sh` refuses to run, because the cluster differs from the manifests.
+3. `bash scripts/epoch-flip.sh check`. If it names pods without rules, `kubectl -n kube-system rollout restart ds/cilium` gives them back; with Cilium 1.20.2 to 1.20.4, only while no policy changes. It also refuses rules from a Kubernetes `ClusterNetworkPolicy`, which Cilium applies if `k8sClusterNetworkPolicy.enabled` is set: they can overrule those of the rings, and v12.4.0 did not look for them.
+
 ## Upgrade from v12.3.0
+
+Do these steps first, then those from v12.4.0.
 
 1. In R1-R4, every pod now needs the settings below, or Kubernetes refuses it the next time it is created. It also refuses some types of volumes there, such as `nfs`. Change the workloads first. The next section shows how to find running pods that lack something; a `CronJob` or a workload scaled to zero has no pod to find.
 
@@ -137,7 +145,11 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 ## Honest Limits
 
 - The guard, the Pod Security levels and the network policies cover the five ring namespaces, not the rest of the cluster. A privileged pod in another namespace can read the files of all pods on its node, also those of the rings.
-- The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
+- Whoever may change or delete the guard, the network policies or the Pod Security labels of the ring namespaces can switch that protection off. Nothing here limits these rights. The next flip refuses to run then, and `epoch-flip.sh check` shows it at any time, but nothing here reports it by itself.
+- Cilium enforces the network policies. The drift check asks its agents which pods are restricted, but only when it runs, and it cannot tell whether an agent applies each rule correctly.
+- The rules between the rings need Cilium 1.20 for now. Cilium calls the mutual authentication that they demand beta and incomplete, has deprecated it in 1.20 ([documentation](https://github.com/cilium/cilium/blob/v1.20.6/Documentation/network/servicemesh/mutual-authentication/mutual-authentication.rst)) and removes it in 1.21 ([cilium#50299](https://github.com/cilium/cilium/pull/50299)). The preview 1.21.0-pre.5 refuses to create or change such rules. Those already in the cluster still decide who may talk to whom, but nobody has to prove their identity any more. The flip refuses to run there.
+- Only the approvals are signed with a post-quantum algorithm. An ordinary API server has classical certificates, and whether connections to it use a post-quantum key exchange depends on the versions on both sides. Mutual authentication does not encrypt the traffic between the rings; the bundle neither turns encryption on nor checks it.
+- The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. They run the compiled model and so trust Lean's compiler, too; the six kernels check only the proofs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
 - R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
 - R1-R4 are on `restricted`. It still allows the capability `NET_BIND_SERVICE` and, from Kubernetes 1.35 on, containers that run as root if their pod has a user namespace of its own (`hostUsers: false`).
 - `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`.
@@ -152,7 +164,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 ```bash
 # Is this the SHA384SUMS that was published with the release? (Use gh 2.93.0 or later: older versions leak your GitHub
 # token, CVE-2026-48501.)
-gh release verify-asset v12.4.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+gh release verify-asset v12.5.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 # Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```
