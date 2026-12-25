@@ -100,10 +100,12 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 
 `tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation` and `check_decision.py` (see below), and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart.
 
+In these tests, `cel-python` stands in for the API server. `tests/test_apiserver.py` asks real ones, Kubernetes 1.34.11 and 1.38.0: every run sends each of them 2400 random writes to pods and `Secrets`, in every way that they offer, and the guard has to let through exactly those that the model admits.
+
 ```bash
-export PATH="$(bash formal/install_lean.sh)/bin:$PATH"
+export PATH="$(bash formal/install_lean.sh)/bin:$(bash tests/install_apiservers.sh):$PATH"
 bash formal/verify_lean.sh          # --full also re-checks all of Lean's Init
-pip install pyyaml pytest cel-python==0.5.0 'cryptography>=48' && pytest tests/test_formal.py
+pip install pyyaml pytest cel-python==0.5.0 'cryptography>=48' && pytest tests/test_formal.py tests/test_apiserver.py
 ```
 
 `notebooks/ring_cutover_formal.ipynb` runs all of this in Colab.
@@ -220,7 +222,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 - Cilium does not go by the labels of the pod itself, but by a copy of them in its `CiliumIdentity`. Whoever may change that copy can move a pod to the live epoch without touching the pod, and neither the guard nor the drift check notices. Every Cilium agent has this right, so control of any node is enough.
 - The rules between the rings need Cilium 1.20 for now. Cilium calls the mutual authentication that they demand beta and incomplete, has deprecated it in 1.20 ([documentation](https://github.com/cilium/cilium/blob/v1.20.6/Documentation/network/servicemesh/mutual-authentication/mutual-authentication.rst)) and removes it in 1.21 ([cilium#50299](https://github.com/cilium/cilium/pull/50299)). The preview 1.21.0-pre.5 refuses to create or change such rules. Those already in the cluster still decide who may talk to whom, but nobody has to prove their identity any more. The flip refuses to run there.
 - Only the approvals are signed with a post-quantum algorithm. An ordinary API server has classical certificates, and whether connections to it use a post-quantum key exchange depends on the versions on both sides. Mutual authentication does not encrypt the traffic between the rings; the bundle neither turns encryption on nor checks it.
-- The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. They run the compiled model and so trust Lean's compiler, too; the six kernels check only the proofs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
+- The Lean proofs are about the model. The tests show that model and code agree on the inputs tried, not on all inputs. They run the compiled model and so trust Lean's compiler, too; the six kernels check only the proofs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
 - The proof of a decision covers the step from the facts to the decision, not the facts. `check_decision.py` reads YAML and JSON with the same libraries as the gate, so a fault in one of them can mislead both.
 - R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
 - R1-R4 are on `restricted`. It still allows the capability `NET_BIND_SERVICE` and, from Kubernetes 1.35 on, containers that run as root if their pod has a user namespace of its own (`hostUsers: false`).

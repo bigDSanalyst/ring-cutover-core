@@ -5,7 +5,7 @@ because a hand-written oracle only checks the model against its author.
 
 Needs the evaluator (`cd formal && lake build`), cel-python, cryptography, liboqs and yq. Most tests only
 pretend to check signatures, and real ML-DSA-87 is covered by test_cutover_gate.py. cel-python stands in
-for the API server, and a real one is covered by scripts/live-kind-test.sh.
+for the API server. test_apiserver.py and scripts/live-kind-test.sh cover real ones.
 """
 import base64
 import contextlib
@@ -200,7 +200,7 @@ def pod_fields(pod):
     """What the model gets to know about a pod. Absent is written as "-"; no label or name in a list here has that value."""
     spec, labels = pod["spec"], pod["metadata"].get("labels", {})
     volumes = spec.get("volumes", [])
-    projected = [kind for v in volumes for source in v.get("projected", {}).get("sources", []) for kind in source or [""]]
+    projected = [kind for v in volumes for source in v.get("projected", {}).get("sources") or [] for kind in source or [""]]
 
     def row(container):
         context = container.get("securityContext", {})

@@ -62,7 +62,7 @@ jobs:
       - name: Install yq, kubectl & liboqs
         uses: ./.github/actions/tools
 
-      - name: Install pinned Lean, bubblewrap & Python deps
+      - name: Install pinned Lean & API servers, bubblewrap & Python deps
         run: |
           set -euo pipefail
           sudo apt-get install -y -qq bubblewrap >/dev/null
@@ -71,6 +71,7 @@ jobs:
           sudo sysctl -qe kernel.apparmor_restrict_unprivileged_userns=0
           pip install -q "cel-python==0.5.0" "cryptography>=48"
           echo "$(bash formal/install_lean.sh)/bin" >> "$GITHUB_PATH"
+          bash tests/install_apiservers.sh >> "$GITHUB_PATH"
 
       # Pull requests check our theorems and all they depend on; main re-checks all of Lean's Init too.
       - name: Build & re-check the Lean model with every bundled kernel
@@ -78,6 +79,9 @@ jobs:
 
       - name: Compare the model with the manifests, CEL, gate and flip script
         run: pytest -v tests/test_formal.py
+
+      - name: Compare the model with real API servers, on random writes
+        run: pytest -v tests/test_apiserver.py
 
   live-kind-cilium-canary:
     name: Live kind + Cilium, Kubernetes ${{ matrix.version }} (CRD dry-run, Admission, Datapath/DNS Canary & Epoch Flip)
