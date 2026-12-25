@@ -30,12 +30,12 @@ from test_formal import (
 
 # The oldest version in the live test, with a feature that newer ones have switched on, and the newest there is.
 SERVERS = {"v1.34.11": ["--feature-gates=ImageVolume=true"], "v1.38.0": []}
-PODS, SECRETS = 1000, 200
-# Ways to write to a pod. The first one twice, because most policies look at it.
-WAYS = ("pods", "pods", "pods/status", "pods/resize", "pods/ephemeralcontainers", "pods/binding", "bindings")
+PODS, SECRETS = 2000, 200
+# Ways to write to a pod. Most policies look at the first two, so they come more often.
+WAYS = (*("pods", "pods/ephemeralcontainers") * 2, "pods/status", "pods/resize", "pods/binding", "bindings")
 ACCOUNT, TOKEN_TYPE = "kubernetes.io/service-account.name", "kubernetes.io/service-account-token"
 # None: absent.
-LABELS = {"ring": (None, "", "rogue", *RING_OF_NS.values()), "epoch": (None, "", "t-plus-2", *EPOCHS * 3),
+LABELS = {"ring": (None, None, "", "rogue", *RING_OF_NS.values()), "epoch": (None, None, "", "t-plus-2", *EPOCHS * 3),
           "other": (None, "x")}
 # With the fields that Kubernetes requires. It drops a source that it does not know, or whose feature is off.
 SOURCES = {"secret": {"name": "s"}, "configMap": {"name": "c"}, "downwardAPI": {}, "futureKind": {},
@@ -110,6 +110,8 @@ def api(request, tmp_path):
 
 
 # ---------- Random objects and writes ----------
+# The weights: in every run, each rule of the guard has about ten writes or more that break this rule and no other. If they
+# were few, a fault in the rule could go unnoticed.
 
 def random_namespace(rng):
     """R4 more often than the others: only its pods have an epoch."""
@@ -118,7 +120,7 @@ def random_namespace(rng):
 
 def relabel(rng, obj):
     """One label that may be another one, new or gone afterwards."""
-    name = rng.choice(("ring", "epoch", "epoch", "other"))
+    name = rng.choice(("ring", *["epoch"] * 3, "other"))
     labels, value = obj["metadata"].setdefault("labels", {}), rng.choice(LABELS[name])
     if value is None:
         labels.pop(name, None)
@@ -137,32 +139,33 @@ def change_container(rng, container):
         lambda: container.update(image=rng.choice((*PINNED, *NOT_PINNED))),
         lambda: [port.update(hostPort=rng.choice((0, port["containerPort"]))) for port in container.get("ports", [])],
         lambda: context.update(privileged=rng.choice((True, False))),
-        lambda: context["capabilities"].update(add=rng.choices(caps, k=rng.randint(0, 2))),
+        lambda: context["capabilities"].update(add=rng.choices(caps, k=rng.randint(1, 2))),
         lambda: context["capabilities"].update(drop=rng.choice(DROPS))))()
 
 
 def random_volume(rng):
+    sources = [{source: SOURCES[source]} for source in rng.sample(list(SOURCES), rng.choice((0, 1, 1, 2)))]
     kind, value = rng.choice((
         ("emptyDir", {}), ("hostPath", {"path": "/"}), ("image", {"reference": rng.choice((*PINNED, *NOT_PINNED))}),
-        ("projected", {"sources": [{source: SOURCES[source]} for source in rng.sample(list(SOURCES), rng.randint(0, 2))]})))
+        *[("projected", {"sources": sources})] * 3))
     return {"name": f"v{rng.randrange(10**9)}", kind: value}
 
 
 def random_pod(rng, ns):
     """One that the guard admits, with up to three random settings. Few have more than one, so that no fault hides another."""
+    main, init = rng.randint(1, 2), rng.randint(0, 2)
     containers = [fine_container(f"c{i}") | {"ports": [{"containerPort": 8000 + i}], "resources": {"requests": {"cpu": "10m"}}}
-                  for i in range(rng.randint(1, 4))]
-    main = rng.randint(1, len(containers))
+                  for i in range(main + init)]
     spec = {"automountServiceAccountToken": False, "containers": containers[:main], "initContainers": containers[main:],
             "volumes": []}
     labels = {"ring": RING_OF_NS[ns]} | ({"epoch": rng.choice(EPOCHS)} if ns == "ring4-edge" else {})
     pod = {"metadata": {"namespace": ns, "labels": labels}, "spec": spec}
     for _ in range(rng.choice((0, 0, 1, 1, 1, 1, 2, 3))):
         rng.choice((
-            lambda: relabel(rng, pod),
+            *[lambda: relabel(rng, pod)] * 2,
             lambda: spec.update(automountServiceAccountToken=rng.choice((None, True, False))),
             lambda: spec.update({rng.choice(("hostNetwork", "hostPID", "hostIPC")): rng.choice((True, False))}),
-            lambda: spec["volumes"].append(random_volume(rng)),
+            *[lambda: spec["volumes"].append(random_volume(rng))] * 3,
             *[lambda: change_container(rng, rng.choice(containers))] * 4))()
     return pod
 

@@ -100,7 +100,7 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 
 `tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation` and `check_decision.py` (see below), and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart.
 
-In these tests, `cel-python` stands in for the API server. `tests/test_apiserver.py` asks real ones, Kubernetes 1.34.11 and 1.38.0: every run sends each of them 2400 random writes to pods and `Secrets`, in every way that they offer, and the guard has to let through exactly those that the model admits.
+In these tests, `cel-python` stands in for the API server. `tests/test_apiserver.py` asks real ones, Kubernetes 1.34.11 and 1.38.0: every run sends each of them 4400 random writes to pods and `Secrets`, in every way that they offer, and the guard has to let through exactly those that the model admits.
 
 ```bash
 export PATH="$(bash formal/install_lean.sh)/bin:$(bash tests/install_apiservers.sh):$PATH"
