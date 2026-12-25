@@ -95,17 +95,17 @@ def evalSecret : List String -> Option String
     some s!"{admitsSecret (<- parseRing ring) ((parseLabel oldAccount).map secret) (secret account)}"
   | _ => none
 
-/-- The first 16 fields of `STEP`: environment, stored sequence number and record. -/
+/-- The first 17 fields of `STEP`: environment, stored sequence number and record. -/
 def parseAttempt : List String -> Option (Prod Env (Prod Nat Record))
-  | [lastSeq, minQuorum, maxTtl, now, expires, ringKnown, target, seq, manifestHashOk, scriptsHashOk,
+  | [lastSeq, minQuorum, maxTtl, now, schemaVersion, expires, ringKnown, target, seq, manifestHashOk, scriptsHashOk,
      manR0, manR2, degraded, trusted, checks, sigs] => do
     let env : Env := {
       now := (<- now.toInt?), minQuorum := (<- minQuorum.toInt?),
       maxTtlMinutes := (<- maxTtl.toInt?), trusted := (<- parseTrusted trusted) }
     let record : Record := {
-      ringKnown := (<- parseBool ringKnown), target := parseEpoch target, seq := (<- seq.toInt?),
-      expires := (<- expires.toInt?), manifestHashOk := (<- parseBool manifestHashOk),
-      scriptsHashOk := (<- parseBool scriptsHashOk),
+      schemaVersion := (<- schemaVersion.toInt?), ringKnown := (<- parseBool ringKnown),
+      target := parseEpoch target, seq := (<- seq.toInt?), expires := (<- expires.toInt?),
+      manifestHashOk := (<- parseBool manifestHashOk), scriptsHashOk := (<- parseBool scriptsHashOk),
       manifests := { r0 := (<- parseEpoch manR0), r2 := (<- parseEpoch manR2) },
       degraded := (<- degraded.toNat?), checks := (<- parseChecks checks),
       sigs := (<- parseSigs sigs) }
@@ -117,8 +117,8 @@ def evalAccepts (fields : List String) : Option String := do
   some s!"{accepts env lastSeq record}"
 
 def evalStep (fields : List String) : Option String := do
-  let (env, lastSeq, record) <- parseAttempt (fields.take 16)
-  let [liveR0, liveR2, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 16
+  let (env, lastSeq, record) <- parseAttempt (fields.take 17)
+  let [liveR0, liveR2, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 17
     | none
   let [preflight, barrier, readBack, noPostDrift] <- parseBits conditions | none
   let [patchR2, patchR0, undoR0, undoR2] <- patches.toList.mapM parsePatch | none

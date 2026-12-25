@@ -1,4 +1,4 @@
-import base64, os, copy, hashlib, importlib.util, json, shutil, subprocess, sys
+import base64, os, copy, hashlib, importlib.util, json, re, shutil, subprocess, sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -34,6 +34,7 @@ def future_utc(m=10):
 
 def base_record(man_dir: Path):
     return {
+        "schemaVersion": 1,
         "ring": "R2-inventory",
         "target_epoch": "t-plus-1",
         "cutover_seq": 1,
@@ -89,6 +90,11 @@ def test_degraded_inner_ring_blocked(world):
 def test_degraded_r3_blocked(world):
     rec = base_record(world[1]); rec["ring"] = "R3-pii"; rec["degraded_or_look"] = ["x"]
     blocked(world, rec, "degraded_or_look")
+
+def test_missing_schema_version_blocked(world):
+    """Every record that was made for v12.4 or earlier."""
+    rec = base_record(world[1]); del rec["schemaVersion"]
+    blocked(world, rec, r"schemaVersion must be 1 \(got None\)")
 
 def test_missing_ring_blocked(world):
     rec = base_record(world[1]); del rec["ring"]
@@ -185,6 +191,7 @@ def _check(**fields):
                         "artifact_sha384": "0" * 96, **fields}]}
 
 @pytest.mark.parametrize("edit, reason", [
+    *[({"schemaVersion": other}, "schemaVersion must be 1") for other in (None, 0, 2, True, 1.0, "1")],
     ({"ring": " "}, "missing 'ring'"),
     ({"cutover_seq": True}, "positive integer"),
     ({"expires_at": " "}, "expires_at is required"),
@@ -309,7 +316,7 @@ def test_wrong_scripts_hash_blocked(world, value):
     blocked(world, {**base_record(world[1]), "scripts_sha384": value}, "scripts_sha384 mismatch")
 
 def test_missing_scripts_hash_blocked(world):
-    """Every record that was made for v12.3."""
+    """v12.3 did not have this field yet."""
     rec = base_record(world[1]); del rec["scripts_sha384"]
     blocked(world, rec, "scripts_sha384 mismatch: signed=None")
 
@@ -381,6 +388,22 @@ def _sign_scripts(tmp, rec, changes):
 def test_valid_signed_verifies(signed):
     world, rec = signed
     assert run(world, rec) == ("t-plus-1", 1)
+
+@needs_oqs
+def test_record_in_readme_is_complete(world):
+    """With real hashes, a new time and real signatures, the gate accepts it."""
+    tmp, man = world
+    section = (REPO / "README.md").read_text().split("## The Signed Record\n")[1]
+    rec, command = yaml.safe_load(re.search(r"```yaml\n(.*?)```", section, re.S)[1]), re.search(r"```bash\n(.*?)```", section, re.S)[1]
+    [check], [signature], scripts = rec["checks"], rec["quorum_signatures"], gate.scripts_sha384(SCRIPTS)
+    assert rec["scripts_sha384"].keys() == scripts.keys()
+    (tmp / "artifacts" / check["artifact_file"]).write_text("x")
+    check["artifact_sha384"] = sha384_text("x")
+    rec |= {"expires_at": future_utc(), "scripts_sha384": scripts,
+            "manifests_sha384": subprocess.check_output(["bash", "-c", command], cwd=man.parent, text=True).split()[0]}
+    _sign_all(tmp, rec)
+    assert signature.keys() == rec["quorum_signatures"][0].keys()
+    assert run(world, rec) == (rec["target_epoch"], rec["cutover_seq"])
 
 @needs_oqs
 def test_signed_init_state_creates_file(signed):

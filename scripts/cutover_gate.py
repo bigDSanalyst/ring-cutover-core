@@ -31,6 +31,7 @@ RING_ALIASES = {}
 for _r in KNOWN_RINGS:
     RING_ALIASES[_r.lower()] = _r
     RING_ALIASES["ring" + _r[1:].lower()] = _r
+SCHEMA_VERSION = 1  # of the signed record; a change to its fields, or to what they mean, needs a new number
 LEGAL_EPOCHS = {"t", "t-plus-1"}
 ALLOWED_TAGS = {"[run]", "[manual]"}
 APPROVER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -246,6 +247,10 @@ def verify_attestation(
     record = _load_yaml_strict(_read_regular_nofollow(record_path).decode("utf-8"))
     if not isinstance(record, dict):
         raise ValueError("Attestation YAML must be a mapping.")
+
+    version = record.get("schemaVersion")
+    if type(version) is not int or version != SCHEMA_VERSION:  # to Python, true and 1.0 are equal to 1
+        raise ValueError(f"schemaVersion must be {SCHEMA_VERSION} (got {version!r})")
 
     ring = record.get("ring")
     if not isinstance(ring, str) or not ring.strip():

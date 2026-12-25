@@ -33,6 +33,7 @@ structure Env where
   trusted : List (Prod String String)
 
 structure Record where
+  schemaVersion : Int
   ringKnown : Bool
   target : Option Epoch
   seq : Int
@@ -55,13 +56,19 @@ def sigsOk (env : Env) (sigs : List Sig) : Bool :=
   decide (sigs.map Sig.approver).Nodup && decide (sigs.map Sig.key).Nodup
 
 def accepts (env : Env) (lastSeq : Nat) (r : Record) : Bool :=
-  decide (2 <= env.minQuorum) && decide (1 <= env.maxTtlMinutes) &&
+  r.schemaVersion == 1 && decide (2 <= env.minQuorum) && decide (1 <= env.maxTtlMinutes) &&
   decide (env.maxTtlMinutes <= 60) && r.ringKnown &&
   decide (1 <= r.seq) && decide ((lastSeq : Int) < r.seq) &&
   decide (env.now <= r.expires) && decide (r.expires - env.now <= env.maxTtlMinutes * 60000000) &&
   r.manifestHashOk && r.scriptsHashOk && r.degraded == 0 && evidenceOk r.checks &&
   sigsOk env r.sigs && decide (env.minQuorum <= r.sigs.length) &&
   r.target == some r.manifests.r0 && r.target == some r.manifests.r2
+
+/-- A record in another format is refused, whatever its other fields say. -/
+theorem accepts_schema (env : Env) (lastSeq : Nat) (r : Record)
+    (h : accepts env lastSeq r = true) : r.schemaVersion = 1 := by
+  simp only [accepts, Bool.and_eq_true, beq_iff_eq] at h
+  grind
 
 /-- Two-person rule: at least two signatures, each valid and pinned, by distinct
 approvers with distinct keys. -/
@@ -320,8 +327,8 @@ def sampleEnv : Env :=
     trusted := [("alice", "ka"), ("bob", "kb")] }
 
 def sampleRecord : Record :=
-  { ringKnown := true, target := some .tPlus1, seq := 1, expires := 600000000, manifestHashOk := true,
-    scriptsHashOk := true, manifests := { r0 := .tPlus1, r2 := .tPlus1 }, degraded := 0,
+  { schemaVersion := 1, ringKnown := true, target := some .tPlus1, seq := 1, expires := 600000000,
+    manifestHashOk := true, scriptsHashOk := true, manifests := { r0 := .tPlus1, r2 := .tPlus1 }, degraded := 0,
     checks := [{ id := "c", passed := true, run := true, artifactOk := true }],
     sigs := [{ approver := "alice", key := "ka", valid := true },
              { approver := "bob", key := "kb", valid := true }] }

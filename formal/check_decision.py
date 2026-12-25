@@ -127,6 +127,7 @@ def facts(a) -> str:
         trusted=list(json.loads(a.trusted_keys.read_bytes()).items()),
     ) + define(
         "record", "Record",
+        schemaVersion=record["schemaVersion"],
         ringKnown=record["ring"].strip().lower() in RINGS,
         target=Lean(f"some {EPOCHS[record['target_epoch']]}" if record["target_epoch"] in EPOCHS else "none"),
         seq=record["cutover_seq"],

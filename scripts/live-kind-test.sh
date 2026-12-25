@@ -562,6 +562,7 @@ spec = importlib.util.spec_from_file_location("cutover_gate", "scripts/cutover_g
 gate = importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
 
 rec = {
+    "schemaVersion": 1,
     "ring": "R2-inventory",
     "target_epoch": "t",
     "cutover_seq": 1,

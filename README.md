@@ -36,6 +36,42 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
     | `7` | `27` | both on the new epoch, but the drift check after the flip failed: stderr says what no longer matches or could not be read |
     | killed by signal `N` | `148 + N` | **indeterminate** |
 
+## The Signed Record
+
+The gate reads a YAML file like this one:
+
+```yaml
+schemaVersion: 1                    # the format shown here; the gate refuses every other one
+ring: R2-inventory                  # one of the five rings; a flip always concerns R0 and R2
+target_epoch: t-plus-1              # the epoch in the manifests
+cutover_seq: 5                      # higher than any before
+expires_at: "2026-12-25T10:15:00Z"  # in quotes, at most 15 minutes from now
+manifests_sha384: <96 hex digits>   # see below
+scripts_sha384:                     # as in SHA384SUMS
+  cutover_gate.py: <96 hex digits>
+  epoch-flip.sh: <96 hex digits>
+  validate-cnp.sh: <96 hex digits>
+degraded_or_look: []                # known problems; with any, the gate refuses
+checks:                             # at least one with the tag "[run]"
+- id: dry-run
+  tag: "[run]"                      # or "[manual]", without the two artifact fields
+  status: PASS
+  artifact_file: dry-run.txt        # in --artifacts-dir
+  artifact_sha384: <96 hex digits>
+quorum_signatures:                  # at least two approvers
+- approver: alice                   # public key: alice.mldsa87.pub in --pubkeys-dir
+  alg: ML-DSA-87
+  sig_b64: <base64>
+```
+
+The approvers sign everything except `quorum_signatures`, as compact JSON with sorted keys, in ASCII (see `canonical_payload_bytes` in `cutover_gate.py`). This prints `manifests_sha384`:
+
+```bash
+for f in manifests/*.yaml; do printf '%s\0' "${f##*/}"; cat "$f"; printf '\0'; done | sha384sum
+```
+
+If a later version changes a field or its meaning, it also changes `schemaVersion`. So no gate reads a record in another way than its approvers meant it.
+
 ## Formal Model (`formal/`)
 
 A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-flip.sh`, using only Lean's `Init` library. Main results:
@@ -97,6 +133,7 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 1. Use Cilium 1.20.5 or a later 1.20. In 1.20.2 to 1.20.4, a running pod can lose all its rules for good if a Cilium agent restarts while any policy in the cluster changes ([cilium#49091](https://github.com/cilium/cilium/pull/49091)). Neither Cilium nor the scripts of v12.4.0 report that. Cilium 1.21 refuses the rules of this bundle (see "Honest Limits"). After the update, check which version the agents run, because `helm upgrade --reuse-values` keeps the old one: `kubectl -n kube-system get ds cilium -o jsonpath='{.spec.template.spec.containers[0].image}'`
 2. `kubectl apply -f manifests/admission-ring-guard.yaml`. Until this is done, `epoch-flip.sh` refuses to run, because the cluster differs from the manifests.
 3. `bash scripts/epoch-flip.sh check`. If it names pods without rules, `kubectl -n kube-system rollout restart ds/cilium` gives them back; with Cilium 1.20.2 to 1.20.4, only while no policy changes. It also refuses rules from a Kubernetes `ClusterNetworkPolicy`, which Cilium applies if `k8sClusterNetworkPolicy.enabled` is set: they can overrule those of the rings, and v12.4.0 did not look for them.
+4. Add `schemaVersion: 1` to every new record (see "The Signed Record"). The gate refuses records without it.
 
 ## Upgrade from v12.3.0
 

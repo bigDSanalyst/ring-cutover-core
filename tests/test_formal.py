@@ -357,7 +357,7 @@ def clean_case():
         "trusted": {"alice": "ka", "bob": "kb", "carol": "kc"},
         "pubkeys": {"alice": "ka", "bob": "kb", "carol": "kc"},
         "record": {
-            "ring": "R2-inventory", "target_epoch": "t-plus-1", "cutover_seq": 5, "ttl": 600 * SECOND,
+            "schemaVersion": 1, "ring": "R2-inventory", "target_epoch": "t-plus-1", "cutover_seq": 5, "ttl": 600 * SECOND,
             "manifests_ok": True, "scripts_ok": True, "degraded_or_look": [],
             "checks": [{"id": "c0", "tag": "[run]", "status": "PASS", "artifact_ok": True}],
             "sigs": [("alice", True), ("bob", True)],
@@ -380,6 +380,7 @@ def single_changes():
         ("min_quorum",): (-1, 0, 1, 2, 3),
         ("max_ttl",): (-1, 0, 1, 9, 10, 59, 60, 61),
         ("manifests",): EPOCH_PAIRS,
+        ("record", "schemaVersion"): (-1, 0, 2, 2**70),
         ("record", "ring"): ("r4-edge", "ring3-pii", "R9-rogue"),
         ("record", "target_epoch"): (*EPOCHS, "t-plus-2"),
         ("record", "cutover_seq"): (-1, 0, 1, 3, 4, 5, 6, 2**70),
@@ -417,7 +418,8 @@ def gate_accepts(site, case):
     (site / "state.json").write_text(json.dumps({"last_seq": case["last_seq"]}))
     good = hashlib.sha384(ARTIFACT).hexdigest()
     (site / "record.yaml").write_text(yaml.safe_dump({
-        "ring": rec["ring"], "target_epoch": rec["target_epoch"], "cutover_seq": rec["cutover_seq"],
+        "schemaVersion": rec["schemaVersion"], "ring": rec["ring"], "target_epoch": rec["target_epoch"],
+        "cutover_seq": rec["cutover_seq"],
         "expires_at": (NOW + timedelta(microseconds=rec["ttl"])).isoformat(),
         "manifests_sha384": gate.manifests_sha384(man) if rec["manifests_ok"] else "0" * 96,
         "scripts_sha384": gate.scripts_sha384(scripts) | ({} if rec["scripts_ok"] else {"epoch-flip.sh": "0" * 96}),
@@ -442,14 +444,14 @@ def verify(site, case):
 
 
 def model_fields(case):
-    """The same case in the evaluator's line format (first 16 fields of STEP)."""
+    """The same case in the evaluator's line format (first 17 fields of STEP)."""
     rec = case["record"]
 
     def rows(items):
         return ",".join(items) or "-"
 
     return [
-        case["last_seq"], case["min_quorum"], case["max_ttl"], 0, rec["ttl"],
+        case["last_seq"], case["min_quorum"], case["max_ttl"], 0, rec["schemaVersion"], rec["ttl"],
         bits(rec["ring"] != "R9-rogue"), rec["target_epoch"], rec["cutover_seq"], bits(rec["manifests_ok"]),
         bits(rec["scripts_ok"]), *case["manifests"], len(rec["degraded_or_look"]),
         rows(f"{w}:{k}" for w, k in case["trusted"].items()),
