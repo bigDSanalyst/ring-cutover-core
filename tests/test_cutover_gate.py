@@ -1043,8 +1043,8 @@ with open(sp) as fh:
 def out(o):
     sys.stdout.write(json.dumps(o)); sys.exit(0)
 def items(table, ns):
-    return {"items": [{"metadata": {"name": k.split("/")[1]}, "spec": v}
-                      for k, v in st[table].items() if k.split("/")[0] == ns]}
+    return {"items": [{"apiVersion": "v", "kind": "k", "metadata": {"name": k.split("/")[1]}, "spec": v, "status": {},
+                       **st.get("more", {}).get(k, {})} for k, v in st[table].items() if k.split("/")[0] == ns]}
 ns = a[a.index("-n") + 1] if "-n" in a else None
 if st["rev"] >= st["rev0"] + 2:  # both policies are flipped
     st.update(st.get("late", {}))
@@ -1234,7 +1234,16 @@ def test_flip_extra_peer_in_live_policy_blocked(tmp_path):
     peers.append({"matchLabels": {"k8s:io.kubernetes.pod.namespace": "ring4-edge", "ring": "r4-edge", "epoch": "t-plus-1"}})
     r, after = _run_flip(tmp_path, st)
     assert r.returncode == 4
-    assert "spec drifted" in r.stderr
+    assert "live CNP ring2-inventory/r2-allow-r4-edge drifted" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+def test_flip_rules_beside_the_spec_blocked(tmp_path):
+    """Cilium also enforces the rules in `specs`."""
+    key = "ring3-pii/r3-allow-inventory-enrichment"
+    st = _fake_cluster(); st["more"] = {key: {"specs": [{"endpointSelector": {}, "ingress": [{"fromEntities": ["all"]}]}]}}
+    r, after = _run_flip(tmp_path, st)
+    assert r.returncode == 4
+    assert f"live CNP {key} drifted" in r.stderr
     assert _live_epochs(after) == ["t", "t"]
 
 def test_flip_ccnp_present_blocked(tmp_path):
@@ -1291,6 +1300,7 @@ WEAKER_POLICY = {
     "scope": _set("matchConstraints", "resourceRules", 0, "scope", "Cluster"),
     "exceptions": _set("matchConstraints", "excludeResourceRules", [{"operations": ["*"]}]),
     "selector": _set("matchConstraints", "objectSelector", {"matchLabels": {"x": "y"}}),
+    "unknown-field": _set("fromALaterVersion", True),
 }
 WEAKER_BINDING = {
     "audit-only": _set("validationActions", ["Audit"]),
@@ -1300,6 +1310,7 @@ WEAKER_BINDING = {
                           [{"key": "ring", "operator": "In", "values": RINGS}]),
     "exceptions": _set("matchResources", "excludeResourceRules", [{"operations": ["*"]}]),
     "selector": _set("matchResources", "objectSelector", {"matchLabels": {"x": "y"}}),
+    "unknown-field": _set("fromALaterVersion", True),
 }
 weaker_guards = pytest.mark.parametrize("name, change", [
     pytest.param(guard + suffix, change, id=f"{guard}{suffix}-{what}") for guard in GUARDS

@@ -74,7 +74,9 @@ live_cnps = {}
 for ns in RING_NS:
     raw = subprocess.check_output(["kubectl", "-n", ns, "get", "ciliumnetworkpolicies.cilium.io", "-o", "json"], text=True)
     for item in (json.loads(raw).get("items") or []):
-        live_cnps[(ns, item["metadata"]["name"])] = item["spec"]
+        # All there is but these four: Cilium also enforces the rules in a second field, `specs`.
+        live_cnps[(ns, item["metadata"]["name"])] = {
+            k: v for k, v in item.items() if k not in ("apiVersion", "kind", "metadata", "status")}
 
 if set(live_cnps.keys()) != set(disk_cnps.keys()):
     extra = sorted(set(live_cnps.keys()) - set(disk_cnps.keys()))
@@ -83,8 +85,8 @@ if set(live_cnps.keys()) != set(disk_cnps.keys()):
     sys.exit(4)
 
 for key, disk_spec in disk_cnps.items():
-    if live_cnps[key] != disk_spec:
-        print(f"ERROR: live CNP {key[0]}/{key[1]} spec drifted from signed manifests!", file=sys.stderr)
+    if live_cnps[key] != {"spec": disk_spec}:
+        print(f"ERROR: live CNP {key[0]}/{key[1]} drifted from signed manifests!", file=sys.stderr)
         sys.exit(4)
 
 # Live default-deny NetworkPolicy, Namespace label and admission guard checks
@@ -97,9 +99,6 @@ def kget(*args):
         return json.loads(subprocess.check_output(["kubectl", *args, "-o", "json"], text=True))
     except subprocess.CalledProcessError:
         drift(f"kubectl {' '.join(args)} failed")
-
-def norm(s):
-    return " ".join((s or "").split())
 
 disk_np, disk_ns, disk_vaps, disk_vapbs = set(), {}, {}, {}
 for p in sorted(mdir.glob("*.yaml")):
@@ -136,23 +135,19 @@ for ns in RING_NS:
     if got != disk_ns.get(ns):
         drift(f"live Namespace {ns} labels drifted: got {got}, expected {disk_ns.get(ns)}")
 
+# What Kubernetes itself adds. Everything else must be as signed, also a field that nobody here knows yet.
+DEFAULTS = {"matchPolicy": "Equivalent", "namespaceSelector": {}, "objectSelector": {}}
+
 for name, disk in disk_vaps.items():
-    live = kget("get", "validatingadmissionpolicy", name).get("spec") or {}
-    mc = live.get("matchConstraints") or {}
-    want_exprs = [norm(v.get("expression")) for v in disk["validations"]]
-    got_exprs = [norm(v.get("expression")) for v in (live.get("validations") or [])]
-    want_rules = [{**r, "scope": "*"} for r in disk["matchConstraints"]["resourceRules"]]  # "*" is what Kubernetes adds
-    if (live.get("failurePolicy") != "Fail" or live.get("matchConditions") or live.get("paramKind")
-            or got_exprs != want_exprs or mc.get("resourceRules") != want_rules
-            or mc.get("excludeResourceRules") or mc.get("namespaceSelector") or mc.get("objectSelector")):
+    match = disk["matchConstraints"]
+    rules = [{**rule, "scope": "*"} for rule in match["resourceRules"]]
+    if kget("get", "validatingadmissionpolicy", name).get("spec") != {
+            **disk, "matchConstraints": {**DEFAULTS, **match, "resourceRules": rules}}:
         drift(f"live ValidatingAdmissionPolicy {name} drifted from signed manifests")
 
 for name, disk in disk_vapbs.items():
-    live = kget("get", "validatingadmissionpolicybinding", name).get("spec") or {}
-    mr = live.get("matchResources") or {}
-    if (live.get("policyName") != disk["policyName"] or live.get("validationActions") != ["Deny"]
-            or live.get("paramRef") or mr.get("resourceRules") or mr.get("excludeResourceRules") or mr.get("objectSelector")
-            or mr.get("namespaceSelector") != disk["matchResources"]["namespaceSelector"]):
+    if kget("get", "validatingadmissionpolicybinding", name).get("spec") != {
+            **disk, "matchResources": {**DEFAULTS, **disk["matchResources"]}}:
         drift(f"live ValidatingAdmissionPolicyBinding {name} drifted from signed manifests")
 
 # All of this can be right and the rules still not be in force: in audit mode, Cilium only logs; pods that are older than

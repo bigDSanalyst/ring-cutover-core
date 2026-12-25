@@ -570,6 +570,15 @@ expect_refused "pods without rules in both directions: ['ring2-inventory/r2-svc'
 audit_mode Disabled
 echo "  OK: epoch-flip.sh refused to run while a ring pod was in audit mode."
 
+# Nor while a policy has rules that nobody has signed in a field that the manifests do not use.
+extra_rules() {
+  kubectl -n ring3-pii patch ciliumnetworkpolicies.cilium.io r3-allow-inventory-enrichment --type=json -p "$1"
+}
+extra_rules '[{"op": "add", "path": "/specs", "value": [{"endpointSelector": {}, "ingress": [{"fromEntities": ["all"]}]}]}]'
+expect_refused "live CNP ring3-pii/r3-allow-inventory-enrichment drifted" bash scripts/epoch-flip.sh t manifests
+extra_rules '[{"op": "remove", "path": "/specs"}]'
+echo "  OK: epoch-flip.sh refused to run with more rules in the field specs."
+
 # Rollback first: the r0 patch reaches the API server, but kubectl reports failure (as when the reply is lost).
 mkdir "$GATE_TMP/lossy"
 cat > "$GATE_TMP/lossy/kubectl" <<EOF
