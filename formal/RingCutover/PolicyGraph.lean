@@ -55,13 +55,17 @@ structure Container where
   hostPort : Bool
   addedCaps : List String
   droppedCaps : List String
+  image : String
 
+/-- `projected` lists the sources of its projected volumes by kind. Kubernetes allows each source one kind.
+`imageVolumes` lists the images that it mounts as volumes. -/
 structure Pod where
   ring : Ring
   ringLabel : Option String
   epochLabel : Option String
   automountToken : Option Bool
-  projectedToken : Bool
+  projected : List String
+  imageVolumes : List String
   hostNetwork : Bool
   hostPID : Bool
   hostIPC : Bool
@@ -73,6 +77,8 @@ structure Pod where
 def Pod.allContainers (p : Pod) : List Container :=
   p.containers ++ p.initContainers ++ p.ephemeralContainers
 
+def Pod.images (p : Pod) : List String := p.allContainers.map Container.image ++ p.imageVolumes
+
 def admitRing (p : Pod) : Bool := p.ringLabel == some p.ring.label
 
 def admitEpoch (p : Pod) : Bool :=
@@ -80,9 +86,14 @@ def admitEpoch (p : Pod) : Bool :=
     p.epochLabel == some Epoch.t.label || p.epochLabel == some Epoch.tPlus1.label
   else p.epochLabel == none
 
-/-- R0 talks to the API server, so only its pods may hold a service account token. -/
+/-- The sources of a projected volume that show existing data. For the others, Kubernetes issues the pod something new:
+a token or a certificate. -/
+def harmlessSources : List String := ["secret", "configMap", "downwardAPI", "clusterTrustBundle"]
+
+/-- R0 talks to the API server, so only its pods may hold a service account token. The guard names the harmless sources,
+not the others, so it also refuses any kind that a later Kubernetes adds. -/
 def admitToken (p : Pod) : Bool :=
-  p.ring = .r0 || p.automountToken == some false && !p.projectedToken
+  p.ring = .r0 || p.automountToken == some false && p.projected.all harmlessSources.contains
 
 def admitHost (p : Pod) : Bool :=
   !p.hostNetwork && !p.hostPID && !p.hostIPC && !p.hostPath &&
@@ -112,7 +123,8 @@ theorem admits_iff (p : Pod) :
       p.ringLabel = some p.ring.label /\
       (if p.ring = .r4 then Exists fun e : Epoch => p.epochLabel = some e.label
        else p.epochLabel = none) /\
-      (p.ring = .r0 \/ p.automountToken = some false /\ p.projectedToken = false) /\
+      (p.ring = .r0 \/ p.automountToken = some false /\
+        forall kind, List.Mem kind p.projected -> List.Mem kind harmlessSources) /\
       (p.hostNetwork = false /\ p.hostPID = false /\ p.hostIPC = false /\ p.hostPath = false) /\
       (forall c, List.Mem c p.allContainers -> c.privileged = false /\ c.hostPort = false /\
         forall name, List.Mem name c.addedCaps -> admitCap name = true) := by
@@ -131,12 +143,16 @@ theorem admits_iff (p : Pod) :
     exact Iff.intro
       (fun h => And.intro (by simp [h.1.1]) fun c hc => And.intro (h.1.2 c hc) (h.2 c hc))
       (fun h => And.intro (And.intro (by simp [h.1]) fun c hc => (h.2 c hc).1) fun c hc => (h.2 c hc).2)
-  rw [epochs, <- containers]
+  have projected : p.projected.all harmlessSources.contains = true <->
+      forall kind, List.Mem kind p.projected -> List.Mem kind harmlessSources := by
+    simp only [List.all_eq_true, List.contains_iff_mem]
+    exact Iff.rfl
+  rw [epochs, <- containers, <- projected]
   by_cases h4 : p.ring = .r4 <;> simp [admits, admitRing, admitEpoch, admitToken, h4, and_assoc]
 
 /-- How an R0 pod gets its token, mounted by Kubernetes or projected explicitly, never matters. -/
-theorem r0_token_exempt (p : Pod) (h : p.ring = .r0) (automount : Option Bool) (projected : Bool) :
-    admits { p with automountToken := automount, projectedToken := projected } = admits p := by
+theorem r0_token_exempt (p : Pod) (h : p.ring = .r0) (automount : Option Bool) (projected : List String) :
+    admits { p with automountToken := automount, projected } = admits p := by
   simp [admits, admitRing, admitEpoch, admitToken, admitHost, admitPortsAndCaps, Pod.allContainers, h]
 
 /-- No admitted pod gets a blocked capability, however its name is spelled. `upper` is the container
@@ -197,16 +213,19 @@ theorem no_new_token_secret (ring : Ring) (hr : Not (ring = .r0)) (writes : List
     clear ih hs
     cases w <;> grind [Write.apply, admitsSecret, cases Secret]
 
-/-- Outside R0, Kubernetes gives no admitted pod a service account token: it mounts none, projects none,
-and keeps none in a Secret of the pod's namespace, if there was none to begin with. -/
+/-- Outside R0, Kubernetes gives no admitted pod a service account token or a certificate: it mounts none, projects none,
+and keeps no token in a Secret of the pod's namespace, if there was none to begin with. -/
 theorem no_token_outside_r0 (p : Pod) (h : admits p = true) (hr : Not (p.ring = .r0))
     (writes : List Write) (start : List Secret)
     (h0 : forall s, List.Mem s start -> Not (s.type = tokenType)) :
-    p.automountToken = some false /\ p.projectedToken = false /\
+    p.automountToken = some false /\
+    Not (List.Mem "serviceAccountToken" p.projected) /\ Not (List.Mem "podCertificate" p.projected) /\
     forall s, List.Mem s (writes.foldl (Write.apply p.ring) start) -> Not (s.type = tokenType) := by
   have ht := ((admits_iff p).mp h).2.2.1.resolve_left hr
-  exact And.intro ht.1 (And.intro ht.2 fun s hs ht =>
-    h0 s (no_new_token_secret p.ring hr writes start s hs ht) ht)
+  have absent (kind : String) (hk : harmlessSources.contains kind = false) : Not (List.Mem kind p.projected) :=
+    fun hp => Bool.false_ne_true (hk.symm.trans (List.contains_iff_mem.mpr (ht.2 kind hp)))
+  exact And.intro ht.1 (And.intro (absent _ (by decide)) (And.intro (absent _ (by decide)) fun s hs ht =>
+    h0 s (no_new_token_secret p.ring hr writes start s hs ht) ht))
 
 /-! ## Admission: `ring-capability-guard` -/
 
@@ -235,6 +254,90 @@ theorem only_net_bind_outside_r0 (p : Pod) (h : admits p = true) (hc : admitsCap
   have hnet := hu "NET_BIND_SERVICE" (.tail _ (.head _))
   simp only [Container.gets, hp] at hg
   grind
+
+/-! ## Admission: `ring-image-guard` -/
+
+def isHexDigit (c : Char) : Bool := c.isDigit || decide ('a' <= c) && decide (c <= 'f')
+
+/-- The digest at the end of a reference to an image: 64 digits after `@sha256:`. -/
+def digest (image : String) : Option (List Char) :=
+  let start := image.toList.length - 64
+  let hex := image.toList.drop start
+  if "@sha256:".toList.isSuffixOf (image.toList.take start) && hex.all isHexDigit then some hex else none
+
+def pinned (image : String) : Bool := (digest image).isSome
+
+/-- `old` is the pod before an update; a new pod has none. An update may keep the images of the pod. It cannot change
+a volume, so the guard looks at volumes only in a new pod. -/
+def admitsImages (old : Option Pod) (new : Pod) : Bool :=
+  [Pod.containers, Pod.initContainers, Pod.ephemeralContainers].all (fun group => (group new).all fun c =>
+    pinned c.image || old.any fun p => (group p).any fun before => before.image == c.image) &&
+  (old.isSome || new.imageVolumes.all pinned)
+
+/-- The pod after an update, which has no effect if the guard refuses it. -/
+def Pod.update (p new : Pod) : Pod :=
+  if admitsImages (some p) new then { new with imageVolumes := p.imageVolumes } else p
+
+/-- Updates bring only pinned images into a pod. Any others were there from the start. -/
+theorem only_pinned_images_are_new (updates : List Pod) (p : Pod) (image : String)
+    (h : List.Mem image (updates.foldl Pod.update p).images) :
+    pinned image = true \/ List.Mem image p.images := by
+  induction updates generalizing p with
+  | nil => exact .inr h
+  | cons new _ ih =>
+    have h : pinned image = true \/ Membership.mem (p.update new).images image := ih _ h
+    show pinned image = true \/ Membership.mem p.images image
+    simp only [Pod.update, admitsImages, List.all_cons, List.all_nil, List.all_eq_true, Bool.and_eq_true] at h
+    split at h <;> simp only [Pod.images, Pod.allContainers, List.mem_append, List.mem_map] at * <;> grind
+
+/-- What a node gets for an image. The registry may answer anything, but if the reference names a digest, the node
+takes only content that has it. -/
+def pull {Content : Type} (sha256 : Content -> List Char) (registry : String -> Option Content) (image : String) :
+    Option Content :=
+  (registry image).filter fun content => (digest image).all (. == sha256 content)
+
+/-- Whatever a registry serves: each image that a node pulls for a pod created under the guard has the digest that the
+pod names, also after any updates. -/
+theorem pulled_image_has_named_digest {Content : Type} (sha256 : Content -> List Char)
+    (registry : String -> Option Content) (p : Pod) (h : admitsImages none p = true) (updates : List Pod)
+    (image : String) (hi : List.Mem image (updates.foldl Pod.update p).images) (content : Content)
+    (hc : pull sha256 registry image = some content) : digest image = some (sha256 content) := by
+  have hi : pinned image = true \/ Membership.mem p.images image := only_pinned_images_are_new updates p image hi
+  have hp : pinned image = true := by grind [Pod.images, Pod.allContainers, admitsImages]
+  cases hd : digest image <;> simp_all [pinned, pull]
+
+/-! ## Admission: `ring-relabel-guard` -/
+
+/-- A pod as the network policies see it. -/
+structure Endpoint where
+  ring : Ring
+  ringLabel : Option String
+  epochLabel : Option String
+
+/-- What a write brings along for the labels `ring` and `epoch`. An update, also through a subresource of the pod,
+replaces them. A `Binding` overwrites those that it has itself. -/
+inductive Relabel where
+  | update (ring epoch : Option String)
+  | bind (ring epoch : Option String)
+
+def admitsRelabel (pod : Endpoint) : Relabel -> Bool
+  | .update ring epoch => ring == pod.ringLabel && epoch == pod.epochLabel
+  | .bind ring epoch => ring.isNone && epoch.isNone
+
+/-- The pod after a write, which has no effect if the guard refuses it. -/
+def Endpoint.relabel (pod : Endpoint) (write : Relabel) : Endpoint :=
+  if admitsRelabel pod write then
+    match write with
+    | .update ring epoch => { pod with ringLabel := ring, epochLabel := epoch }
+    | .bind ring epoch => { pod with ringLabel := ring <|> pod.ringLabel, epochLabel := epoch <|> pod.epochLabel }
+  else pod
+
+/-- A pod keeps both labels for life. -/
+theorem labels_are_fixed (writes : List Relabel) (pod : Endpoint) : writes.foldl Endpoint.relabel pod = pod := by
+  have h (write : Relabel) : pod.relabel write = pod := by
+    simp only [Endpoint.relabel]
+    split <;> cases write <;> simp_all [admitsRelabel]
+  induction writes <;> simp_all
 
 /-! ## Inter-ring flows: default-deny plus the CiliumNetworkPolicy allow rules -/
 
@@ -271,11 +374,6 @@ structure Live where
 def Live.at (l : Live) (dst : Ring) : Epoch := if dst = .r2 then l.r2 else l.r0
 
 def Live.coherent (l : Live) : Prop := l.r0 = l.r2
-
-structure Endpoint where
-  ring : Ring
-  ringLabel : Option String
-  epochLabel : Option String
 
 def Endpoint.is (e : Endpoint) (r : Ring) : Bool := e.ring = r && e.ringLabel == some r.label
 
@@ -359,11 +457,12 @@ theorem r4_single_epoch (l : Live) (hl : l.coherent) (src dst : Endpoint) (port 
     rw [hep, <- hl]
     simp
 
-/-- A completed flip cuts off every R4 pod that had access before it. -/
+/-- A completed flip cuts off every R4 pod that had access before it, whatever anyone writes to its labels. -/
 theorem flip_revokes_old_epoch (l l' : Live) (hl : l.coherent) (hl' : l'.coherent)
     (hne : Not (l.r0 = l'.r0)) (src dst dst' : Endpoint) (port port' : Nat) (authed authed' : Bool)
-    (hs : src.ring = .r4) (h : flow l src dst port authed = true) :
-    flow l' src dst' port' authed' = false := by
+    (hs : src.ring = .r4) (h : flow l src dst port authed = true) (writes : List Relabel) :
+    flow l' (writes.foldl Endpoint.relabel src) dst' port' authed' = false := by
+  rw [labels_are_fixed]
   cases h' : flow l' src dst' port' authed' with
   | false => rfl
   | true =>

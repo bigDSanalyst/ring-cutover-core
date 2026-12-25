@@ -1,24 +1,23 @@
 #!/usr/bin/env bash
-# Full-cluster live-vs-disk drift check + atomic full-/spec JSON-patch epoch flip + confirmed rollback on
-# patch or barrier failure + per-node cilium-dbg barrier + the same drift check once more.
+# Full-cluster live-vs-disk drift check, also of what the Cilium agents enforce + atomic full-/spec JSON-patch epoch flip +
+# confirmed rollback on patch or barrier failure + per-node cilium-dbg barrier + the same drift check once more.
+# With `check` instead of an epoch, it only runs the drift check, for the epoch that is live. That changes nothing.
 # Exit codes (cutover_gate.py adds 20):
 #   0    flipped, all agents converged, everything else still as signed
 #   1-5  epochs unchanged: preflight failed, or the flip was rolled back and the old specs read back
 #   6    rollback not confirmed: r0 and r2 may be on different epochs
 #   7    flipped, but the drift check afterwards failed: stderr says what no longer matches or could not be read
 set -euo pipefail
-NEW_EPOCH="${1:?usage: epoch-flip.sh <t|t-plus-1> [manifests_dir]}"
+NEW_EPOCH="${1:?usage: epoch-flip.sh <t|t-plus-1|check> [manifests_dir]}"
 MANIFESTS_DIR="${2:-manifests}"
 case "$NEW_EPOCH" in
   t)        OLD_EPOCH="t-plus-1" ;;
   t-plus-1) OLD_EPOCH="t" ;;
+  check)    ;;
   *) echo "ERROR: illegal epoch: $NEW_EPOCH" >&2; exit 2 ;;
 esac
-
-READY=$(kubectl -n ring4-edge get pods -l "ring=r4-edge,epoch=$NEW_EPOCH" \
-        -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}{end}' \
-        | grep -cx "True" || true)
-[ "$READY" -ge 1 ] || { echo "ERROR: no Ready R4 pods with epoch=$NEW_EPOCH" >&2; exit 3; }
+# Always the full name: with cnp or ccnp, kubectl may pick another resource that someone has given the same name.
+CNP=ciliumnetworkpolicies.cilium.io
 
 # Compare everything live with the signed manifests, both R4-edge policies being on epoch $1.
 # With $2 and $3, also write the patches to epoch $2 and back into directory $3.
@@ -53,7 +52,7 @@ RING_NS = ["ring0-identity", "ring1-store-ot", "ring2-inventory", "ring3-pii", "
 R4_POLS = {("ring0-identity", "r0-allow-r4-edge"), ("ring2-inventory", "r2-allow-r4-edge")}
 
 # Reject any CiliumClusterwideNetworkPolicy
-ccnp_raw = subprocess.check_output(["kubectl", "get", "ccnp", "-o", "json"], text=True)
+ccnp_raw = subprocess.check_output(["kubectl", "get", "ciliumclusterwidenetworkpolicies.cilium.io", "-o", "json"], text=True)
 ccnps = json.loads(ccnp_raw).get("items") or []
 if ccnps:
     names = [c.get("metadata", {}).get("name") for c in ccnps]
@@ -73,9 +72,11 @@ for p in sorted(mdir.glob("*.yaml")):
 
 live_cnps = {}
 for ns in RING_NS:
-    raw = subprocess.check_output(["kubectl", "-n", ns, "get", "cnp", "-o", "json"], text=True)
+    raw = subprocess.check_output(["kubectl", "-n", ns, "get", "ciliumnetworkpolicies.cilium.io", "-o", "json"], text=True)
     for item in (json.loads(raw).get("items") or []):
-        live_cnps[(ns, item["metadata"]["name"])] = item["spec"]
+        # All there is but these four: Cilium also enforces the rules in a second field, `specs`.
+        live_cnps[(ns, item["metadata"]["name"])] = {
+            k: v for k, v in item.items() if k not in ("apiVersion", "kind", "metadata", "status")}
 
 if set(live_cnps.keys()) != set(disk_cnps.keys()):
     extra = sorted(set(live_cnps.keys()) - set(disk_cnps.keys()))
@@ -84,8 +85,8 @@ if set(live_cnps.keys()) != set(disk_cnps.keys()):
     sys.exit(4)
 
 for key, disk_spec in disk_cnps.items():
-    if live_cnps[key] != disk_spec:
-        print(f"ERROR: live CNP {key[0]}/{key[1]} spec drifted from signed manifests!", file=sys.stderr)
+    if live_cnps[key] != {"spec": disk_spec}:
+        print(f"ERROR: live CNP {key[0]}/{key[1]} drifted from signed manifests!", file=sys.stderr)
         sys.exit(4)
 
 # Live default-deny NetworkPolicy, Namespace label and admission guard checks
@@ -98,9 +99,6 @@ def kget(*args):
         return json.loads(subprocess.check_output(["kubectl", *args, "-o", "json"], text=True))
     except subprocess.CalledProcessError:
         drift(f"kubectl {' '.join(args)} failed")
-
-def norm(s):
-    return " ".join((s or "").split())
 
 disk_np, disk_ns, disk_vaps, disk_vapbs = set(), {}, {}, {}
 for p in sorted(mdir.glob("*.yaml")):
@@ -131,30 +129,65 @@ if live_np != disk_np:
 
 for ns in RING_NS:
     labels = (kget("get", "ns", ns).get("metadata") or {}).get("labels") or {}
-    # Kubernetes and other tools add labels of their own. Only these decide what is enforced: `ring` binds the guard,
-    # and an old enforce-version would weaken the Pod Security level.
+    # Kubernetes and other tools add labels of their own, so compare only `ring` and those of Pod Security: also
+    # enforce-version, because an old one would weaken the level.
     got = {k: v for k, v in labels.items() if k == "ring" or k.startswith("pod-security.kubernetes.io/")}
     if got != disk_ns.get(ns):
         drift(f"live Namespace {ns} labels drifted: got {got}, expected {disk_ns.get(ns)}")
 
+# What Kubernetes itself adds. Everything else must be as signed, also a field that nobody here knows yet.
+DEFAULTS = {"matchPolicy": "Equivalent", "namespaceSelector": {}, "objectSelector": {}}
+
 for name, disk in disk_vaps.items():
-    live = kget("get", "validatingadmissionpolicy", name).get("spec") or {}
-    mc = live.get("matchConstraints") or {}
-    want_exprs = [norm(v.get("expression")) for v in disk["validations"]]
-    got_exprs = [norm(v.get("expression")) for v in (live.get("validations") or [])]
-    want_rules = [{**r, "scope": "*"} for r in disk["matchConstraints"]["resourceRules"]]  # "*" is what Kubernetes adds
-    if (live.get("failurePolicy") != "Fail" or live.get("matchConditions") or live.get("paramKind")
-            or got_exprs != want_exprs or mc.get("resourceRules") != want_rules
-            or mc.get("excludeResourceRules") or mc.get("namespaceSelector") or mc.get("objectSelector")):
+    match = disk["matchConstraints"]
+    rules = [{**rule, "scope": "*"} for rule in match["resourceRules"]]
+    if kget("get", "validatingadmissionpolicy", name).get("spec") != {
+            **disk, "matchConstraints": {**DEFAULTS, **match, "resourceRules": rules}}:
         drift(f"live ValidatingAdmissionPolicy {name} drifted from signed manifests")
 
 for name, disk in disk_vapbs.items():
-    live = kget("get", "validatingadmissionpolicybinding", name).get("spec") or {}
-    mr = live.get("matchResources") or {}
-    if (live.get("policyName") != disk["policyName"] or live.get("validationActions") != ["Deny"]
-            or live.get("paramRef") or mr.get("resourceRules") or mr.get("excludeResourceRules") or mr.get("objectSelector")
-            or mr.get("namespaceSelector") != disk["matchResources"]["namespaceSelector"]):
+    if kget("get", "validatingadmissionpolicybinding", name).get("spec") != {
+            **disk, "matchResources": {**DEFAULTS, **disk["matchResources"]}}:
         drift(f"live ValidatingAdmissionPolicyBinding {name} drifted from signed manifests")
+
+# All of this can be right and the rules still not be in force: in audit mode, Cilium only logs; pods that are older than
+# Cilium have no rules; 1.20.2 to 1.20.4 can lose those of a pod for good if an agent restarts while any policy changes
+# (cilium/cilium#49091); and 1.21 no longer authenticates anyone. Rules from elsewhere can overrule them, too: from a
+# ClusterNetworkPolicy of Kubernetes, or from a file on the node. Only the agents know, so ask them.
+def ask(agent, *cmd):
+    return subprocess.run(["kubectl", "-n", "kube-system", "exec", agent, "-c", "cilium-agent", "--", "cilium-dbg", *cmd],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+
+for _ in range(7):  # an agent that has just started needs a few seconds
+    pods, no_spire, others = {}, [], set()
+    for ns in RING_NS:
+        for pod in kget("-n", ns, "get", "pods")["items"]:
+            if pod["status"]["phase"] not in ("Succeeded", "Failed") and pod["status"].get("podIP"):
+                pods[pod["status"]["podIP"]] = f"{ns}/{pod['metadata']['name']}"
+    for agent in (a["metadata"]["name"] for a in kget("-n", "kube-system", "get", "pods", "-l", "k8s-app=cilium")["items"]):
+        if ask(agent, "status", "-o", "jsonpath={.auth-certificate-provider.state}").strip() != "Ok":
+            no_spire.append(agent)
+        for line in ask(agent, "endpoint", "list", "-o", "jsonpath={range [*]}{.status.policy.realized.policy-enabled}"
+                        " {.status.networking.addressing[*]['ipv4', 'ipv6']}{'\\n'}{end}").splitlines():
+            enforced, *addresses = line.split() or [None]
+            if enforced == "both":
+                for address in addresses:
+                    pods.pop(address, None)
+        try:
+            rules = json.loads(json.loads(ask(agent, "policy", "get", "-o", "json"))["policy"])
+        except ValueError:
+            others.add(f"unknown, no answer from {agent}")
+            continue
+        for rule in rules:
+            labels = {label["key"]: label["value"] for label in rule.get("Labels") or []}
+            if labels.get("io.cilium.k8s.policy.derived-from") not in ("CiliumNetworkPolicy", "NetworkPolicy"):
+                others.add(str(labels))
+    if not pods and not no_spire and not others:
+        break
+    subprocess.run(["sleep", "5"])
+else:
+    drift(f"Cilium does not enforce the rules as signed: pods without rules in both directions: {sorted(pods.values())}, "
+          f"agents without a connection to SPIRE: {no_spire}, rules from elsewhere: {sorted(others)}")
 
 if len(sys.argv) == 3:
     sys.exit()
@@ -178,6 +211,19 @@ for ns, name in sorted(R4_POLS):
 PY
 }
 
+if [ "$NEW_EPOCH" = check ]; then
+  live=$(kubectl -n ring2-inventory get $CNP r2-allow-r4-edge -o jsonpath='{.spec.ingress[0].fromEndpoints[0].matchLabels.epoch}')
+  case "$live" in t|t-plus-1) ;; *) echo "ERROR: R2 admits R4 pods with epoch='$live'" >&2; exit 4 ;; esac
+  drift_check "$live"
+  echo "OK: the cluster is as in $MANIFESTS_DIR, on epoch=$live, and Cilium enforces the rules of every ring pod."
+  exit 0
+fi
+
+READY=$(kubectl -n ring4-edge get pods -l "ring=r4-edge,epoch=$NEW_EPOCH" \
+        -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}{end}' \
+        | grep -cx "True" || true)
+[ "$READY" -ge 1 ] || { echo "ERROR: no Ready R4 pods with epoch=$NEW_EPOCH" >&2; exit 3; }
+
 PATCH_TMP=$(mktemp -d)
 trap 'rm -rf "$PATCH_TMP"' EXIT
 drift_check "$OLD_EPOCH" "$NEW_EPOCH" "$PATCH_TMP"
@@ -196,7 +242,7 @@ done
 
 apply_patch_file() {
   local ns="$1" name="$2" pfile="$3"
-  kubectl -n "$ns" patch cnp "$name" --type=json --patch-file "$pfile"
+  kubectl -n "$ns" patch $CNP "$name" --type=json --patch-file "$pfile"
 }
 
 # Restore one policy. A failed kubectl patch may still have been applied (the reply was lost), so its
@@ -204,7 +250,7 @@ apply_patch_file() {
 undo() {
   local ns="$1" name="$2"
   apply_patch_file "$ns" "$name" "$PATCH_TMP/$name.rev.json" || true
-  kubectl -n "$ns" get cnp "$name" -o json | python3 -I -c '
+  kubectl -n "$ns" get $CNP "$name" -o json | python3 -I -c '
 import json, sys
 old_spec = json.load(open(sys.argv[1]))[0]["value"]
 sys.exit(json.load(sys.stdin)["spec"] != old_spec)' "$PATCH_TMP/$name.fwd.json"

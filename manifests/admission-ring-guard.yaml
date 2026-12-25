@@ -1,3 +1,5 @@
+# The bindings find the ring namespaces by the label that Kubernetes itself keeps equal to their name. If they used another
+# one, taking it off a namespace would switch the guard off there.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -31,12 +33,16 @@ spec:
       object.metadata.labels))'
     message: 'ring-label-integrity-guard: ring4-edge pods require epoch in [''t'',
       ''t-plus-1'']; epoch label forbidden outside ring4-edge'
+  # The harmless sources of a projected volume, not the forbidden ones (serviceAccountToken, podCertificate): this way, the
+  # guard also refuses any kind that a later Kubernetes adds.
   - expression: object.metadata.namespace == 'ring0-identity' || (has(object.spec.automountServiceAccountToken)
       && object.spec.automountServiceAccountToken == false && (!has(object.spec.volumes)
       || object.spec.volumes.all(v, !has(v.projected) || !has(v.projected.sources)
-      || type(v.projected.sources) != list || v.projected.sources.all(s, !has(s.serviceAccountToken)))))
+      || type(v.projected.sources) != list || v.projected.sources.all(s, has(s.secret)
+      || has(s.configMap) || has(s.downwardAPI) || has(s.clusterTrustBundle)))))
     message: 'ring-label-integrity-guard: pods outside ring0-identity must explicitly
-      set automountServiceAccountToken: false and must not mount a projected serviceAccountToken'
+      set automountServiceAccountToken: false and may project only secret, configMap,
+      downwardAPI and clusterTrustBundle, not serviceAccountToken or podCertificate'
   - expression: '!(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID)
       && object.spec.hostPID) && !(has(object.spec.hostIPC) && object.spec.hostIPC)
       && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath)))
@@ -74,14 +80,14 @@ spec:
   matchResources:
     namespaceSelector:
       matchExpressions:
-      - key: ring
+      - key: kubernetes.io/metadata.name
         operator: In
         values:
-        - r0-identity
-        - r1-store-ot
-        - r2-inventory
-        - r3-pii
-        - r4-edge
+        - ring0-identity
+        - ring1-store-ot
+        - ring2-inventory
+        - ring3-pii
+        - ring4-edge
 ---
 # Any pod can mount a Secret of its namespace, and Kubernetes puts a token that never expires into a new one of this type.
 # Nobody can change the type later. An old one can still be updated while it keeps its service account: Kubernetes notes
@@ -122,14 +128,14 @@ spec:
   matchResources:
     namespaceSelector:
       matchExpressions:
-      - key: ring
+      - key: kubernetes.io/metadata.name
         operator: In
         values:
-        - r0-identity
-        - r1-store-ot
-        - r2-inventory
-        - r3-pii
-        - r4-edge
+        - ring0-identity
+        - ring1-store-ot
+        - ring2-inventory
+        - ring3-pii
+        - ring4-edge
 ---
 # Kubernetes never lets an update change the capabilities of a pod. It can only add a debug container. This policy does
 # not look at other updates, because Kubernetes needs them to finish the Jobs that are already running.
@@ -184,11 +190,121 @@ spec:
   matchResources:
     namespaceSelector:
       matchExpressions:
-      - key: ring
+      - key: kubernetes.io/metadata.name
         operator: In
         values:
-        - r0-identity
-        - r1-store-ot
-        - r2-inventory
-        - r3-pii
-        - r4-edge
+        - ring0-identity
+        - ring1-store-ot
+        - ring2-inventory
+        - ring3-pii
+        - ring4-edge
+---
+# A registry can serve another image under the same tag at any time, but not under the same digest. An update may keep the
+# images that the pod already has. Otherwise, Kubernetes could not finish the Jobs that are already running.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-image-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - pods
+      - pods/ephemeralcontainers
+  validations:
+  - expression: >-
+      object.spec.containers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' &&
+      oldObject.spec.containers.exists(o, o.image == c.image))) && (!has(object.spec.initContainers) ||
+      object.spec.initContainers.all(c, c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' &&
+      has(oldObject.spec.initContainers) && oldObject.spec.initContainers.exists(o, o.image == c.image)))) &&
+      (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c,
+      c.image.matches('@sha256:[0-9a-f]{64}$') || (request.operation == 'UPDATE' &&
+      has(oldObject.spec.ephemeralContainers) && oldObject.spec.ephemeralContainers.exists(o, o.image == c.image)))) &&
+      (request.operation == 'UPDATE' || !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.image) ||
+      v.image.reference.matches('@sha256:[0-9a-f]{64}$')))
+    message: 'ring-image-guard: every image, also one that is mounted as a volume, must be given by its digest, as in
+      name:tag@sha256:...'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-image-guard-binding
+spec:
+  policyName: ring-image-guard
+  validationActions:
+  - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: In
+        values:
+        - ring0-identity
+        - ring1-store-ot
+        - ring2-inventory
+        - ring3-pii
+        - ring4-edge
+---
+# A pod keeps its ring and its epoch for life. Otherwise, one that a flip has cut off could be moved to the live epoch. The
+# labels can also change through pods/status and, in newer versions of Kubernetes, a Binding. No label can have the value '/'.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-relabel-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - UPDATE
+      resources:
+      - pods
+      - pods/*
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      resources:
+      - pods/binding
+      - bindings
+  validations:
+  - expression: >-
+      ['ring', 'epoch'].all(l, request.operation == 'CREATE' ? !has(object.metadata.labels) ||
+      !(l in object.metadata.labels) : (has(object.metadata.labels) && l in object.metadata.labels ?
+      object.metadata.labels[l] : '/') == (has(oldObject.metadata.labels) && l in oldObject.metadata.labels ?
+      oldObject.metadata.labels[l] : '/'))
+    message: 'ring-relabel-guard: a pod keeps its labels ring and epoch for life'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-relabel-guard-binding
+spec:
+  policyName: ring-relabel-guard
+  validationActions:
+  - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: In
+        values:
+        - ring0-identity
+        - ring1-store-ot
+        - ring2-inventory
+        - ring3-pii
+        - ring4-edge

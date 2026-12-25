@@ -64,27 +64,35 @@ def showEdge (e : Edge) : String :=
 
 def showEdges (es : List Edge) : String := ",".intercalate (es.map showEdge)
 
-/-- `privileged:hostPort:added:dropped`, with the names of the capabilities joined by `+`. -/
-def parseContainers (s : String) : Option (List Container) := do
-  let caps (s : String) : List String := if s == "-" then [] else s.splitOn "+"
-  (<- parseRows 4 s).mapM fun
-    | [privileged, hostPort, added, dropped] => do
-      some { privileged := (<- parseBool privileged), hostPort := (<- parseBool hostPort),
-             addedCaps := caps added, droppedCaps := caps dropped }
-    | _ => none
+/-- Names joined by `+`. -/
+def parseNames (s : String) : List String := if s == "-" then [] else s.splitOn "+"
 
-def evalAdmit : List String -> Option String
-  | [ring, ringLabel, epochLabel, token, flags, containers, initContainers, ephemeralContainers] => do
-    let [projectedToken, hostNetwork, hostPID, hostIPC, hostPath] <- parseBits flags | none
+/-- `privileged:hostPort:added:dropped:image`. The capabilities are names, and the image can contain colons. -/
+def parseContainers (s : String) : Option (List Container) :=
+  if s == "-" then some []
+  else (s.splitOn ",").mapM fun row => do
+    let privileged :: hostPort :: added :: dropped :: image := row.splitOn ":" | none
+    some { privileged := (<- parseBool privileged), hostPort := (<- parseBool hostPort),
+           addedCaps := parseNames added, droppedCaps := parseNames dropped, image := ":".intercalate image }
+
+def parsePod : List String -> Option Pod
+  | [ring, ringLabel, epochLabel, token, projected, imageVolumes, flags, containers, initContainers,
+     ephemeralContainers] => do
+    let [hostNetwork, hostPID, hostIPC, hostPath] <- parseBits flags | none
     let automountToken <- if token == "-" then some none else (parseBool token).map some
-    let pod : Pod := {
+    some {
       ring := (<- parseRing ring), ringLabel := parseLabel ringLabel,
-      epochLabel := parseLabel epochLabel, automountToken, projectedToken,
-      hostNetwork, hostPID, hostIPC, hostPath, containers := (<- parseContainers containers),
-      initContainers := (<- parseContainers initContainers),
+      epochLabel := parseLabel epochLabel, automountToken, projected := parseNames projected,
+      imageVolumes := parseNames imageVolumes, hostNetwork, hostPID, hostIPC, hostPath,
+      containers := (<- parseContainers containers), initContainers := (<- parseContainers initContainers),
       ephemeralContainers := (<- parseContainers ephemeralContainers) }
-    some s!"{admits pod} {admitsCaps pod}"
   | _ => none
+
+/-- A new pod, or a pod after an update and then the same pod before it. The answer has one word per guard. -/
+def evalAdmit (fields : List String) : Option String := do
+  let pod <- parsePod (fields.take 10)
+  let old <- if fields.length = 10 then some none else (parsePod (fields.drop 10)).map some
+  some s!"{admits pod} {admitsCaps pod} {admitsImages old pod}"
 
 /-- `oldAccount` is absent for a new Secret. -/
 def evalSecret : List String -> Option String
@@ -93,17 +101,29 @@ def evalSecret : List String -> Option String
     some s!"{admitsSecret (<- parseRing ring) ((parseLabel oldAccount).map secret) (secret account)}"
   | _ => none
 
-/-- The first 16 fields of `STEP`: environment, stored sequence number and record. -/
+/-- The labels `ring` and `epoch` of a pod, then those that a write brings along. -/
+def evalRelabel : List String -> Option String
+  | [ring, ringLabel, epochLabel, write, newRingLabel, newEpochLabel] => do
+    let pod : Endpoint := {
+      ring := (<- parseRing ring), ringLabel := parseLabel ringLabel, epochLabel := parseLabel epochLabel }
+    let write <- match write with
+      | "UPDATE" => some Relabel.update
+      | "BIND" => some Relabel.bind
+      | _ => none
+    some s!"{admitsRelabel pod (write (parseLabel newRingLabel) (parseLabel newEpochLabel))}"
+  | _ => none
+
+/-- The first 17 fields of `STEP`: environment, stored sequence number and record. -/
 def parseAttempt : List String -> Option (Prod Env (Prod Nat Record))
-  | [lastSeq, minQuorum, maxTtl, now, expires, ringKnown, target, seq, manifestHashOk, scriptsHashOk,
+  | [lastSeq, minQuorum, maxTtl, now, schemaVersion, expires, ringKnown, target, seq, manifestHashOk, scriptsHashOk,
      manR0, manR2, degraded, trusted, checks, sigs] => do
     let env : Env := {
       now := (<- now.toInt?), minQuorum := (<- minQuorum.toInt?),
       maxTtlMinutes := (<- maxTtl.toInt?), trusted := (<- parseTrusted trusted) }
     let record : Record := {
-      ringKnown := (<- parseBool ringKnown), target := parseEpoch target, seq := (<- seq.toInt?),
-      expires := (<- expires.toInt?), manifestHashOk := (<- parseBool manifestHashOk),
-      scriptsHashOk := (<- parseBool scriptsHashOk),
+      schemaVersion := (<- schemaVersion.toInt?), ringKnown := (<- parseBool ringKnown),
+      target := parseEpoch target, seq := (<- seq.toInt?), expires := (<- expires.toInt?),
+      manifestHashOk := (<- parseBool manifestHashOk), scriptsHashOk := (<- parseBool scriptsHashOk),
       manifests := { r0 := (<- parseEpoch manR0), r2 := (<- parseEpoch manR2) },
       degraded := (<- degraded.toNat?), checks := (<- parseChecks checks),
       sigs := (<- parseSigs sigs) }
@@ -115,8 +135,8 @@ def evalAccepts (fields : List String) : Option String := do
   some s!"{accepts env lastSeq record}"
 
 def evalStep (fields : List String) : Option String := do
-  let (env, lastSeq, record) <- parseAttempt (fields.take 16)
-  let [liveR0, liveR2, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 16
+  let (env, lastSeq, record) <- parseAttempt (fields.take 17)
+  let [liveR0, liveR2, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 17
     | none
   let [preflight, barrier, readBack, noPostDrift] <- parseBits conditions | none
   let [patchR2, patchR0, undoR0, undoR2] <- patches.toList.mapM parsePatch | none
@@ -133,6 +153,7 @@ def evalLine (line : String) : Option String :=
   | ["INGRESS"] => some (showEdges ingress)
   | "ADMIT" :: fields => evalAdmit fields
   | "SECRET" :: fields => evalSecret fields
+  | "RELABEL" :: fields => evalRelabel fields
   | "ACCEPTS" :: fields => evalAccepts fields
   | "STEP" :: fields => evalStep fields
   | _ => none

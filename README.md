@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.4.0)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.5.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -12,17 +12,21 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - Disjoint post-consumption exit codes (`20 + flip exit`, capped at 255; see the table below) so flip failures after sequence consumption never collide with `0`, `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
   - Every input file is opened with `O_NOFOLLOW` and must be a regular file. Directory arguments may be symlinks, and so may an artifact that stays inside `--artifacts-dir`: its signed SHA-384 is what counts. The lock and state files are never written through a symlink.
 - **Admission Guard (`manifests/admission-ring-guard.yaml`):**
-  - `ring-label-integrity-guard` admits a pod only with the labels of its ring. It rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring, and automounted or projected service account tokens outside `ring0-identity`.
+  - Its policies find the ring namespaces by their name, which nobody can change, not by a label that someone could take off.
+  - `ring-label-integrity-guard` admits a pod only with the labels of its ring. It rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring. Outside `ring0-identity`, it also rejects automounted service account tokens and allows projected volumes only for `Secrets`, `ConfigMaps`, the downward API and trust bundles, so not for tokens or certificates.
   - `ring-secret-guard` rejects new service account token `Secrets` outside `ring0-identity`. One that is already there can still be managed, but not moved to another service account.
   - `ring-capability-guard` rejects new pods and debug containers outside `ring0-identity` unless every container drops `ALL` capabilities and adds at most `NET_BIND_SERVICE`.
+  - `ring-image-guard` admits an image only by its digest (`name:tag@sha256:...`), so that a registry cannot serve a changed one later. A pod from before the guard may keep the images it has.
+  - `ring-relabel-guard` keeps the labels `ring` and `epoch` of a pod as they were when it was created, whichever way someone writes to it. The network policies go by these labels, so a pod that a flip has cut off could otherwise be moved to the live epoch.
 - **Strict Allowlist Validator (`scripts/validate-cnp.sh`):**
   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirectories, and non-regular files).
   - Strict YAML loader (rejects duplicate mapping keys and content on `---` separator lines), top-level key allowlist (blocks `specs:` plural), pinned `apiVersion` and `metadata` keys per kind, and unique `(kind, namespace, name)` identity.
-  - Exact `Namespace` labels (`ring` and `pod-security.kubernetes.io/enforce`: `baseline` for R0, `restricted` for R1-R4), every `ValidatingAdmissionPolicy` of the guard (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and its `ValidatingAdmissionPolicyBinding` (`Deny`, all 5 rings, no `matchLabels`).
+  - Exact `Namespace` labels (`ring` and `pod-security.kubernetes.io/enforce`: `baseline` for R0, `restricted` for R1-R4), every `ValidatingAdmissionPolicy` of the guard (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and its `ValidatingAdmissionPolicyBinding` (`Deny`, exactly the 5 ring namespaces, by name).
   - Strict per-direction CNP rule-key allowlists (blocks `fromNodes`/`toNodes`/CIDRs/etc.), exact `(port, protocol)` allowlists (blocks `endPort` and empty `toPorts`), single-`toPorts` L7 DNS lock (`**.svc.cluster.local`), exact ring-to-ring topology matrix, and single-policy/single-peer `r4-edge` epoch lock.
   - `--require-cluster` fails closed if `kubectl apply --dry-run=server` cannot reach a cluster.
 - **Live Drift Check & Atomic Epoch Flip (`scripts/epoch-flip.sh`):**
-  - Full-cluster live-vs-disk drift check across all 5 ring namespaces, before the flip and again after it: `CiliumNetworkPolicy` specs, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, and every `ValidatingAdmissionPolicy` and `Binding` of the guard.
+  - Full-cluster live-vs-disk drift check across all 5 ring namespaces, before the flip and again after it: every field of each `CiliumNetworkPolicy` but its metadata and status, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, and every `ValidatingAdmissionPolicy` and `Binding` of the guard.
+  - The same check asks every Cilium agent whether the policies are in force: each running ring pod must be restricted in both directions, each agent must be connected to SPIRE, and none may apply rules from elsewhere, such as those of a `ClusterNetworkPolicy`. `bash scripts/epoch-flip.sh check` runs only the drift check and changes nothing.
   - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure, confirmed by reading the live specs back (a failed `kubectl patch` may still have been applied).
   - The exit code says which epoch is live:
 
@@ -34,6 +38,42 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
     | `7` | `27` | both on the new epoch, but the drift check after the flip failed: stderr says what no longer matches or could not be read |
     | killed by signal `N` | `148 + N` | **indeterminate** |
 
+## The Signed Record
+
+The gate reads a YAML file like this one:
+
+```yaml
+schemaVersion: 1                    # the format shown here; the gate refuses every other one
+ring: R2-inventory                  # one of the five rings; a flip always concerns R0 and R2
+target_epoch: t-plus-1              # the epoch in the manifests
+cutover_seq: 5                      # higher than any before
+expires_at: "2026-12-25T10:15:00Z"  # in quotes, at most 15 minutes from now
+manifests_sha384: <96 hex digits>   # see below
+scripts_sha384:                     # as in SHA384SUMS
+  cutover_gate.py: <96 hex digits>
+  epoch-flip.sh: <96 hex digits>
+  validate-cnp.sh: <96 hex digits>
+degraded_or_look: []                # known problems; with any, the gate refuses
+checks:                             # at least one with the tag "[run]"
+- id: dry-run
+  tag: "[run]"                      # or "[manual]", without the two artifact fields
+  status: PASS
+  artifact_file: dry-run.txt        # in --artifacts-dir
+  artifact_sha384: <96 hex digits>
+quorum_signatures:                  # at least two approvers
+- approver: alice                   # public key: alice.mldsa87.pub in --pubkeys-dir
+  alg: ML-DSA-87
+  sig_b64: <base64>
+```
+
+The approvers sign everything except `quorum_signatures`, as compact JSON with sorted keys, in ASCII (see `canonical_payload_bytes` in `cutover_gate.py`). This prints `manifests_sha384`:
+
+```bash
+for f in manifests/*.yaml; do printf '%s\0' "${f##*/}"; cat "$f"; printf '\0'; done | sha384sum
+```
+
+If a later version changes a field or its meaning, it also changes `schemaVersion`. So no gate reads a record in another way than its approvers meant it.
+
 ## Formal Model (`formal/`)
 
 A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-flip.sh`, using only Lean's `Init` library. Main results:
@@ -41,14 +81,15 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | Theorem | Statement |
 |---|---|
 | `admits_iff` | exactly which pods `ring-label-integrity-guard` admits |
-| `r0_token_exempt` | whether an R0 pod is admitted never depends on how it gets its service account token |
-| `no_token_outside_r0` | outside R0, Kubernetes gives an admitted pod no service account token: none mounted, none projected and, if there was none to begin with, none in a `Secret` of its namespace |
+| `r0_token_exempt` | whether an R0 pod is admitted never depends on how it gets its service account token or on what its projected volumes show |
+| `no_token_outside_r0` | outside R0, Kubernetes gives an admitted pod no certificate and no service account token: none mounted, none projected and, if there was none to begin with, none in a `Secret` of its namespace |
 | `blocked_caps_unreachable` | no admitted pod gets `ALL`, `SYS_ADMIN`, `NET_ADMIN` or `SYS_PTRACE`, however the name is spelled |
 | `only_net_bind_outside_r0` | outside R0, no container of an admitted pod gets any capability but `NET_BIND_SERVICE`, whatever the runtime grants by default |
+| `pulled_image_has_named_digest` | whatever a registry serves: an image that a node pulls for an admitted pod, also after any updates of the pod, has the digest in the pod's spec |
 | `edge_iff` | the eight permitted ring-to-ring edges; every other pair is blocked |
 | `r4_r1_airgap` | R4 never reaches R1 directly, whatever epochs are live, so also mid-flip and after a failed rollback |
 | `r2_cuts_r1` | every multi-hop path into R1 goes through R2 |
-| `flip_revokes_old_epoch` | a completed flip cuts off every R4 pod that had access before |
+| `flip_revokes_old_epoch` | a completed flip cuts off every R4 pod that had access before, whatever anyone writes to its labels |
 | `accepts_quorum` | acceptance needs two valid, pinned signatures by distinct approvers with distinct keys |
 | `change_needs_signed_files` | nothing changes without an accepted record that fits both the manifests and the scripts in use |
 | `replay_impossible` | once a flip is attempted, that `cutover_seq` and all lower ones are rejected for good |
@@ -57,23 +98,58 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 
 `formal/verify_lean.sh` scans the source, audits the axioms of everything in the compiled environment, and has the six kernels that come with Lean re-check the theorems (`lake check --paranoid`): Lean's own, a hardened build of it, `lean4lean`, `nanoda`, `con-leche` and its port `con-ron`. It needs `bubblewrap`. Its exit code separates a rejected proof (`1`) from a check that could not run (`2`) or whose kernel was killed (`3`).
 
-`tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation`, and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart.
+`tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation` and `check_decision.py` (see below), and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart.
+
+In these tests, `cel-python` stands in for the API server. `tests/test_apiserver.py` asks real ones, Kubernetes 1.34.11 and 1.38.0: every run sends each of them 4400 random writes to pods and `Secrets`, in every way that they offer, and the guard has to let through exactly those that the model admits.
 
 ```bash
-export PATH="$(bash formal/install_lean.sh)/bin:$PATH"
+export PATH="$(bash formal/install_lean.sh)/bin:$(bash tests/install_apiservers.sh):$PATH"
 bash formal/verify_lean.sh          # --full also re-checks all of Lean's Init
-pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
+pip install pyyaml pytest cel-python==0.5.0 'cryptography>=48' && pytest tests/test_formal.py tests/test_apiserver.py
 ```
 
 `notebooks/ring_cutover_formal.ipynb` runs all of this in Colab.
+
+## Check a Decision of the Gate
+
+`formal/check_decision.py` finds out afterwards whether the rules accept a record, without trusting the gate. It reads the same files and works out the facts by itself: it computes every hash anew and checks the signatures with OpenSSL instead of `liboqs`. It writes the facts into a Lean file, together with the theorem `accepted` or `refused`, and all six kernels have to accept the proof.
+
+```bash
+pip install pyyaml 'cryptography>=48'
+bash formal/verify_lean.sh          # once per version: the theorems about the rules themselves
+python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artifacts --pubkeys-dir pubkeys \
+  --trusted-keys trusted_keys.json --manifests-dir manifests \
+  --now 2026-12-25T03:50:20.123456+00:00 --last-seq 4 > decision.lean
+```
+
+- Exit code `0` means that the rules accept the record, `1` that they refuse it, and `2` that there is no proof, for example because a field is malformed or a tool is missing.
+- Use another computer than the one with the gate, and your own copies of this bundle and of the trusted keys.
+- `--now` and `--last-seq` are the time of the decision and the last sequence number before it. No file shows them, but the gate prints them after `ATTESTATION VERIFIED`, along with its limits. Compare them with your own log: with a false time, a record that had expired looks valid, and with a false number, one that had been used before.
+- It covers the rules for the record. The gate also runs `validate-cnp.sh` on the manifests. You can do that yourself, too.
 
 ## Verification (`[run]` in CI)
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` + Cilium `1.20.3` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026"), live datapath/DNS/internet/air-gap checks, the capabilities that the runtime leaves to the canary pods, a flip refused because the Pod Security labels are missing, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, live replay rejection, and a flip that reports a policy added meanwhile.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
+
+## Upgrade from v12.4.0
+
+1. Use Cilium 1.20.5 or a later 1.20. In 1.20.2 to 1.20.4, a running pod can lose all its rules for good if a Cilium agent restarts while any policy in the cluster changes ([cilium#49091](https://github.com/cilium/cilium/pull/49091)). Neither Cilium nor the scripts of v12.4.0 report that. Cilium 1.21 refuses the rules of this bundle (see "Honest Limits"). After the update, check which version the agents run, because `helm upgrade --reuse-values` keeps the old one: `kubectl -n kube-system get ds cilium -o jsonpath='{.spec.template.spec.containers[0].image}'`
+2. Give every image of the workloads in the rings by its digest, as in `name:tag@sha256:...`, also for init containers and for images that are mounted as volumes. The new guard refuses new pods with any other image. This prints the images that the containers in the rings run now, with their digests. Check that they are the ones you want before you copy them.
+
+   ```bash
+   kubectl get pods -A -l ring -o yaml \
+     | yq '.items[].status | (.containerStatuses[], .initContainerStatuses[]) | .image + " " + .imageID' | sort -u
+   ```
+
+3. `kubectl apply -f manifests/admission-ring-guard.yaml`. Until this is done, `epoch-flip.sh` refuses to run, because the cluster differs from the manifests. From then on, `kubectl debug` in the rings needs an image with a digest, too, and nobody can change the labels `ring` and `epoch` of a pod: another epoch needs a new pod. v12.4.0 did not stop whoever may write to a pod, or only to its `pods/status`, from moving one that a flip had cut off to the live epoch.
+4. `bash scripts/epoch-flip.sh check`. If it names pods without rules, `kubectl -n kube-system rollout restart ds/cilium` gives them back; with Cilium 1.20.2 to 1.20.4, only while no policy changes. It also refuses rules from a Kubernetes `ClusterNetworkPolicy`, which Cilium applies if `k8sClusterNetworkPolicy.enabled` is set: they can overrule those of the rings, and v12.4.0 did not look for them.
+5. Add `schemaVersion: 1` to every new record (see "The Signed Record"). The gate refuses records without it.
 
 ## Upgrade from v12.3.0
+
+Do these steps first, then those from v12.4.0.
 
 1. In R1-R4, every pod now needs the settings below, or Kubernetes refuses it the next time it is created. It also refuses some types of volumes there, such as `nfs`. Change the workloads first. The next section shows how to find running pods that lack something; a `CronJob` or a workload scaled to zero has no pod to find.
 
@@ -97,7 +173,7 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 ## Check Existing Pods and Secrets
 
-The guard and the Pod Security levels do not touch what is already there. The first three commands are dry runs that find the running pods that break the current rules, also those admitted under older ones. If several pods in a namespace break the same rules of a level, Kubernetes names only one of them and counts the others; once that one is gone, it names the next. The third command names every pod that breaks `ring-label-integrity-guard`. `ring-capability-guard` needs none of its own: a Linux pod that breaks it breaks `restricted`, too. The last command lists the service account token `Secrets` outside R0 and the day each token was last used. Such a token works until its `Secret` is deleted.
+The guard and the Pod Security levels do not touch what is already there. The first three commands are dry runs that find the running pods that break the current rules, also those admitted under older ones. If several pods in a namespace break the same rules of a level, Kubernetes names only one of them and counts the others; once that one is gone, it names the next. The third command names every pod that breaks `ring-label-integrity-guard`. `ring-capability-guard` needs none of its own: a Linux pod that breaks it breaks `restricted`, too. The fourth command lists the images without a digest, which `ring-image-guard` lets such pods keep. The last command lists the service account token `Secrets` outside R0 and the day each token was last used. Such a token works until its `Secret` is deleted.
 
 ```bash
 # the levels, whether or not their labels are on yet (for a version newer than the cluster, its latest rules apply)
@@ -109,6 +185,11 @@ kubectl label --dry-run=server --overwrite ns ring1-store-ot ring2-inventory rin
 for ns in ring0-identity ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
   kubectl -n "$ns" label --dry-run=server pods --all recheck=1 >/dev/null
 done
+# images from before ring-image-guard
+for ns in ring0-identity ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
+  kubectl -n "$ns" get pods -o yaml | yq '.items[] | .metadata.name + " " +
+    (.spec | (.containers[].image, .initContainers[].image, .volumes[].image.reference) | select(.))'
+done | grep -v @sha256:
 # token Secrets from before ring-secret-guard
 for ns in ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
   kubectl -n "$ns" get secrets --field-selector type=kubernetes.io/service-account-token \
@@ -116,7 +197,9 @@ for ns in ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
 done
 ```
 
-None of them changes anything. Whether to delete the pods, to drain their nodes or to accept the risk is up to the operator. A deleted pod of a `Job` stops, but stays listed as `Terminating` if it breaks `ring-label-integrity-guard`: Kubernetes has to update the pod to release it, and the guard refuses that.
+None of them changes anything. The same goes for `bash scripts/epoch-flip.sh check`, which finds running pods for which Cilium does not enforce the network policies. Run it after every restart or update of Cilium.
+
+Whether to delete pods that break the rules, to drain their nodes or to accept the risk is up to the operator. A deleted pod of a `Job` stops, but stays listed as `Terminating` if it breaks `ring-label-integrity-guard`: Kubernetes has to update the pod to release it, and the guard refuses that.
 
 ## Threats of 2026
 
@@ -128,18 +211,26 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 | **Woolworths** (December). Customer data was stolen ([ABC News](https://www.abc.net.au/news/2026-12-07/woolworths-hack-customer-data-on-dark-web/107468870)). | unknown | It is not public how the attackers got in. Pods in the rings cannot open connections to the internet or look up outside names; the live test tries both. But R4 answers requests from the internet, and whoever controls a pod there can put into the answers what that pod can reach. |
 | **CVE-2026-134857** (OpenShift AI). A logged-in user can have the `trustyai-service-operator` start a pod in any namespace, with volumes and containers of their choice, and become cluster admin that way ([CVE record](https://www.cve.org/CVERecord?id=CVE-2026-134857)). | no | This operator is not part of the bundle, and nothing here limits the rights of an operator. The guard also checks the pods that operators start in a ring, but not which `Secrets` they mount. |
 | **CVE-2026-154656** (OpenTelemetry Operator). An annotation on a pod is enough to have the settings of a collector in another namespace copied into it, including any passwords in them ([CVE record](https://www.cve.org/CVERecord?id=CVE-2026-154656)). | no | This operator is not part of the bundle, and the guard does not look at annotations. |
-| **CVE-2026-33726** (Cilium before 1.17.14, 1.18.8 and 1.19.2). Ingress policies do not apply to traffic to L7 services on the same node if per-endpoint routing is on and BPF host routing is off ([advisory](https://github.com/cilium/cilium/security/advisories/GHSA-hxv8-4j4r-cqgv)). | not affected | The live test uses Cilium 1.20.3, which has the fix, and the manifests define no L7 services. But nothing here checks which version of Cilium a cluster runs. The live test could not notice the flaw either: per-endpoint routing is off in its `kind` cluster, as usual in tunnel mode. |
+| **CVE-2026-33726** (Cilium before 1.17.14, 1.18.8 and 1.19.2). Ingress policies do not apply to traffic to L7 services on the same node if per-endpoint routing is on and BPF host routing is off ([advisory](https://github.com/cilium/cilium/security/advisories/GHSA-hxv8-4j4r-cqgv)). | not affected | The live test uses Cilium 1.20.6, which has the fix, and the manifests define no L7 services. But nothing here checks which version of Cilium a cluster runs. The live test could not notice the flaw either: per-endpoint routing is off in its `kind` cluster, as usual in tunnel mode. |
 
 ## Honest Limits
 
 - The guard, the Pod Security levels and the network policies cover the five ring namespaces, not the rest of the cluster. A privileged pod in another namespace can read the files of all pods on its node, also those of the rings.
-- The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
+- Whoever may change or delete the guard, the network policies or the Pod Security labels of the ring namespaces can switch that protection off. Nothing here limits these rights. The next flip refuses to run then, and `epoch-flip.sh check` shows it at any time, but nothing here reports it by itself. There is a [design for a lock](docs/static-admission.md) against such changes, but it is not part of the bundle yet.
+- A flip cuts off the pods that are there. Whoever may create pods in `ring4-edge` can start new ones with the live epoch.
+- Cilium enforces the network policies. The drift check asks its agents which pods are restricted, but only when it runs, and it cannot tell whether an agent applies each rule correctly.
+- Cilium does not go by the labels of the pod itself, but by a copy of them in its `CiliumIdentity`. Whoever may change that copy can move a pod to the live epoch without touching the pod, and neither the guard nor the drift check notices. Every Cilium agent has this right, so control of any node is enough.
+- The rules between the rings need Cilium 1.20 for now. Cilium calls the mutual authentication that they demand beta and incomplete, has deprecated it in 1.20 ([documentation](https://github.com/cilium/cilium/blob/v1.20.6/Documentation/network/servicemesh/mutual-authentication/mutual-authentication.rst)) and removes it in 1.21 ([cilium#50299](https://github.com/cilium/cilium/pull/50299)). The preview 1.21.0-pre.5 refuses to create or change such rules. Those already in the cluster still decide who may talk to whom, but nobody has to prove their identity any more. The flip refuses to run there. How long 1.20 will do and what can follow is in [`docs/cilium-1.21.md`](docs/cilium-1.21.md).
+- Only the approvals are signed with a post-quantum algorithm. An ordinary API server has classical certificates, and whether connections to it use a post-quantum key exchange depends on the versions on both sides. Mutual authentication does not encrypt the traffic between the rings; the bundle neither turns encryption on nor checks it.
+- The Lean proofs are about the model. The tests show that model and code agree on the inputs tried, not on all inputs. They run the compiled model and so trust Lean's compiler, too; the six kernels check only the proofs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
+- The proof of a decision covers the step from the facts to the decision, not the facts. `check_decision.py` reads YAML and JSON with the same libraries as the gate, so a fault in one of them can mislead both.
 - R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
 - R1-R4 are on `restricted`. It still allows the capability `NET_BIND_SERVICE` and, from Kubernetes 1.35 on, containers that run as root if their pod has a user namespace of its own (`hostUsers: false`).
-- `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`. Since version 1.37, Kubernetes also lets a pod request a certificate through a `podCertificate` volume. The guard admits that; in 1.38, Kubernetes itself has no signer that would turn it into a login to the API server.
+- `ring-image-guard` makes sure that an image stays the same, not that it is a good one. Whoever may create pods in a ring also chooses their images, and nothing here checks where an image comes from or whether anyone has signed it. The node compares the digest when it pulls the image, so whoever controls the node can still run something else. An image without a digest, in a pod from before the guard, can change whenever one of its containers starts again.
+- `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`.
 - Both levels are Kubernetes' own code: the Lean model does not cover them, and their rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
 - The guard and the levels see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule. If they break `ring-label-integrity-guard`, any update to them is refused; if they break their level, a new image or a debug container; if they break `ring-capability-guard`, only a debug container.
-- Attestation signatures bind the manifests, the `[run]` artifacts and the three scripts of a cutover, but the gate cannot vouch for itself: whoever can change `cutover_gate.py` can also remove its checks. Only a check from outside finds that (see "Verify Bundle Integrity"). `bash`, Python, PyYAML, `liboqs`, `yq` and `kubectl` are not covered at all.
+- Attestation signatures bind the manifests, the `[run]` artifacts and the three scripts of a cutover, but the gate cannot vouch for itself: whoever can change `cutover_gate.py` can also remove its checks. Only a check from outside finds that (see "Check a Decision of the Gate" and "Verify Bundle Integrity"). `bash`, Python, PyYAML, `liboqs`, `yq` and `kubectl` are not covered at all.
 - `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository. What proves its origin is the attestation that GitHub issues for the release.
 - The drift check reads one object after the other, before the flip and again after it. A change that is undone before the second check, or made after it, goes unnoticed. Each JSON-patch is atomic for its own policy only.
 
@@ -148,10 +239,14 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 ```bash
 # Is this the SHA384SUMS that was published with the release? (Use gh 2.93.0 or later: older versions leak your GitHub
 # token, CVE-2026-48501.)
-gh release verify-asset v12.4.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+gh release verify-asset v12.5.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 # Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```
+
+## Cite
+
+The DOI of this project is [10.5281/zenodo.25618809](https://doi.org/10.5281/zenodo.25618809). It always leads to the newest version on Zenodo, where each version from v12.4.0 on also has a DOI of its own. To say exactly which version you used, cite that one. Versions before v12.4.0 have only their git tag.
 
 ## License
 

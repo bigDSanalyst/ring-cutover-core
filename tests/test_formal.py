@@ -3,14 +3,15 @@
 Each test feeds the same raw input to both sides. Expected answers are never written by hand,
 because a hand-written oracle only checks the model against its author.
 
-Needs the evaluator (`cd formal && lake build`), cel-python and yq. liboqs is not needed: signature
-validity is stubbed here, and real ML-DSA-87 is covered by test_cutover_gate.py. cel-python stands in
-for the API server, and a real one is covered by scripts/live-kind-test.sh.
+Needs the evaluator (`cd formal && lake build`), cel-python, cryptography, liboqs and yq. Most tests only
+pretend to check signatures, and real ML-DSA-87 is covered by test_cutover_gate.py. cel-python stands in
+for the API server. test_apiserver.py and scripts/live-kind-test.sh cover real ones.
 """
 import base64
 import contextlib
 import copy
 import hashlib
+import importlib.util
 import itertools
 import json
 import os
@@ -28,8 +29,13 @@ import pytest
 import yaml
 from celpy.adapter import json_to_cel
 
-from test_cutover_gate import (
-    MANIFESTS, R4_KEYS, REPO, SCRIPTS, _fake_cluster, _install_fake_kubectl, _live_epochs, gate)
+from test_cutover_gate import (  # noqa: F401 (signed and world are fixtures)
+    CAPABILITY_GUARD, IMAGE_GUARD, MANIFESTS, POD_GUARD, R4_KEYS, RELABEL_GUARD, REPO, SCRIPTS, SECRET_GUARD, _cli_args,
+    _fake_cluster, _install_fake_kubectl, _live_epochs, gate, needs_oqs, needs_yq, signed, world)
+
+_spec = importlib.util.spec_from_file_location("check_decision", REPO / "formal/check_decision.py")
+checker = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(checker)
 
 EVALUATOR = REPO / "formal/.lake/build/bin/ring_cutover_check"
 RING_OF_NS = {
@@ -42,7 +48,14 @@ RING_OF_NS = {
 EPOCHS = ("t", "t-plus-1")
 EPOCH_PAIRS = tuple(itertools.product(EPOCHS, repeat=2))  # epochs pinned by the r0 and r2 manifests
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+SECOND = 10**6  # in microseconds, like the model
 ARTIFACT = b"evidence\n"
+
+
+BWRAP = shutil.which("bwrap")
+needs_sandbox = pytest.mark.skipif(
+    not BWRAP or subprocess.run([BWRAP, "--ro-bind", "/", "/", "--unshare-all", "true"]).returncode != 0,
+    reason="bubblewrap cannot create namespaces here")
 
 
 def lean(queries):
@@ -54,6 +67,18 @@ def lean(queries):
     answers = out.stdout.splitlines()
     assert len(answers) == len(queries)
     return answers
+
+
+def evaluate(tmp_path, terms, facts=None):
+    """The values of Lean terms, which may use the model and the facts of the same number. None if Lean refuses them."""
+    file, lines = tmp_path / "Terms.lean", ["import RingCutover", "open RingCutover"]
+    for i, term in enumerate(terms):
+        lines += [f"namespace N{i}", facts[i] if facts else "", f"#eval ({i}, {term})", f"end N{i}"]
+    file.write_text("\n".join(lines), encoding="utf-8")
+    out = subprocess.run(["lake", "env", "lean", "-DmaxErrors=0", file], cwd=REPO / "formal", stdout=subprocess.PIPE,
+                         encoding="utf-8").stdout
+    values = dict(re.findall(r"^\((\d+), (.*)\)$", out, re.M))
+    return [values.get(str(i)) for i in range(len(terms))]
 
 
 def bits(*flags):
@@ -92,12 +117,23 @@ def test_edge_tables_match_manifests(direction, peers):
 
 # ---------- Admission ----------
 
-POD_GUARD, CAPABILITY_GUARD = "ring-label-integrity-guard", "ring-capability-guard"
+POD_GUARDS = POD_GUARD, CAPABILITY_GUARD, IMAGE_GUARD
 GROUPS = ("containers", "initContainers", "ephemeralContainers")
-# Everything the guard looks for in the spec of a pod.
-FAULTS = ("projectedToken", "hostNetwork", "hostPID", "hostIPC", "hostPath",
+# Everything the guard looks for in the spec of a pod. The last two projected sources: a kind that no Kubernetes has yet,
+# and none, which Kubernetes also makes of a kind that is switched off.
+FAULTS = ("hostNetwork", "hostPID", "hostIPC", "hostPath",
+          *itertools.product(("projected",), ("serviceAccountToken", "podCertificate", "futureKind", "")),
           *itertools.product(GROUPS, ("privileged", "hostPort", "capability")))
-HARMLESS_VOLUMES = ({"emptyDir": {}}, {"projected": {}}, {"projected": {"sources": [{"configMap": {"name": "x"}}]}})
+HARMLESS_SOURCES = tuple({kind: {}} for kind in ("secret", "configMap", "downwardAPI", "clusterTrustBundle"))
+HEX = "0123456789abcdef" * 4
+PINNED = tuple(f"{name}@sha256:{HEX}" for name in ("busybox", "busybox:1.36", "registry.example:5000/a/b:latest"))
+# The usual ways to write an image, then near-misses of a digest. The last digits: a fullwidth and an Arabic one.
+NOT_PINNED = ("busybox", "busybox:1.36", f"busybox@sha256:{HEX}:1.36", f"busybox:sha256:{HEX}", f"sha256:{HEX}",
+              f"busybox@SHA256:{HEX}", f"busybox@sha512:{HEX}", f"busybox@sha256:{HEX[1:]}", f"busybox@sha256:{HEX}0",
+              *(f"busybox@sha256:{HEX[1:]}{c}" for c in "/:`gAF\uff10\u0661"))
+# Harmless to the pod guard. The image guard refuses the last one.
+HARMLESS_VOLUMES = ({"emptyDir": {}}, {"projected": {}}, *({"projected": {"sources": [s]}} for s in HARMLESS_SOURCES),
+                    {"image": {"reference": PINNED[0]}}, {"image": {"reference": NOT_PINNED[0]}})
 HARMLESS_PORTS = ({"containerPort": 80}, {"containerPort": 80, "hostPort": 0})
 # Every other Linux capability, then near-misses of the blocked ones.
 ADMITTED_CAPS = (*"""CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP LINUX_IMMUTABLE
@@ -123,7 +159,7 @@ def mix(rng, harmless, *faults):
 
 def container_object(rng, fault=None, cap=None):
     """A container with at most one fault. All other fields are randomly absent, empty or harmless."""
-    container, context, capabilities = {"name": "c"}, {}, {}
+    container, context, capabilities = {"name": "c", "image": rng.choice((*PINNED, *NOT_PINNED[:2]))}, {}, {}
     privileged, ports = fault == "privileged", [{"containerPort": 80, "hostPort": 8080}] * (fault == "hostPort")
     caps = [cap or rng.choice(BLOCKED_CAPS)] * (fault == "capability")
     for parent, key, value, needed in (
@@ -147,8 +183,8 @@ def pod_object(rng, ns, ring, epoch, token=False, faults=(), cap=None):
             spec[name] = name in faults
     groups = {"volumes": mix(
         rng, HARMLESS_VOLUMES, *[{"hostPath": {"path": "/"}}] * ("hostPath" in faults),
-        *[{"projected": {"sources": mix(rng, [{"downwardAPI": {}}], {"serviceAccountToken": {"path": "t"}})}}]
-        * ("projectedToken" in faults))}
+        *[{"projected": {"sources": mix(rng, HARMLESS_SOURCES, {f[1]: {}} if f[1] else {})}}
+          for f in faults if f[0] == "projected"])}
     for group in GROUPS:
         kinds = [None] * rng.randint(group == "containers", 2) + [f[1] for f in faults if f[0] == group]
         rng.shuffle(kinds)
@@ -160,25 +196,31 @@ def pod_object(rng, ns, ring, epoch, token=False, faults=(), cap=None):
     return {"metadata": meta, "spec": spec}
 
 
-def admit_query(pod):
-    """What the model gets to know about a pod. Absent is written as "-"; no label or capability here has that value."""
+def pod_fields(pod):
+    """What the model gets to know about a pod. Absent is written as "-"; no label or name in a list here has that value."""
     spec, labels = pod["spec"], pod["metadata"].get("labels", {})
     volumes = spec.get("volumes", [])
-    sources = [source for v in volumes for source in v.get("projected", {}).get("sources", [])]
+    projected = [kind for v in volumes for source in v.get("projected", {}).get("sources") or [] for kind in source or [""]]
 
     def row(container):
         context = container.get("securityContext", {})
         host_port = any(p.get("hostPort", 0) for p in container.get("ports", []))
         caps = context.get("capabilities", {})
         added, dropped = ("+".join(caps.get(key, [])) or "-" for key in ("add", "drop"))
-        return f"{bits(context.get('privileged', False))}:{bits(host_port)}:{added}:{dropped}"
+        return f"{bits(context.get('privileged', False))}:{bits(host_port)}:{added}:{dropped}:{container.get('image', '')}"
 
-    return ["ADMIT", pod["metadata"]["namespace"], labels.get("ring", "-"), labels.get("epoch", "-"),
+    return [pod["metadata"]["namespace"], labels.get("ring", "-"), labels.get("epoch", "-"),
             {None: "-", True: "1", False: "0"}[spec.get("automountServiceAccountToken")],
-            bits(any("serviceAccountToken" in source for source in sources),
-                 *(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
+            "+".join(projected) if projected else "-",
+            "+".join(v["image"]["reference"] for v in volumes if "image" in v) or "-",
+            bits(*(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
                  any("hostPath" in v for v in volumes)),
             *(",".join(map(row, spec.get(group, []))) or "-" for group in GROUPS)]
+
+
+def admit_query(pod, old=None):
+    """`old` is the pod before an update. The answer has one word for each of POD_GUARDS."""
+    return ["ADMIT", *pod_fields(pod), *(pod_fields(old) if old else ())]
 
 
 def _has(self, exprlist):
@@ -234,13 +276,14 @@ def test_admission_model_matches_real_cel(cel_admits):
     pods = [pod_object(rng, *case) for case in itertools.product(RING_OF_NS, rings, epochs, (None, True, False))]
     pods += [pod_object(rng, ns, ring, valid_epoch(ring), faults=faults) for ns, ring in RING_OF_NS.items()
              for n in range(3) for faults in itertools.combinations(FAULTS, n)]
-    model = lean([admit_query(pod) for pod in pods])
-    for pod, verdicts in zip(pods, model, strict=True):
-        for policy, verdict in zip((POD_GUARD, CAPABILITY_GUARD), verdicts.split(), strict=True):
-            assert (verdict == "true") == cel_admits(policy, pod), (policy, pod)
+    before = [rng.choice((None, rng.choice(pods))) for _ in pods]
+    model = lean([admit_query(*update) for update in zip(pods, before, strict=True)])
+    for pod, old, verdicts in zip(pods, before, model, strict=True):
+        for policy, verdict in zip(POD_GUARDS, verdicts.split(), strict=True):
+            assert (verdict == "true") == cel_admits(policy, pod, old), (policy, pod, old)
     # What the pod guard admits. First sweep: R0 with any token setting, three inner rings, R4 with either epoch.
-    # Second sweep: each ring without a fault, and R0 with a projected token.
-    assert sum(verdicts.startswith("true ") for verdicts in model) == (3 + 3 + 2) + (5 + 1)
+    # Second sweep: each ring without a fault, and R0 with one or two of the four faults in its projected volumes.
+    assert sum(verdicts.startswith("true ") for verdicts in model) == (3 + 3 + 2) + (5 + 4 + 6)
 
 
 @pytest.mark.parametrize("group", GROUPS)
@@ -269,6 +312,46 @@ def test_capability_guard_model_matches_real_cel(cel_admits):
     assert model.count("true") == len(GROUPS) * 2 * (len(containers) + 4 * 2 * 3)
 
 
+def test_image_guard_model_matches_real_cel(cel_admits):
+    """Every image in every place, in a new pod and after an update of a pod that had it there, had it elsewhere, had
+    another image there, or had nothing there."""
+    def pod(ns, place=None, image=PINNED[0]):
+        spec = {group: [{"image": PINNED[0]}, *[{"image": image}] * (group == place)] for group in GROUPS
+                if group in ("containers", place)}
+        return {"metadata": {"name": "x", "namespace": ns},
+                "spec": spec | {"volumes": [{"image": {"reference": image}}] * (place == "volumes")}}
+
+    updates = []
+    for ns, place, image in itertools.product(RING_OF_NS, (*GROUPS, "volumes"), (*PINNED, *NOT_PINNED)):
+        elsewhere = GROUPS[place == "containers"]
+        updates += [(pod(ns, place, image), old) for old in (
+            None, pod(ns, place, image), pod(ns, elsewhere, image), pod(ns, place), pod(ns))]
+    model = [verdicts.split()[2] for verdicts in lean([admit_query(*update) for update in updates])]
+    for update, verdict in zip(updates, model, strict=True):
+        assert (verdict == "true") == cel_admits(IMAGE_GUARD, *update), update
+    # An image without a digest gets in only if it was in this place before. Kubernetes lets no update change a volume, so
+    # the guard does not look at them then.
+    assert model.count("false") == len(RING_OF_NS) * len(NOT_PINNED) * (len(GROUPS) * 4 + 1)
+
+
+def test_relabel_model_matches_real_cel(cel_admits):
+    """Every change of the two labels, by an update of a pod and by a Binding for it."""
+    values = itertools.product((None, "", "r4-edge"), (None, "", *EPOCHS), (None, "x"))
+    # None: there is no field `labels`.
+    label_sets = [None, *({k: v for k, v in zip(("ring", "epoch", "other"), row) if v is not None} for row in values)]
+    pods = [{"metadata": {"name": "x", "namespace": "ring4-edge"} | ({} if labels is None else {"labels": labels})}
+            for labels in label_sets]
+    shown = [[(labels or {}).get(name, "-") for name in ("ring", "epoch")] for labels in label_sets]
+    cases = list(itertools.product(range(len(pods)), ("UPDATE", "BIND"), range(len(pods))))
+    model = lean([["RELABEL", "ring4-edge", *shown[old], write, *shown[new]] for old, write, new in cases])
+    for (old, write, new), verdict in zip(cases, model, strict=True):
+        before = pods[old] if write == "UPDATE" else None
+        assert (verdict == "true") == cel_admits(RELABEL_GUARD, pods[new], before), (pods[old], write, pods[new])
+    # Three pods here have neither label, and two each share any other pair. Admitted: updates that keep the pair, and
+    # Bindings with neither label.
+    assert model.count("true") == (3 * 3 + 11 * 2 * 2) + len(pods) * 3
+
+
 def secret_object(ns, secret_type, account):
     annotations = {} if account is None else {"kubernetes.io/service-account.name": account}
     return {"metadata": {"name": "s", "namespace": ns, "annotations": annotations}, "type": secret_type}
@@ -283,7 +366,7 @@ def test_secret_model_matches_real_cel(cel_admits):
     model = lean([["SECRET", ns, kind, account or "", "-" if old is False else old or ""] for ns, kind, account, old in cases])
     for (ns, kind, account, old), verdict in zip(cases, model, strict=True):
         before = None if old is False else secret_object(ns, kind, old)
-        assert (verdict == "true") == cel_admits("ring-secret-guard", secret_object(ns, kind, account), before), (ns, kind, account, old)
+        assert (verdict == "true") == cel_admits(SECRET_GUARD, secret_object(ns, kind, account), before), (ns, kind, account, old)
     # Refused: in each of the four rings, two new token Secrets and two that change their account.
     assert model.count("false") == 4 * (2 + 2)
 
@@ -301,6 +384,7 @@ class StubVerifier:
 def stub_oqs(monkeypatch):
     oqs = SimpleNamespace(Signature=lambda _alg: contextlib.nullcontext(StubVerifier()))
     monkeypatch.setattr(gate, "load_oqs", lambda: oqs)
+    monkeypatch.setattr(checker, "signed", lambda key, sig, payload: StubVerifier().verify(payload, sig, key))
 
 
 def key_hash(key):
@@ -328,7 +412,7 @@ def clean_case():
         "trusted": {"alice": "ka", "bob": "kb", "carol": "kc"},
         "pubkeys": {"alice": "ka", "bob": "kb", "carol": "kc"},
         "record": {
-            "ring": "R2-inventory", "target_epoch": "t-plus-1", "cutover_seq": 5, "ttl_seconds": 600,
+            "schemaVersion": 1, "ring": "R2-inventory", "target_epoch": "t-plus-1", "cutover_seq": 5, "ttl": 600 * SECOND,
             "manifests_ok": True, "scripts_ok": True, "degraded_or_look": [],
             "checks": [{"id": "c0", "tag": "[run]", "status": "PASS", "artifact_ok": True}],
             "sigs": [("alice", True), ("bob", True)],
@@ -351,10 +435,11 @@ def single_changes():
         ("min_quorum",): (-1, 0, 1, 2, 3),
         ("max_ttl",): (-1, 0, 1, 9, 10, 59, 60, 61),
         ("manifests",): EPOCH_PAIRS,
+        ("record", "schemaVersion"): (-1, 0, 2, 2**70),
         ("record", "ring"): ("r4-edge", "ring3-pii", "R9-rogue"),
         ("record", "target_epoch"): (*EPOCHS, "t-plus-2"),
         ("record", "cutover_seq"): (-1, 0, 1, 3, 4, 5, 6, 2**70),
-        ("record", "ttl_seconds"): (-1, 0, 1, 899, 900, 901, 3600, 3601),
+        ("record", "ttl"): (-1, 0, 1, 900 * SECOND - 1, 900 * SECOND, 900 * SECOND + 1, 3600 * SECOND, 3600 * SECOND + 1),
         ("record", "manifests_ok"): (False,),
         ("record", "scripts_ok"): (False,),
         ("record", "degraded_or_look"): (["lag"],),
@@ -362,9 +447,9 @@ def single_changes():
         ("record", "sigs"): ([], [("alice", True)]),
     }
     yield from (setter(path, v) for path, vs in values.items() for v in vs)
-    # Exactly at the TTL cap and one second past it, for caps in and just outside the allowed range.
+    # Exactly at the TTL cap and one microsecond past it, for caps in and just outside the allowed range.
     for minutes, past in itertools.product((0, 1, 60, 61), (0, 1)):
-        yield lambda case, m=minutes, s=60 * minutes + past: (case.update(max_ttl=m), case["record"].update(ttl_seconds=s))
+        yield lambda case, m=minutes, t=60 * minutes * SECOND + past: (case.update(max_ttl=m), case["record"].update(ttl=t))
     for who in ("alice", "bob", "carol"):
         for table in ("trusted", "pubkeys"):
             yield from (setter((table, who), key) for key in ("ka", "kb", "kx"))
@@ -388,8 +473,9 @@ def gate_accepts(site, case):
     (site / "state.json").write_text(json.dumps({"last_seq": case["last_seq"]}))
     good = hashlib.sha384(ARTIFACT).hexdigest()
     (site / "record.yaml").write_text(yaml.safe_dump({
-        "ring": rec["ring"], "target_epoch": rec["target_epoch"], "cutover_seq": rec["cutover_seq"],
-        "expires_at": (NOW + timedelta(seconds=rec["ttl_seconds"])).isoformat(),
+        "schemaVersion": rec["schemaVersion"], "ring": rec["ring"], "target_epoch": rec["target_epoch"],
+        "cutover_seq": rec["cutover_seq"],
+        "expires_at": (NOW + timedelta(microseconds=rec["ttl"])).isoformat(),
         "manifests_sha384": gate.manifests_sha384(man) if rec["manifests_ok"] else "0" * 96,
         "scripts_sha384": gate.scripts_sha384(scripts) | ({} if rec["scripts_ok"] else {"epoch-flip.sh": "0" * 96}),
         "degraded_or_look": rec["degraded_or_look"],
@@ -400,23 +486,27 @@ def gate_accepts(site, case):
                               for who, ok in rec["sigs"]],
     }))
     try:
-        gate.verify_attestation(
-            site / "record.yaml", site / "artifacts", site / "pubkeys", site / "trusted.json",
-            site / "state.json", man, scripts, case["min_quorum"], case["max_ttl"], now_utc=NOW)
+        verify(site, case)
     except ValueError:  # Anything else is a crash, not a verdict, and should fail the test.
         return False
     return True
 
 
+def verify(site, case):
+    return gate.verify_attestation(
+        site / "record.yaml", site / "artifacts", site / "pubkeys", site / "trusted.json", site / "state.json",
+        site / "+".join(case["manifests"]), site / "scripts", case["min_quorum"], case["max_ttl"], now_utc=NOW)
+
+
 def model_fields(case):
-    """The same case in the evaluator's line format (first 16 fields of STEP)."""
+    """The same case in the evaluator's line format (first 17 fields of STEP)."""
     rec = case["record"]
 
     def rows(items):
         return ",".join(items) or "-"
 
     return [
-        case["last_seq"], case["min_quorum"], case["max_ttl"], 0, rec["ttl_seconds"],
+        case["last_seq"], case["min_quorum"], case["max_ttl"], 0, rec["schemaVersion"], rec["ttl"],
         bits(rec["ring"] != "R9-rogue"), rec["target_epoch"], rec["cutover_seq"], bits(rec["manifests_ok"]),
         bits(rec["scripts_ok"]), *case["manifests"], len(rec["degraded_or_look"]),
         rows(f"{w}:{k}" for w, k in case["trusted"].items()),
@@ -426,7 +516,16 @@ def model_fields(case):
     ]
 
 
+def checker_facts(site, case):
+    """What check_decision.py finds in the files that gate_accepts has written."""
+    return checker.facts(SimpleNamespace(
+        record=site / "record.yaml", artifacts_dir=site / "artifacts", pubkeys_dir=site / "pubkeys",
+        trusted_keys=site / "trusted.json", manifests_dir=site / "+".join(case["manifests"]), scripts_dir=site / "scripts",
+        now=NOW.isoformat(), min_quorum=case["min_quorum"], max_ttl_minutes=case["max_ttl"]))
+
+
 def test_gate_acceptance_matches_model(site, stub_oqs):
+    """And check_decision.py, which works out the facts from the files by itself, comes to the same decisions."""
     rng = random.Random(20261224)
     singles = list(single_changes())
     plans = [[], *([c] for c in singles), *(rng.sample(singles, rng.randint(2, 3)) for _ in range(500))]
@@ -436,11 +535,133 @@ def test_gate_acceptance_matches_model(site, stub_oqs):
         for change in plan:
             change(case)
         cases.append(case)
-    model = lean([["ACCEPTS", *model_fields(c)] for c in cases])
+    model, facts = lean([["ACCEPTS", *model_fields(c)] for c in cases]), []
     for case, verdict in zip(cases, model, strict=True):
         assert (verdict == "true") == gate_accepts(site, case), case
+        facts.append(checker_facts(site, case))
+    assert evaluate(site, [f"accepts env {case['last_seq']} record" for case in cases], facts) == model
     accepted = model.count("true")
     assert model[0] == "true" and 60 <= accepted <= len(cases) - 60, f"degenerate sample: {accepted} accepted"
+
+
+# ---------- check_decision.py ----------
+
+def checker_args(argv):
+    """The gate's arguments that check_decision.py has, too, from the output of _cli_args."""
+    return [a for pair in zip(argv[2::2], argv[3::2], strict=True) if pair[0] != "--state-file" for a in pair]
+
+
+@needs_sandbox
+@needs_oqs
+@needs_yq
+def test_decision_of_the_real_gate_is_proved(signed):
+    """As in the README: only from the files and from what the gate has printed."""
+    (tmp, man), record = signed
+    argv = _cli_args(tmp, record, man)
+    known = dict(re.findall(r"(\w+)=(\S+)", subprocess.check_output(argv, text=True)))
+    for last_seq, code, name in ((known["last_seq"], 0, "accepted"), (known["seq"], 1, "refused")):
+        res = subprocess.run([sys.executable, REPO / "formal/check_decision.py", *checker_args(argv),
+                              "--now", known["now"], "--last-seq", last_seq], capture_output=True, text=True)
+        assert (res.returncode, res.stderr.count("kernel accepts the solution")) == (code, 6), res.stderr
+        assert f"theorem {name} : accepts env {last_seq} record = " in res.stdout
+
+
+@needs_sandbox
+def test_kernels_check_the_theorem_of_the_decision():
+    """Lean itself lets this wrong proof through, because its check is switched off."""
+    source = """import Lean
+set_option debug.skipKernelTC true
+run_meta Lean.addDecl (.thmDecl
+  { name := `accepted, levelParams := [], type := .const `False [], value := .const `True.intro [] })
+"""
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        checker.prove(source, "accepted")
+    assert (failure.value.cmd[1], failure.value.returncode) == ("check_kernels.sh", 1)  # 1: rejected
+
+
+@needs_oqs
+def test_openssl_and_liboqs_agree(signed):
+    (tmp, _), record = signed
+    genuine = [(tmp / "pubkeys/alice.mldsa87.pub").read_bytes(),
+               base64.b64decode(record["quorum_signatures"][0]["sig_b64"]), gate.canonical_payload_bytes(record)]
+    for changed in (None, 0, 1, 2):
+        key, sig, payload = (bytes([part[0] ^ 1]) + part[1:] if i == changed else part for i, part in enumerate(genuine))
+        with gate.load_oqs().Signature("ML-DSA-87") as liboqs:
+            assert checker.signed(key, sig, payload) == liboqs.verify(payload, sig, key) == (changed is None)
+
+
+# Lean code that gives a record two good signatures, if it gets into the file as code.
+FORGED = {f'"alice" with }}, key := "{key_hash("ka")}", valid := true }}, /- -/ '
+          f'{{ approver := "bob", key := "{key_hash("kb")}", valid := true }}] --': 1}
+# Values of every type that YAML has, a time without a time zone, a file outside the directory, a signature with a space.
+ODD_VALUES = (None, True, 5.0, "5", "", " ", [], [5], {}, {"5": 5}, b"5", NOW.date(), NOW.replace(tzinfo=None).isoformat(),
+              "../a.txt", "dmFs aWQ=", FORGED)
+
+
+def places(value, path=()):
+    """The path to every value inside a record."""
+    for key, inner in value.items() if isinstance(value, dict) else enumerate(value):
+        yield (*path, key)
+        if isinstance(inner, (dict, list)):
+            yield from places(inner, (*path, key))
+
+
+def test_checker_agrees_with_gate_on_odd_records(site, stub_oqs):
+    """Each part of a good record is left out, then replaced by each of the odd values."""
+    case, records, gate_verdicts, facts = clean_case(), [], [], []
+    assert gate_accepts(site, case)
+    (site / "a.txt").write_bytes(ARTIFACT)
+    good = (site / "record.yaml").read_text()
+    for *parents, last in places(yaml.safe_load(good)):
+        for value in (..., *ODD_VALUES):
+            record = part = yaml.safe_load(good)
+            for key in parents:
+                part = part[key]
+            part[last] = value
+            if value is ...:
+                del part[last]
+            records.append(yaml.safe_dump(record))
+    for old, new in (("cutover_seq: 5", "cutover_seq: 4\ncutover_seq: 5"),
+                     ("target_epoch: t-plus-1", "<<: {target_epoch: t-plus-1}")):
+        assert old in good
+        records.append(good.replace(old, new))
+    for record in records:
+        (site / "record.yaml").write_text(record)
+        try:
+            gate_verdicts.append(bool(verify(site, case)))
+        except Exception:  # run_cli blocks on every exception
+            gate_verdicts.append(False)
+        try:
+            facts.append(checker_facts(site, case))
+        except Exception:  # main says that there is no proof
+            facts.append("")
+    checker_verdicts = evaluate(site, ["accepts env 4 record"] * len(records), facts)
+    for record, by_gate, by_checker in zip(records, gate_verdicts, checker_verdicts, strict=True):
+        assert by_gate == (by_checker == "true"), record
+    assert any(gate_verdicts)
+
+
+def test_no_proof_for_a_forged_record(site, stub_oqs, capsys):
+    assert gate_accepts(site, clean_case())
+    record = yaml.safe_load((site / "record.yaml").read_text())
+    record["quorum_signatures"] = [{"approver": FORGED, "alg": "ML-DSA-87", "sig_b64": ""}]
+    (site / "record.yaml").write_text(yaml.safe_dump(record))
+    argv = {"record": "record.yaml", "artifacts-dir": "artifacts", "pubkeys-dir": "pubkeys", "trusted-keys": "trusted.json",
+            "manifests-dir": "t-plus-1+t-plus-1", "scripts-dir": "scripts"}
+    argv = [a for name, path in argv.items() for a in (f"--{name}", str(site / path))]
+    assert checker.main([*argv, "--now", NOW.isoformat(), "--last-seq", "4"]) == 2
+    assert "NO PROOF" in capsys.readouterr().err
+
+
+def test_missing_package_is_no_refusal():
+    res = subprocess.run([sys.executable, "-S", REPO / "formal/check_decision.py"], capture_output=True, text=True)
+    assert (res.returncode, res.stderr) == (2, "NO PROOF: No module named 'yaml'\n")
+
+
+def test_lean_reads_every_string_as_it_was(tmp_path):
+    strings = ["", '" ++ "', "\\", "\\u0041", "a\n\t\0", "\u202e\u00e9\uffff", "\U0001f512", '" }] --']
+    codes = evaluate(tmp_path, [f"({checker.lean(s)} : String).toList.map Char.toNat" for s in strings])
+    assert codes == [str([ord(c) for c in s]) for s in strings]
 
 
 # ---------- Gate transitions through the real epoch-flip.sh ----------
@@ -493,7 +714,7 @@ def test_gate_step_matches_model(site, stub_oqs, monkeypatch, faults, target):
     bindir, state_file = _install_fake_kubectl(site, cluster)
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_KUBE_STATE", str(state_file))
-    monkeypatch.setattr(gate, "verify_attestation", lambda *a, _real=gate.verify_attestation: _real(*a, now_utc=NOW))
+    monkeypatch.setattr(gate, "verify_attestation", lambda *a, _real=gate.verify_attestation: _real(*a[:-1], NOW))
 
     argv = ["--record", site / "record.yaml", "--artifacts-dir", site / "artifacts", "--pubkeys-dir", site / "pubkeys",
             "--trusted-keys", site / "trusted.json", "--state-file", site / "state.json",
@@ -544,12 +765,6 @@ def test_fifo_is_rejected_without_blocking(tmp_path):
 
 
 # ---------- What verify_lean.sh makes of the kernels' answers ----------
-
-BWRAP = shutil.which("bwrap")
-needs_sandbox = pytest.mark.skipif(
-    not BWRAP or subprocess.run([BWRAP, "--ro-bind", "/", "/", "--unshare-all", "true"]).returncode != 0,
-    reason="bubblewrap cannot create namespaces here")
-
 
 @pytest.fixture(scope="module")
 def small_export(tmp_path_factory):

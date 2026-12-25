@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cutover_gate.py -- v12.4 fail-closed DFIR ring cutover gate.
+cutover_gate.py -- v12.5 fail-closed DFIR ring cutover gate.
 ASD ISM (post-2030) & NSA CNSA 2.0 aligned: ML-DSA-87 + SHA-384.
 Holds exclusive flock across private snapshot (manifests, scripts) -> verify -> validate -> seq-consume -> epoch-flip.
 """
@@ -31,6 +31,7 @@ RING_ALIASES = {}
 for _r in KNOWN_RINGS:
     RING_ALIASES[_r.lower()] = _r
     RING_ALIASES["ring" + _r[1:].lower()] = _r
+SCHEMA_VERSION = 1  # of the signed record; a change to its fields, or to what they mean, needs a new number
 LEGAL_EPOCHS = {"t", "t-plus-1"}
 ALLOWED_TAGS = {"[run]", "[manual]"}
 APPROVER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -247,6 +248,10 @@ def verify_attestation(
     if not isinstance(record, dict):
         raise ValueError("Attestation YAML must be a mapping.")
 
+    version = record.get("schemaVersion")
+    if type(version) is not int or version != SCHEMA_VERSION:  # to Python, true and 1.0 are equal to 1
+        raise ValueError(f"schemaVersion must be {SCHEMA_VERSION} (got {version!r})")
+
     ring = record.get("ring")
     if not isinstance(ring, str) or not ring.strip():
         raise ValueError("Attestation missing 'ring'.")
@@ -421,7 +426,7 @@ def _post_consume_exit(flip_returncode: int) -> int:
 
 
 def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None) -> int:
-    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.4, ML-DSA-87 + SHA-384).")
+    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.5, ML-DSA-87 + SHA-384).")
     ap.add_argument("--record", required=True, type=Path)
     ap.add_argument("--artifacts-dir", required=True, type=Path)
     ap.add_argument("--pubkeys-dir", required=True, type=Path)
@@ -453,11 +458,13 @@ def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None)
                 try:
                     _snapshot_manifests(args.manifests_dir, snap_dir)
                     _snapshot_scripts(scripts_dir, snap_scripts)
+                    now = datetime.now(timezone.utc)
                     epoch, seq = verify_attestation(
                         args.record, args.artifacts_dir, args.pubkeys_dir,
                         args.trusted_keys, args.state_file, snap_dir, snap_scripts,
-                        args.min_quorum, args.max_ttl_minutes, args.init_state,
+                        args.min_quorum, args.max_ttl_minutes, args.init_state, now,
                     )
+                    last_seq = _read_last_seq(args.state_file)
                 except Exception as exc:
                     print(f"GATE BLOCKED: {exc}", file=sys.stderr)
                     return 1
@@ -471,8 +478,11 @@ def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None)
                     print("GATE BLOCKED: validate-cnp.sh failed.", file=sys.stderr)
                     return 2
 
+                # What formal/check_decision.py needs to know besides the files that the gate has read.
                 # Flushed, so that a full log disk stops the gate here, before anything has changed.
-                print(f"ATTESTATION VERIFIED: epoch={epoch} seq={seq} alg={REQUIRED_SIG_ALG}", flush=True)
+                print(f"ATTESTATION VERIFIED: epoch={epoch} seq={seq} alg={REQUIRED_SIG_ALG} last_seq={last_seq} "
+                      f"now={now.isoformat()} min_quorum={args.min_quorum} max_ttl_minutes={args.max_ttl_minutes}",
+                      flush=True)
 
                 if not args.execute:
                     print("DRY-RUN COMPLETE: pass --execute to invoke epoch-flip.sh.")
