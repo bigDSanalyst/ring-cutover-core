@@ -31,7 +31,7 @@ What has to change here: the 14 rules in `manifests/`, `validate-cnp.sh` (it dem
 
 The Cilium agents of two nodes show each other a certificate from SPIRE for each pair of identities, that is, for each pair of label sets including `ring` and `epoch`. It is less than it sounds:
 
-- Nothing is encrypted, and there is no handshake per connection. Cilium's documentation lists that and a penetration test of the model as still to do.
+- Nothing is encrypted. Cilium's documentation lists a handshake for each connection and a penetration test of the model as still to do.
 - Every agent can get the certificates of [all identities](https://github.com/cilium/cilium/blob/v1.20.6/operator/auth/spire/client.go), so it does not help against whoever controls a node.
 
 ## What can take its place
@@ -43,7 +43,7 @@ The Cilium agents of two nodes show each other a certificate from SPIRE for each
 | **Istio** ([documentation](https://github.com/cilium/cilium/blob/v1.21.0-pre.5/Documentation/network/servicemesh/istio.rst)) | without sidecars as with ztunnel, so Istio would have to enforce them; with sidecars, every pod needs a service account token, which the guard refuses in R1-R4 | each pod, by its service account | yes | a second system to run and to check |
 | **Certificates in the applications**, issued by SPIRE | keep working | each pod, for every connection | yes | every application has to do it, and nothing here could check it |
 
-In strict mode, a node drops traffic from other nodes' pods that did not come through the tunnel. Its limits: each node publishes its key in its `CiliumNode` object, so whoever may change these objects can add a key; strict mode covers only network interfaces that Cilium manages and, for outgoing traffic, only IPv4. Neither WireGuard's key exchange nor SPIRE's certificates are post-quantum.
+In strict mode, a node drops traffic from other nodes' pods that did not come through the tunnel. Its limits: each node publishes its key in its `CiliumNode` object, so whoever may change these objects can add a key; strict mode covers only network interfaces that Cilium manages and, for outgoing traffic, only IPv4. WireGuard's key exchange is not post-quantum.
 
 ## Recommendation
 
