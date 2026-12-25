@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.4.1)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.4.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -75,8 +75,6 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 ## Upgrade from v12.3.0
 
-From v12.4.0, there is nothing to do: v12.4.1 changes only this README and the tests, and accepts the same records.
-
 1. In R1-R4, every pod now needs the settings below, or Kubernetes refuses it the next time it is created. It also refuses some types of volumes there, such as `nfs`. Change the workloads first. The next section shows how to find running pods that lack something; a `CronJob` or a workload scaled to zero has no pod to find.
 
    ```yaml
@@ -150,7 +148,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 ```bash
 # Is this the SHA384SUMS that was published with the release? (Use gh 2.93.0 or later: older versions leak your GitHub
 # token, CVE-2026-48501.)
-gh release verify-asset v12.4.1 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+gh release verify-asset v12.4.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 # Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```

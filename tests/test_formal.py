@@ -15,6 +15,7 @@ import itertools
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -602,3 +603,13 @@ def test_sha384sums_covers_every_tracked_file():
     tracked = set(subprocess.check_output(["git", "ls-files"], cwd=REPO, text=True).splitlines())
     listed = {line.split("  ", 1)[1] for line in (REPO / "SHA384SUMS").read_text().splitlines()}
     assert listed == tracked - {"SHA384SUMS"}
+
+
+def test_zenodo_record_names_this_version():
+    """Zenodo reads .zenodo.json at the tag of a release, where it can no longer be changed."""
+    readme = (REPO / "README.md").read_text()
+    version = re.search(r"\((v[\d.]+)\)$", readme.splitlines()[0])[1]
+    assert f"gh release verify-asset {version} SHA384SUMS" in readme
+    record = json.loads((REPO / ".zenodo.json").read_text())
+    links = {rel["relation"]: rel["identifier"] for rel in record["related_identifiers"]}
+    assert links["isSupplementTo"] == f"https://github.com/bigDSanalyst/ring-cutover-core/tree/{version}"
