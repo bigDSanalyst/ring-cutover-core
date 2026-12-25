@@ -4,7 +4,8 @@ Each test feeds the same raw input to both sides. Expected answers are never wri
 because a hand-written oracle only checks the model against its author.
 
 Needs the evaluator (`cd formal && lake build`), cel-python and yq. liboqs is not needed: signature
-validity is stubbed here, and real ML-DSA-87 is covered by test_cutover_gate.py.
+validity is stubbed here, and real ML-DSA-87 is covered by test_cutover_gate.py. cel-python stands in
+for the API server, and a real one is covered by scripts/live-kind-test.sh.
 """
 import base64
 import contextlib
@@ -14,6 +15,7 @@ import itertools
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -177,6 +179,28 @@ def admit_query(pod):
                  *(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
                  any("hostPath" in v for v in volumes)),
             *(",".join(map(row, spec.get(group, []))) or "-" for group in GROUPS)]
+
+
+def _has(self, exprlist):
+    """has(a.b.c) as in Kubernetes: an error if a.b is missing. cel-python says false, which hides a forgotten check."""
+    select = exprlist
+    while select.data != "member_dot":
+        [select] = select.children
+    parent, field = self.visit(select.children[0]), select.children[1]
+    return parent if isinstance(parent, celpy.CELEvalError) else celpy.celtypes.BoolType(field in parent)
+
+
+celpy.evaluation.Evaluator.macro_has_eval = _has
+
+
+def test_has_needs_the_parent():
+    """The answers of Kubernetes 1.31.4 and 1.38.0."""
+    env = celpy.Environment()
+    program = env.program(env.compile("has(object.a.b)"))
+    assert program.evaluate({"object": json_to_cel({"a": {"b": 1}})})
+    assert not program.evaluate({"object": json_to_cel({"a": {}})})
+    with pytest.raises(celpy.CELEvalError):
+        program.evaluate({"object": json_to_cel({})})
 
 
 @pytest.fixture(scope="module")
@@ -579,3 +603,13 @@ def test_sha384sums_covers_every_tracked_file():
     tracked = set(subprocess.check_output(["git", "ls-files"], cwd=REPO, text=True).splitlines())
     listed = {line.split("  ", 1)[1] for line in (REPO / "SHA384SUMS").read_text().splitlines()}
     assert listed == tracked - {"SHA384SUMS"}
+
+
+def test_zenodo_record_names_this_version():
+    """Zenodo reads .zenodo.json at the tag of a release, where it can no longer be changed."""
+    readme = (REPO / "README.md").read_text()
+    version = re.search(r"\((v[\d.]+)\)$", readme.splitlines()[0])[1]
+    assert f"gh release verify-asset {version} SHA384SUMS" in readme
+    record = json.loads((REPO / ".zenodo.json").read_text())
+    links = {rel["relation"]: rel["identifier"] for rel in record["related_identifiers"]}
+    assert links["isSupplementTo"] == f"https://github.com/bigDSanalyst/ring-cutover-core/tree/{version}"
