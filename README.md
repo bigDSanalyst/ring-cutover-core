@@ -59,15 +59,32 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 
 `formal/verify_lean.sh` scans the source, audits the axioms of everything in the compiled environment, and has the six kernels that come with Lean re-check the theorems (`lake check --paranoid`): Lean's own, a hardened build of it, `lean4lean`, `nanoda`, `con-leche` and its port `con-ron`. It needs `bubblewrap`. Its exit code separates a rejected proof (`1`) from a check that could not run (`2`) or whose kernel was killed (`3`).
 
-`tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation`, and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart.
+`tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation` and `check_decision.py` (see below), and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart.
 
 ```bash
 export PATH="$(bash formal/install_lean.sh)/bin:$PATH"
 bash formal/verify_lean.sh          # --full also re-checks all of Lean's Init
-pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
+pip install pyyaml pytest cel-python==0.5.0 'cryptography>=48' && pytest tests/test_formal.py
 ```
 
 `notebooks/ring_cutover_formal.ipynb` runs all of this in Colab.
+
+## Check a Decision of the Gate
+
+`formal/check_decision.py` finds out afterwards whether the rules accept a record, without trusting the gate. It reads the same files and works out the facts by itself: it computes every hash anew and checks the signatures with OpenSSL instead of `liboqs`. It writes the facts into a Lean file, together with the theorem `accepted` or `refused`, and all six kernels have to accept the proof.
+
+```bash
+pip install pyyaml 'cryptography>=48'
+bash formal/verify_lean.sh          # once per version: the theorems about the rules themselves
+python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artifacts --pubkeys-dir pubkeys \
+  --trusted-keys trusted_keys.json --manifests-dir manifests \
+  --now 2026-12-25T03:50:20.123456+00:00 --last-seq 4 > decision.lean
+```
+
+- Exit code `0` means that the rules accept the record, `1` that they refuse it, and `2` that there is no proof, for example because a field is malformed or a tool is missing.
+- Use another computer than the one with the gate, and your own copies of this bundle and of the trusted keys.
+- `--now` and `--last-seq` are the time of the decision and the last sequence number before it. No file shows them, but the gate prints them after `ATTESTATION VERIFIED`, along with its limits. Compare them with your own log: with a false time, a record that had expired looks valid, and with a false number, one that had been used before.
+- It covers the rules for the record. The gate also runs `validate-cnp.sh` on the manifests. You can do that yourself, too.
 
 ## Verification (`[run]` in CI)
 
@@ -150,12 +167,13 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 - The rules between the rings need Cilium 1.20 for now. Cilium calls the mutual authentication that they demand beta and incomplete, has deprecated it in 1.20 ([documentation](https://github.com/cilium/cilium/blob/v1.20.6/Documentation/network/servicemesh/mutual-authentication/mutual-authentication.rst)) and removes it in 1.21 ([cilium#50299](https://github.com/cilium/cilium/pull/50299)). The preview 1.21.0-pre.5 refuses to create or change such rules. Those already in the cluster still decide who may talk to whom, but nobody has to prove their identity any more. The flip refuses to run there.
 - Only the approvals are signed with a post-quantum algorithm. An ordinary API server has classical certificates, and whether connections to it use a post-quantum key exchange depends on the versions on both sides. Mutual authentication does not encrypt the traffic between the rings; the bundle neither turns encryption on nor checks it.
 - The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. They run the compiled model and so trust Lean's compiler, too; the six kernels check only the proofs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
+- The proof of a decision covers the step from the facts to the decision, not the facts. `check_decision.py` reads YAML and JSON with the same libraries as the gate, so a fault in one of them can mislead both.
 - R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
 - R1-R4 are on `restricted`. It still allows the capability `NET_BIND_SERVICE` and, from Kubernetes 1.35 on, containers that run as root if their pod has a user namespace of its own (`hostUsers: false`).
 - `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`.
 - Both levels are Kubernetes' own code: the Lean model does not cover them, and their rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
 - The guard and the levels see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule. If they break `ring-label-integrity-guard`, any update to them is refused; if they break their level, a new image or a debug container; if they break `ring-capability-guard`, only a debug container.
-- Attestation signatures bind the manifests, the `[run]` artifacts and the three scripts of a cutover, but the gate cannot vouch for itself: whoever can change `cutover_gate.py` can also remove its checks. Only a check from outside finds that (see "Verify Bundle Integrity"). `bash`, Python, PyYAML, `liboqs`, `yq` and `kubectl` are not covered at all.
+- Attestation signatures bind the manifests, the `[run]` artifacts and the three scripts of a cutover, but the gate cannot vouch for itself: whoever can change `cutover_gate.py` can also remove its checks. Only a check from outside finds that (see "Check a Decision of the Gate" and "Verify Bundle Integrity"). `bash`, Python, PyYAML, `liboqs`, `yq` and `kubectl` are not covered at all.
 - `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository. What proves its origin is the attestation that GitHub issues for the release.
 - The drift check reads one object after the other, before the flip and again after it. A change that is undone before the second check, or made after it, goes unnoticed. Each JSON-patch is atomic for its own policy only.
 

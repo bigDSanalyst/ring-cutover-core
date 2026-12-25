@@ -483,6 +483,19 @@ def test_cli_happy(signed):
     assert r.returncode == 0, r.stderr
     assert "DRY-RUN COMPLETE" in r.stdout
 
+@needs_yq
+def test_cli_prints_what_check_decision_needs(world, monkeypatch, capsys):
+    """The time that it has compared with, the last sequence number and the limits are in none of the signed files."""
+    tmp, man = world
+    times = []
+    monkeypatch.setattr(gate, "verify_attestation", lambda *args: times.append(args[-1]) or ("t-plus-1", 5))
+    (tmp/"state.json").write_text('{"last_seq": 4}')
+    argv = _cli_args(tmp, {}, man, ["--min-quorum", "3", "--max-ttl-minutes", "10"])[2:]
+    assert gate.run_cli(argv) == 0
+    [now] = times
+    assert abs(datetime.now(timezone.utc) - now) < timedelta(minutes=1)
+    assert f" last_seq=4 now={now.isoformat()} min_quorum=3 max_ttl_minutes=10\n" in capsys.readouterr().out
+
 @needs_oqs
 @needs_yq
 def test_cli_execute_advances_state_and_blocks_replay(signed, capsys):

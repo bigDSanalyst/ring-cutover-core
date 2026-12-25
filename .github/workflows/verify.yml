@@ -69,7 +69,7 @@ jobs:
           # `lake check` sandboxes with bwrap, which needs unprivileged user namespaces. -e: older or
           # newer kernels may not have this switch; check_kernels.sh reports it if bwrap still cannot start.
           sudo sysctl -qe kernel.apparmor_restrict_unprivileged_userns=0
-          pip install -q "cel-python==0.5.0"
+          pip install -q "cel-python==0.5.0" "cryptography>=48"
           echo "$(bash formal/install_lean.sh)/bin" >> "$GITHUB_PATH"
 
       # Pull requests check our theorems and all they depend on; main re-checks all of Lean's Init too.

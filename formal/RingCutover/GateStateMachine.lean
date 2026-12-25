@@ -5,7 +5,8 @@ import RingCutover.PolicyGraph
 `scripts/epoch-flip.sh` (two sequential patches, barrier, rollback with read-back).
 
 Hashing and ML-DSA-87 are abstracted to Boolean outcomes per artifact or signature. The
-arithmetic, ordering and counting around them is modelled on the actual values.
+arithmetic, ordering and counting around them is modelled on the actual values. Times are in
+microseconds, because Python's `datetime` has no smaller step.
 -/
 
 namespace RingCutover
@@ -31,7 +32,6 @@ structure Env where
   /-- Pinned `approver -> public key hash` pairs. -/
   trusted : List (Prod String String)
 
-/-- Times are in seconds. -/
 structure Record where
   ringKnown : Bool
   target : Option Epoch
@@ -58,7 +58,7 @@ def accepts (env : Env) (lastSeq : Nat) (r : Record) : Bool :=
   decide (2 <= env.minQuorum) && decide (1 <= env.maxTtlMinutes) &&
   decide (env.maxTtlMinutes <= 60) && r.ringKnown &&
   decide (1 <= r.seq) && decide ((lastSeq : Int) < r.seq) &&
-  decide (env.now <= r.expires) && decide (r.expires - env.now <= env.maxTtlMinutes * 60) &&
+  decide (env.now <= r.expires) && decide (r.expires - env.now <= env.maxTtlMinutes * 60000000) &&
   r.manifestHashOk && r.scriptsHashOk && r.degraded == 0 && evidenceOk r.checks &&
   sigsOk env r.sigs && decide (env.minQuorum <= r.sigs.length) &&
   r.target == some r.manifests.r0 && r.target == some r.manifests.r2
@@ -82,7 +82,7 @@ theorem accepts_quorum (env : Env) (lastSeq : Nat) (r : Record)
 /-- An accepted record is unexpired and at most one hour from expiry, whatever TTL is configured. -/
 theorem accepts_fresh (env : Env) (lastSeq : Nat) (r : Record)
     (h : accepts env lastSeq r = true) :
-    env.now <= r.expires /\ r.expires <= env.now + 3600 := by
+    env.now <= r.expires /\ r.expires <= env.now + 3600000000 := by
   simp only [accepts, Bool.and_eq_true, decide_eq_true_eq] at h
   omega
 
@@ -320,7 +320,7 @@ def sampleEnv : Env :=
     trusted := [("alice", "ka"), ("bob", "kb")] }
 
 def sampleRecord : Record :=
-  { ringKnown := true, target := some .tPlus1, seq := 1, expires := 600, manifestHashOk := true,
+  { ringKnown := true, target := some .tPlus1, seq := 1, expires := 600000000, manifestHashOk := true,
     scriptsHashOk := true, manifests := { r0 := .tPlus1, r2 := .tPlus1 }, degraded := 0,
     checks := [{ id := "c", passed := true, run := true, artifactOk := true }],
     sigs := [{ approver := "alice", key := "ka", valid := true },
