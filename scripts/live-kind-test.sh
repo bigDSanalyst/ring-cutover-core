@@ -4,9 +4,11 @@
 # Flips the remaining [LOOK] items to [run]:
 #   1. kubectl apply --dry-run=server against real Cilium CRDs
 #   2. Pod Security levels baseline (R0) and restricted (R1-R4) and, each on its own, the policies of the admission
-#      guard (spoofing, tokens, node access, hostPort, capabilities, token Secrets) in all 5 rings
-#   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed, OLD_EPOCH / R4->R1 / unlabeled / external DNS / internet dropped)
-#   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion
+#      guard (spoofing, tokens, certificates, node access, hostPort, capabilities, token Secrets) in all 5 rings
+#   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed and authenticated, OLD_EPOCH / R4->R1 / unlabeled / external DNS /
+#      internet dropped)
+#   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion + refusal while Cilium does not enforce
+#      the rules of a ring pod, also after a restart of the agents during policy changes
 set -euo pipefail
 
 wait_tcp_allow() {
@@ -507,6 +509,19 @@ grep -q "labels drifted" /tmp/flip-labels.out || { echo "FAIL: flip stopped, but
 kubectl apply -f manifests/namespaces.yaml
 echo "  OK: epoch-flip.sh refused to run without the Pod Security labels."
 
+# Nor may it start while Cilium only logs what breaks the rules of a ring pod.
+R2_NODE=$(kubectl -n ring2-inventory get pod r2-svc -o jsonpath='{.spec.nodeName}')
+R2_AGENT=$(kubectl -n kube-system get pods -l k8s-app=cilium --field-selector "spec.nodeName=$R2_NODE" -o name)
+audit_mode() {
+  kubectl -n kube-system exec "$R2_AGENT" -c cilium-agent -- cilium-dbg endpoint config \
+    "$(kubectl -n ring2-inventory get cep r2-svc -o jsonpath='{.status.id}')" "PolicyAuditMode=$1"
+}
+audit_mode Enabled
+expect_refused "pods without rules in both directions: ['ring2-inventory/r2-svc']" \
+  bash scripts/epoch-flip.sh t manifests
+audit_mode Disabled
+echo "  OK: epoch-flip.sh refused to run while a ring pod was in audit mode."
+
 # Rollback first: the r0 patch reaches the API server, but kubectl reports failure (as when the reply is lost).
 mkdir "$GATE_TMP/lossy"
 cat > "$GATE_TMP/lossy/kubectl" <<EOF
@@ -591,6 +606,21 @@ wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443
 if kubectl -n ring4-edge exec r4-new -- nc -zv -w 3 r2-svc.ring2-inventory.svc.cluster.local 8443 >/dev/null 2>&1; then
   echo "FAIL: post-flip OLD_EPOCH (t-plus-1) still reached R2:8443!" >&2; exit 1
 fi
+# The agents restart while a policy that has nothing to do with the rings keeps changing. If a ring pod does not get its
+# rules back, the next flip refuses. This happens with Cilium 1.20.2 to 1.20.4 (cilium/cilium#49091).
+kubectl create -f - <<< '{ "apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy",
+  "metadata": { "name": "other", "namespace": "default" },
+  "spec": { "endpointSelector": { "matchLabels": { "app": "other" } }, "ingress": [{}] } }'
+kubectl -n kube-system rollout restart ds/cilium
+port=0
+while kubectl -n default patch cnp other --type=merge \
+  -p '{ "spec": { "ingress": [{ "toPorts": [{ "ports": [{ "port": "'$((++port))'" }] }] }] } }' >/dev/null 2>&1; do :; done &
+kubectl -n kube-system rollout status ds/cilium --timeout=3m
+sleep 5
+kill -0 $! || { echo "FAIL: the policy changes stopped before the agents were back!" >&2; exit 1; }
+kubectl -n default delete cnp other  # also ends the loop
+wait
+
 # Flip back, while a policy that nobody signed appears in R1 as soon as the script waits for an agent.
 mkdir "$GATE_TMP/late"
 cat > "$GATE_TMP/late/kubectl" <<EOF
@@ -607,5 +637,6 @@ PATH="$GATE_TMP/late:$PATH" bash scripts/epoch-flip.sh t-plus-1 manifests >/tmp/
 if [ "$RC" -ne 7 ] || ! grep -q "extra=\[('ring1-store-ot', 'late')\]" /tmp/flip-late.out; then
   echo "FAIL: flip exited $RC, expected 7 for a policy that appeared meanwhile:" >&2; cat /tmp/flip-late.out >&2; exit 1
 fi
+echo "  OK: the ring pods kept their rules when the agents restarted during policy changes."
 echo "  OK: epoch-flip.sh reported a policy that appeared during the flip."
 echo "PASS: live cluster CRD dry-run, admission guard, datapath/DNS canary, and epoch-flip barrier verified."

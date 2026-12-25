@@ -1019,18 +1019,32 @@ if "exec" in a:
     # Only the last agent can be at fault, so that asking the first one is not enough.
     last = a[a.index("exec") + 1] == st["cilium_pods"][-1]
     rev = st["rev0"] if last and st.get("stale") else st["rev"]
-    if cmd[:3] == ["cilium-dbg", "policy", "get"]:
+    if cmd == ["cilium-dbg", "policy", "get", "-o", "json"]:
+        rules = [{"Labels": [{"key": k, "value": v, "source": "k8s"} for k, v in labels.items()]}
+                 for labels in st["origins"] + (st.get("last_origins", []) if last else [])]
+        if last and st.get("no_answer"):
+            sys.exit(1)
+        out({"policy": json.dumps(rules), "revision": rev})
+    if cmd == ["cilium-dbg", "policy", "get"]:
         store = [st[table] for table in (st["store"] if last else ["cnp"])]
         if not store:
             sys.exit(1)
         sys.stdout.write(json.dumps(store, indent=1) + "\nRevision: %d\n" % rev); sys.exit(0)
     if cmd[:3] == ["cilium-dbg", "policy", "wait"]:
         sys.exit(0 if rev >= int(cmd[3]) else 1)
+    if cmd == ["cilium-dbg", "status", "-o", "jsonpath={.auth-certificate-provider.state}"]:
+        state = st["auth"] if last else "Ok"
+        sys.stdout.write(state or ""); sys.exit(state is None)  # None: Cilium 1.21 has no such field
+    if cmd[:3] == ["cilium-dbg", "endpoint", "list"]:
+        # The first agent has the first pod, the last one the others. Every node has endpoints without an address, too.
+        first, *others = st["rules"].items()
+        sys.stdout.write("none  \n\n" + "".join(f"{rules} {ip} \n" for ip, rules in (others if last else [first])))
+        sys.exit(0)
     sys.exit(64)
 if "patch" in a:
     with open(a[a.index("--patch-file") + 1]) as fh:
         ops = json.load(fh)
-    key = ns + "/" + a[a.index("cnp") + 1]
+    key = ns + "/" + a[a.index("ciliumnetworkpolicies.cilium.io") + 1]
     if [key, ops[-1]["value"]] in st.get("fail_patches", []):
         sys.stderr.write("error: injected patch failure\n"); sys.exit(1)
     obj = {"spec": st["cnp"][key]}
@@ -1058,20 +1072,26 @@ if "get" in a:
     if kind in st.get("fail_get", []):
         sys.exit(1)
     if kind == "pods":
-        sel = a[a.index("-l") + 1]
+        if ns == "kube-system" and a[-1] == "json":
+            out({"items": [{"metadata": {"name": p}} for p in st["cilium_pods"]]})
         if ns == "kube-system":
             sys.stdout.write("".join(p + "\n" for p in st["cilium_pods"]))
-        elif sel.split("epoch=")[1] in st["ready_epochs"]:
+        elif a[-1] == "json":
+            out({"items": [{"metadata": {"name": k.split("/")[1]}, "status": v}
+                           for k, v in st["pods"].items() if k.split("/")[0] == ns]})
+        elif a[a.index("-l") + 1].split("epoch=")[1] in st["ready_epochs"]:
             sys.stdout.write("True\n")
         sys.exit(0)
-    if kind == "ccnp":
+    if kind == "ciliumclusterwidenetworkpolicies.cilium.io":
         out({"items": st["ccnp"]})
     name = a[a.index("get") + 2]
-    if kind == "cnp" and name != "-o":
+    if kind == "ciliumnetworkpolicies.cilium.io" and name != "-o":
         if st.get("fail_read_back"):
             sys.exit(1)
+        if a[-1] != "json":
+            sys.stdout.write(st["cnp"][ns + "/" + name]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"]); sys.exit(0)
         out({"spec": st["cnp"][ns + "/" + name]})
-    if kind == "cnp":
+    if kind == "ciliumnetworkpolicies.cilium.io":
         out(items("cnp", ns))
     if kind == "networkpolicy":
         out(items("netpol", ns))
@@ -1082,7 +1102,18 @@ if "get" in a:
 sys.exit(64)
 """
 
+# Nobody waits here. Instead, the cluster moves on to the state "after_sleep", if it has one.
+FAKE_SLEEP = r"""
+import json, os
+with open(os.environ["FAKE_KUBE_STATE"], "r+") as fh:
+    st = json.load(fh)
+    st.update(st.pop("after_sleep", {}))
+    fh.seek(0); fh.truncate(); json.dump(st, fh)
+"""
+
 R4_KEYS = ("ring0-identity/r0-allow-r4-edge", "ring2-inventory/r2-allow-r4-edge")
+RULES = {"10.0.0.1": "both", "10.0.0.2": "both", "fd00::4": "both"}  # what the agents enforce for each address
+ORIGIN = "io.cilium.k8s.policy.derived-from"
 
 def _fake_cluster(old_epoch="t"):
     """Live state = repo manifests with the R4 ingress epoch still at old_epoch, plus modelled API-server defaults."""
@@ -1109,18 +1140,26 @@ def _fake_cluster(old_epoch="t"):
                     match = spec["matchResources"]
                 match.update({"matchPolicy": "Equivalent", "objectSelector": {}})
     for k in R4_KEYS:
-        cnp[k]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] = old_epoch
+        _set_epoch({"cnp": cnp}, k, old_epoch)
     return {
         "cnp": cnp, "cnp0": copy.deepcopy(cnp), "store": ["cnp"], "netpol": netpol, "guards": guards, "ccnp": [],
         "ns_labels": ns_labels,
-        "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10,
+        "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10, "auth": "Ok",
+        "rules": dict(RULES), "origins": [{ORIGIN: "CiliumNetworkPolicy"}, {ORIGIN: "NetworkPolicy"}],
+        "pods": {
+            "ring1-store-ot/r1": {"phase": "Running", "podIP": "10.0.0.1"},
+            "ring2-inventory/r2": {"phase": "Pending", "podIP": "10.0.0.2"},  # its init containers are running
+            "ring4-edge/r4": {"phase": "Running", "podIP": "fd00::4"},
+            "ring3-pii/finished": {"phase": "Succeeded", "podIP": "10.0.0.3"},
+            "ring3-pii/no-node-yet": {"phase": "Pending"},
+        },
     }
 
 def _install_fake_kubectl(tmp_path, st):
     bindir = tmp_path / "fakebin"; bindir.mkdir(exist_ok=True)
-    k = bindir / "kubectl"
-    k.write_text("#!" + sys.executable + "\n" + FAKE_KUBECTL)
-    k.chmod(0o755)
+    for name, code in (("kubectl", FAKE_KUBECTL), ("sleep", FAKE_SLEEP)):
+        (bindir / name).write_text("#!" + sys.executable + "\n" + code)
+        (bindir / name).chmod(0o755)
     sf = tmp_path / "kube_state.json"; sf.write_text(json.dumps(st))
     return bindir, sf
 
@@ -1133,6 +1172,9 @@ def _run_with_cluster(tmp_path, st, cmd, stdout=subprocess.PIPE, stderr=subproce
 
 def _run_flip(tmp_path, st, epoch="t-plus-1", man=MANIFESTS, **log):
     return _run_with_cluster(tmp_path, st, ["bash", str(REPO/"scripts"/"epoch-flip.sh"), epoch, str(man)], **log)
+
+def _set_epoch(st, key, epoch):
+    st["cnp"][key]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] = epoch
 
 def _live_epochs(st):
     return [st["cnp"][k]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] for k in R4_KEYS]
@@ -1251,15 +1293,30 @@ def test_flip_without_signed_guard_blocked(tmp_path):
     assert _live_epochs(after) == ["t", "t"]
 
 @pytest.mark.parametrize("change, code, message", [
-    ({"fail_get": ["ccnp"]}, 1, "'get', 'ccnp'"),
+    ({"fail_get": ["ciliumclusterwidenetworkpolicies.cilium.io"]}, 1, "'get', 'ciliumclusterwidenetworkpolicies.cilium.io'"),
     ({"ready_epochs": ["t"]}, 3, "no Ready R4 pods with epoch=t-plus-1"),
     ({"netpol": {}}, 4, "live NetworkPolicy inventory drifted"),
     ({"fail_get": ["networkpolicy"]}, 4, "kubectl -n ring0-identity get networkpolicy failed"),
-    ({"cilium_pods": []}, 5, "no Cilium agent pods"),
+    ({"cilium_pods": []}, 4, "both directions: ['ring1-store-ot/r1', 'ring2-inventory/r2', 'ring4-edge/r4'], agents"),
+    ({"cilium_pods": [], "pods": {}}, 5, "no Cilium agent pods"),
+    ({"auth": "Failure"}, 4, "both directions: [], agents without a connection to SPIRE: ['cilium-b'], rules from elsewhere: []"),
+    ({"auth": None}, 4, "both directions: [], agents without a connection to SPIRE: ['cilium-b'], rules from elsewhere: []"),
+    ({"rules": {**RULES, "10.0.0.2": "none"}}, 4, "both directions: ['ring2-inventory/r2'], agents"),
+    ({"rules": {**RULES, "10.0.0.2": "ingress"}}, 4, "both directions: ['ring2-inventory/r2'], agents"),
+    ({"rules": {**RULES, "fd00::4": "audit-both"}}, 4, "both directions: ['ring4-edge/r4'], agents"),
+    ({"rules": {"10.0.0.1": "both"}}, 4, "both directions: ['ring2-inventory/r2', 'ring4-edge/r4'], agents"),
+    ({"last_origins": [{ORIGIN: "ClusterNetworkPolicy", "io.cilium.k8s.policy.name": "open"}]}, 4,
+     "SPIRE: [], rules from elsewhere: [\"{'io.cilium.k8s.policy.derived-from': 'ClusterNetworkPolicy', "),
+    ({"last_origins": [{"filename": "open.yaml", "policy-derived-from": "CiliumNetworkPolicy"}]}, 4,
+     "SPIRE: [], rules from elsewhere: [\"{'filename': 'open.yaml', "),
+    ({"last_origins": [{}]}, 4, "SPIRE: [], rules from elsewhere: ['{}']"),
+    ({"no_answer": True}, 4, "SPIRE: [], rules from elsewhere: ['unknown, no answer from cilium-b']"),
     ({"store": []}, 5, "could not read numeric policy revision from cilium-b"),
     ({"store": ["cnp0"]}, 5, "cilium-b policy store does not reflect epoch=t-plus-1"),
     ({"store": ["cnp", "cnp0"]}, 5, "cilium-b policy store still admits epoch=t"),
-], ids=["ccnp-unreadable", "no-ready-r4-pod", "netpol-missing", "netpol-unreadable", "no-agent", "agent-unreadable",
+], ids=["ccnp-unreadable", "no-ready-r4-pod", "netpol-missing", "netpol-unreadable", "no-agent", "no-agent-no-pod", "no-spire",
+        "no-authentication", "rules-lost", "one-direction", "audit-mode", "pods-older-than-cilium",
+        "cluster-network-policy", "file-on-a-node", "rule-without-origin", "store-unreadable", "agent-unreadable",
         "agent-lacks-new-epoch", "agent-keeps-old-epoch"])
 def test_flip_failure_keeps_the_old_epoch(tmp_path, change, code, message):
     r, after = _run_flip(tmp_path, {**_fake_cluster(), **change})
@@ -1278,13 +1335,40 @@ def test_flip_failure_keeps_the_old_epoch(tmp_path, change, code, message):
     ("live ValidatingAdmissionPolicyBinding ",
      lambda st: st["guards"][SECRET_GUARD + "-binding"].update(validationActions=["Audit"])),
     ("kubectl get ns ring0-identity failed", lambda st: st.update(fail_get=["ns"])),
-], ids=["ccnp", "new-cnp", "changed-cnp", "flipped-cnp", "netpol", "namespace", "guard", "binding", "unreadable"])
+    ("both directions: ['ring1-store-ot/r1']", lambda st: st["rules"].update({"10.0.0.1": "none"})),
+], ids=["ccnp", "new-cnp", "changed-cnp", "flipped-cnp", "netpol", "namespace", "guard", "binding", "unreadable", "rules"])
 def test_flip_reports_what_changed_meanwhile(tmp_path, message, change):
     late = _fake_cluster(old_epoch="t-plus-1"); change(late)
     del late["rev"], late["rev0"]
     r, after = _run_flip(tmp_path, {**_fake_cluster(), "late": late})
     assert r.returncode == 7
     assert message in r.stderr
+    assert _live_epochs(after) == ["t-plus-1", "t-plus-1"]
+
+@pytest.mark.parametrize("epoch", ["t", "t-plus-1"])
+def test_check_accepts_a_cluster_on_either_epoch(tmp_path, epoch):
+    r, after = _run_flip(tmp_path, {**_fake_cluster(old_epoch=epoch), "ready_epochs": []}, epoch="check")
+    assert r.returncode == 0, r.stderr
+    assert f"on epoch={epoch}, and Cilium enforces" in r.stdout
+    assert after["rev"] == after["rev0"]  # nothing was patched
+
+@pytest.mark.parametrize("message, change", [
+    ("both directions: ['ring2-inventory/r2']", lambda st: st["rules"].update({"10.0.0.2": "none"})),
+    ("live NetworkPolicy inventory drifted", lambda st: st["netpol"].popitem()),
+    ("live CNP ring0-identity/r0-allow-r4-edge", lambda st: _set_epoch(st, R4_KEYS[0], "t-plus-1")),
+    ("R2 admits R4 pods with epoch='any'", lambda st: [_set_epoch(st, k, "any") for k in R4_KEYS]),
+], ids=["rules-lost", "drift", "split-epochs", "unknown-epoch"])
+def test_check_reports_what_is_wrong(tmp_path, message, change):
+    st = _fake_cluster(); change(st)
+    r, after = _run_flip(tmp_path, st, epoch="check")
+    assert r.returncode == 4
+    assert message in r.stderr
+    assert after["rev"] == after["rev0"]
+
+def test_flip_waits_for_an_agent_that_has_just_started(tmp_path):
+    starting = {"auth": "", "rules": dict.fromkeys(RULES, "none"), "after_sleep": {"auth": "Ok", "rules": RULES}}
+    r, after = _run_flip(tmp_path, {**_fake_cluster(), **starting})
+    assert r.returncode == 0, r.stderr
     assert _live_epochs(after) == ["t-plus-1", "t-plus-1"]
 
 def test_flip_stale_agent_rolls_back(tmp_path):

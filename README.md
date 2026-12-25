@@ -24,6 +24,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - `--require-cluster` fails closed if `kubectl apply --dry-run=server` cannot reach a cluster.
 - **Live Drift Check & Atomic Epoch Flip (`scripts/epoch-flip.sh`):**
   - Full-cluster live-vs-disk drift check across all 5 ring namespaces, before the flip and again after it: `CiliumNetworkPolicy` specs, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, and every `ValidatingAdmissionPolicy` and `Binding` of the guard.
+  - The same check asks every Cilium agent whether the policies are in force: each running ring pod must be restricted in both directions, each agent must be connected to SPIRE, and none may apply rules from elsewhere, such as those of a `ClusterNetworkPolicy`. `bash scripts/epoch-flip.sh check` runs only the drift check and changes nothing.
   - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure, confirmed by reading the live specs back (a failed `kubectl patch` may still have been applied).
   - The exit code says which epoch is live:
 
@@ -72,7 +73,7 @@ pip install pyyaml pytest cel-python==0.5.0 && pytest tests/test_formal.py
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026"), live datapath/DNS/internet/air-gap checks, the capabilities that the runtime leaves to the canary pods, a flip refused because the Pod Security labels are missing, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, live replay rejection, and a flip that reports a policy added meanwhile.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
 
 ## Upgrade from v12.3.0
 
@@ -117,7 +118,9 @@ for ns in ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
 done
 ```
 
-None of them changes anything. Whether to delete the pods, to drain their nodes or to accept the risk is up to the operator. A deleted pod of a `Job` stops, but stays listed as `Terminating` if it breaks `ring-label-integrity-guard`: Kubernetes has to update the pod to release it, and the guard refuses that.
+None of them changes anything. The same goes for `bash scripts/epoch-flip.sh check`, which finds running pods for which Cilium does not enforce the network policies. Run it after every restart or update of Cilium.
+
+Whether to delete pods that break the rules, to drain their nodes or to accept the risk is up to the operator. A deleted pod of a `Job` stops, but stays listed as `Terminating` if it breaks `ring-label-integrity-guard`: Kubernetes has to update the pod to release it, and the guard refuses that.
 
 ## Threats of 2026
 
