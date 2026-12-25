@@ -64,22 +64,24 @@ def showEdge (e : Edge) : String :=
 
 def showEdges (es : List Edge) : String := ",".intercalate (es.map showEdge)
 
-/-- `privileged:hostPort:added:dropped`, with the names of the capabilities joined by `+`. -/
+/-- Names joined by `+`. -/
+def parseNames (s : String) : List String := if s == "-" then [] else s.splitOn "+"
+
+/-- `privileged:hostPort:added:dropped`, the last two being names of capabilities. -/
 def parseContainers (s : String) : Option (List Container) := do
-  let caps (s : String) : List String := if s == "-" then [] else s.splitOn "+"
   (<- parseRows 4 s).mapM fun
     | [privileged, hostPort, added, dropped] => do
       some { privileged := (<- parseBool privileged), hostPort := (<- parseBool hostPort),
-             addedCaps := caps added, droppedCaps := caps dropped }
+             addedCaps := parseNames added, droppedCaps := parseNames dropped }
     | _ => none
 
 def evalAdmit : List String -> Option String
-  | [ring, ringLabel, epochLabel, token, flags, containers, initContainers, ephemeralContainers] => do
-    let [projectedToken, hostNetwork, hostPID, hostIPC, hostPath] <- parseBits flags | none
+  | [ring, ringLabel, epochLabel, token, projected, flags, containers, initContainers, ephemeralContainers] => do
+    let [hostNetwork, hostPID, hostIPC, hostPath] <- parseBits flags | none
     let automountToken <- if token == "-" then some none else (parseBool token).map some
     let pod : Pod := {
       ring := (<- parseRing ring), ringLabel := parseLabel ringLabel,
-      epochLabel := parseLabel epochLabel, automountToken, projectedToken,
+      epochLabel := parseLabel epochLabel, automountToken, projected := parseNames projected,
       hostNetwork, hostPID, hostIPC, hostPath, containers := (<- parseContainers containers),
       initContainers := (<- parseContainers initContainers),
       ephemeralContainers := (<- parseContainers ephemeralContainers) }

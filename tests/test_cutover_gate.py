@@ -9,6 +9,7 @@ GATE = REPO / "scripts" / "cutover_gate.py"
 MANIFESTS = REPO / "manifests"
 SCRIPTS = REPO / "scripts"
 RINGS = ["r0-identity", "r1-store-ot", "r2-inventory", "r3-pii", "r4-edge"]
+NAMESPACES = ["ring" + ring[1:] for ring in RINGS]
 LEVELS = {ring: "baseline" if ring == "r0-identity" else "restricted" for ring in RINGS}
 ENFORCE = "pod-security.kubernetes.io/enforce"
 POD_GUARD, SECRET_GUARD, CAPABILITY_GUARD = GUARDS = (
@@ -1216,7 +1217,9 @@ WEAKER_POLICY = {
 WEAKER_BINDING = {
     "audit-only": _set("validationActions", ["Audit"]),
     "other-policy": _set("policyName", "other"),
-    "fewer-rings": _set("matchResources", "namespaceSelector", "matchExpressions", 0, "values", RINGS[1:]),
+    "fewer-rings": _set("matchResources", "namespaceSelector", "matchExpressions", 0, "values", NAMESPACES[1:]),
+    "by-ring-label": _set("matchResources", "namespaceSelector", "matchExpressions",
+                          [{"key": "ring", "operator": "In", "values": RINGS}]),
     "exceptions": _set("matchResources", "excludeResourceRules", [{"operations": ["*"]}]),
     "selector": _set("matchResources", "objectSelector", {"matchLabels": {"x": "y"}}),
 }
@@ -1495,7 +1498,8 @@ def test_mutant_vap_missing_ephemeralcontainers_blocked(tmp_path):
 
 @needs_yq
 @pytest.mark.parametrize("old, new", [
-    ("!has(s.serviceAccountToken)", "true"), ("!has(p.hostPort)", "true"), ("|SYS_PTRACE", ""),
+    ("has(s.configMap)", "has(s.podCertificate)"), ("has(s.configMap)", "!has(s.serviceAccountToken)"),
+    ("!has(p.hostPort)", "true"), ("|SYS_PTRACE", ""),
     ("(?i)", ""), ("(CAP_)?", ""), ("[^A-Za-z_]", "[^A-Za-z_ ]"),
     ("!= 'kubernetes.io/service-account-token'", "!= 'kubernetes.io/token'"), ("request.operation == 'UPDATE' &&", ""),
     ("'ALL' in", "true ||"), ("n == 'NET_BIND_SERVICE'", "n != 'SYS_ADMIN'"),

@@ -131,8 +131,8 @@ if live_np != disk_np:
 
 for ns in RING_NS:
     labels = (kget("get", "ns", ns).get("metadata") or {}).get("labels") or {}
-    # Kubernetes and other tools add labels of their own. Only these decide what is enforced: `ring` binds the guard,
-    # and an old enforce-version would weaken the Pod Security level.
+    # Kubernetes and other tools add labels of their own, so compare only `ring` and those of Pod Security: also
+    # enforce-version, because an old one would weaken the level.
     got = {k: v for k, v in labels.items() if k == "ring" or k.startswith("pod-security.kubernetes.io/")}
     if got != disk_ns.get(ns):
         drift(f"live Namespace {ns} labels drifted: got {got}, expected {disk_ns.get(ns)}")

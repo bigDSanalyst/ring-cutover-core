@@ -94,10 +94,13 @@ def test_edge_tables_match_manifests(direction, peers):
 
 POD_GUARD, CAPABILITY_GUARD = "ring-label-integrity-guard", "ring-capability-guard"
 GROUPS = ("containers", "initContainers", "ephemeralContainers")
-# Everything the guard looks for in the spec of a pod.
-FAULTS = ("projectedToken", "hostNetwork", "hostPID", "hostIPC", "hostPath",
+# Everything the guard looks for in the spec of a pod. The last two projected sources: a kind that no Kubernetes has yet,
+# and none, which Kubernetes also makes of a kind that is switched off.
+FAULTS = ("hostNetwork", "hostPID", "hostIPC", "hostPath",
+          *itertools.product(("projected",), ("serviceAccountToken", "podCertificate", "futureKind", "")),
           *itertools.product(GROUPS, ("privileged", "hostPort", "capability")))
-HARMLESS_VOLUMES = ({"emptyDir": {}}, {"projected": {}}, {"projected": {"sources": [{"configMap": {"name": "x"}}]}})
+HARMLESS_SOURCES = tuple({kind: {}} for kind in ("secret", "configMap", "downwardAPI", "clusterTrustBundle"))
+HARMLESS_VOLUMES = ({"emptyDir": {}}, {"projected": {}}, *({"projected": {"sources": [s]}} for s in HARMLESS_SOURCES))
 HARMLESS_PORTS = ({"containerPort": 80}, {"containerPort": 80, "hostPort": 0})
 # Every other Linux capability, then near-misses of the blocked ones.
 ADMITTED_CAPS = (*"""CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP LINUX_IMMUTABLE
@@ -147,8 +150,8 @@ def pod_object(rng, ns, ring, epoch, token=False, faults=(), cap=None):
             spec[name] = name in faults
     groups = {"volumes": mix(
         rng, HARMLESS_VOLUMES, *[{"hostPath": {"path": "/"}}] * ("hostPath" in faults),
-        *[{"projected": {"sources": mix(rng, [{"downwardAPI": {}}], {"serviceAccountToken": {"path": "t"}})}}]
-        * ("projectedToken" in faults))}
+        *[{"projected": {"sources": mix(rng, HARMLESS_SOURCES, {f[1]: {}} if f[1] else {})}}
+          for f in faults if f[0] == "projected"])}
     for group in GROUPS:
         kinds = [None] * rng.randint(group == "containers", 2) + [f[1] for f in faults if f[0] == group]
         rng.shuffle(kinds)
@@ -161,10 +164,10 @@ def pod_object(rng, ns, ring, epoch, token=False, faults=(), cap=None):
 
 
 def admit_query(pod):
-    """What the model gets to know about a pod. Absent is written as "-"; no label or capability here has that value."""
+    """What the model gets to know about a pod. Absent is written as "-"; no label or name in a list here has that value."""
     spec, labels = pod["spec"], pod["metadata"].get("labels", {})
     volumes = spec.get("volumes", [])
-    sources = [source for v in volumes for source in v.get("projected", {}).get("sources", [])]
+    projected = [kind for v in volumes for source in v.get("projected", {}).get("sources", []) for kind in source or [""]]
 
     def row(container):
         context = container.get("securityContext", {})
@@ -175,8 +178,8 @@ def admit_query(pod):
 
     return ["ADMIT", pod["metadata"]["namespace"], labels.get("ring", "-"), labels.get("epoch", "-"),
             {None: "-", True: "1", False: "0"}[spec.get("automountServiceAccountToken")],
-            bits(any("serviceAccountToken" in source for source in sources),
-                 *(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
+            "+".join(projected) if projected else "-",
+            bits(*(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
                  any("hostPath" in v for v in volumes)),
             *(",".join(map(row, spec.get(group, []))) or "-" for group in GROUPS)]
 
@@ -239,8 +242,8 @@ def test_admission_model_matches_real_cel(cel_admits):
         for policy, verdict in zip((POD_GUARD, CAPABILITY_GUARD), verdicts.split(), strict=True):
             assert (verdict == "true") == cel_admits(policy, pod), (policy, pod)
     # What the pod guard admits. First sweep: R0 with any token setting, three inner rings, R4 with either epoch.
-    # Second sweep: each ring without a fault, and R0 with a projected token.
-    assert sum(verdicts.startswith("true ") for verdicts in model) == (3 + 3 + 2) + (5 + 1)
+    # Second sweep: each ring without a fault, and R0 with one or two of the four faults in its projected volumes.
+    assert sum(verdicts.startswith("true ") for verdicts in model) == (3 + 3 + 2) + (5 + 4 + 6)
 
 
 @pytest.mark.parametrize("group", GROUPS)

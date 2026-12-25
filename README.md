@@ -12,13 +12,14 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - Disjoint post-consumption exit codes (`20 + flip exit`, capped at 255; see the table below) so flip failures after sequence consumption never collide with `0`, `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
   - Every input file is opened with `O_NOFOLLOW` and must be a regular file. Directory arguments may be symlinks, and so may an artifact that stays inside `--artifacts-dir`: its signed SHA-384 is what counts. The lock and state files are never written through a symlink.
 - **Admission Guard (`manifests/admission-ring-guard.yaml`):**
-  - `ring-label-integrity-guard` admits a pod only with the labels of its ring. It rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring, and automounted or projected service account tokens outside `ring0-identity`.
+  - Its policies find the ring namespaces by their name, which nobody can change, not by a label that someone could take off.
+  - `ring-label-integrity-guard` admits a pod only with the labels of its ring. It rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring. Outside `ring0-identity`, it also rejects automounted service account tokens and allows projected volumes only for `Secrets`, `ConfigMaps`, the downward API and trust bundles, so not for tokens or certificates.
   - `ring-secret-guard` rejects new service account token `Secrets` outside `ring0-identity`. One that is already there can still be managed, but not moved to another service account.
   - `ring-capability-guard` rejects new pods and debug containers outside `ring0-identity` unless every container drops `ALL` capabilities and adds at most `NET_BIND_SERVICE`.
 - **Strict Allowlist Validator (`scripts/validate-cnp.sh`):**
   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirectories, and non-regular files).
   - Strict YAML loader (rejects duplicate mapping keys and content on `---` separator lines), top-level key allowlist (blocks `specs:` plural), pinned `apiVersion` and `metadata` keys per kind, and unique `(kind, namespace, name)` identity.
-  - Exact `Namespace` labels (`ring` and `pod-security.kubernetes.io/enforce`: `baseline` for R0, `restricted` for R1-R4), every `ValidatingAdmissionPolicy` of the guard (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and its `ValidatingAdmissionPolicyBinding` (`Deny`, all 5 rings, no `matchLabels`).
+  - Exact `Namespace` labels (`ring` and `pod-security.kubernetes.io/enforce`: `baseline` for R0, `restricted` for R1-R4), every `ValidatingAdmissionPolicy` of the guard (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and its `ValidatingAdmissionPolicyBinding` (`Deny`, exactly the 5 ring namespaces, by name).
   - Strict per-direction CNP rule-key allowlists (blocks `fromNodes`/`toNodes`/CIDRs/etc.), exact `(port, protocol)` allowlists (blocks `endPort` and empty `toPorts`), single-`toPorts` L7 DNS lock (`**.svc.cluster.local`), exact ring-to-ring topology matrix, and single-policy/single-peer `r4-edge` epoch lock.
   - `--require-cluster` fails closed if `kubectl apply --dry-run=server` cannot reach a cluster.
 - **Live Drift Check & Atomic Epoch Flip (`scripts/epoch-flip.sh`):**
@@ -41,8 +42,8 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | Theorem | Statement |
 |---|---|
 | `admits_iff` | exactly which pods `ring-label-integrity-guard` admits |
-| `r0_token_exempt` | whether an R0 pod is admitted never depends on how it gets its service account token |
-| `no_token_outside_r0` | outside R0, Kubernetes gives an admitted pod no service account token: none mounted, none projected and, if there was none to begin with, none in a `Secret` of its namespace |
+| `r0_token_exempt` | whether an R0 pod is admitted never depends on how it gets its service account token or on what its projected volumes show |
+| `no_token_outside_r0` | outside R0, Kubernetes gives an admitted pod no certificate and no service account token: none mounted, none projected and, if there was none to begin with, none in a `Secret` of its namespace |
 | `blocked_caps_unreachable` | no admitted pod gets `ALL`, `SYS_ADMIN`, `NET_ADMIN` or `SYS_PTRACE`, however the name is spelled |
 | `only_net_bind_outside_r0` | outside R0, no container of an admitted pod gets any capability but `NET_BIND_SERVICE`, whatever the runtime grants by default |
 | `edge_iff` | the eight permitted ring-to-ring edges; every other pair is blocked |
@@ -136,7 +137,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 - The Lean proofs are about the model. The differential tests show that model and code agree on the inputs tried, not on all inputs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
 - R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
 - R1-R4 are on `restricted`. It still allows the capability `NET_BIND_SERVICE` and, from Kubernetes 1.35 on, containers that run as root if their pod has a user namespace of its own (`hostUsers: false`).
-- `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`. Since version 1.37, Kubernetes also lets a pod request a certificate through a `podCertificate` volume. The guard admits that; in 1.38, Kubernetes itself has no signer that would turn it into a login to the API server.
+- `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`.
 - Both levels are Kubernetes' own code: the Lean model does not cover them, and their rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
 - The guard and the levels see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule. If they break `ring-label-integrity-guard`, any update to them is refused; if they break their level, a new image or a debug container; if they break `ring-capability-guard`, only a debug container.
 - Attestation signatures bind the manifests, the `[run]` artifacts and the three scripts of a cutover, but the gate cannot vouch for itself: whoever can change `cutover_gate.py` can also remove its checks. Only a check from outside finds that (see "Verify Bundle Integrity"). `bash`, Python, PyYAML, `liboqs`, `yq` and `kubectl` are not covered at all.

@@ -56,12 +56,13 @@ structure Container where
   addedCaps : List String
   droppedCaps : List String
 
+/-- `projected` lists the sources of its projected volumes by kind. Kubernetes allows each source one kind. -/
 structure Pod where
   ring : Ring
   ringLabel : Option String
   epochLabel : Option String
   automountToken : Option Bool
-  projectedToken : Bool
+  projected : List String
   hostNetwork : Bool
   hostPID : Bool
   hostIPC : Bool
@@ -80,9 +81,14 @@ def admitEpoch (p : Pod) : Bool :=
     p.epochLabel == some Epoch.t.label || p.epochLabel == some Epoch.tPlus1.label
   else p.epochLabel == none
 
-/-- R0 talks to the API server, so only its pods may hold a service account token. -/
+/-- The sources of a projected volume that show existing data. For the others, Kubernetes issues the pod something new:
+a token or a certificate. -/
+def harmlessSources : List String := ["secret", "configMap", "downwardAPI", "clusterTrustBundle"]
+
+/-- R0 talks to the API server, so only its pods may hold a service account token. The guard names the harmless sources,
+not the others, so it also refuses any kind that a later Kubernetes adds. -/
 def admitToken (p : Pod) : Bool :=
-  p.ring = .r0 || p.automountToken == some false && !p.projectedToken
+  p.ring = .r0 || p.automountToken == some false && p.projected.all harmlessSources.contains
 
 def admitHost (p : Pod) : Bool :=
   !p.hostNetwork && !p.hostPID && !p.hostIPC && !p.hostPath &&
@@ -112,7 +118,8 @@ theorem admits_iff (p : Pod) :
       p.ringLabel = some p.ring.label /\
       (if p.ring = .r4 then Exists fun e : Epoch => p.epochLabel = some e.label
        else p.epochLabel = none) /\
-      (p.ring = .r0 \/ p.automountToken = some false /\ p.projectedToken = false) /\
+      (p.ring = .r0 \/ p.automountToken = some false /\
+        forall kind, List.Mem kind p.projected -> List.Mem kind harmlessSources) /\
       (p.hostNetwork = false /\ p.hostPID = false /\ p.hostIPC = false /\ p.hostPath = false) /\
       (forall c, List.Mem c p.allContainers -> c.privileged = false /\ c.hostPort = false /\
         forall name, List.Mem name c.addedCaps -> admitCap name = true) := by
@@ -131,12 +138,16 @@ theorem admits_iff (p : Pod) :
     exact Iff.intro
       (fun h => And.intro (by simp [h.1.1]) fun c hc => And.intro (h.1.2 c hc) (h.2 c hc))
       (fun h => And.intro (And.intro (by simp [h.1]) fun c hc => (h.2 c hc).1) fun c hc => (h.2 c hc).2)
-  rw [epochs, <- containers]
+  have projected : p.projected.all harmlessSources.contains = true <->
+      forall kind, List.Mem kind p.projected -> List.Mem kind harmlessSources := by
+    simp only [List.all_eq_true, List.contains_iff_mem]
+    exact Iff.rfl
+  rw [epochs, <- containers, <- projected]
   by_cases h4 : p.ring = .r4 <;> simp [admits, admitRing, admitEpoch, admitToken, h4, and_assoc]
 
 /-- How an R0 pod gets its token, mounted by Kubernetes or projected explicitly, never matters. -/
-theorem r0_token_exempt (p : Pod) (h : p.ring = .r0) (automount : Option Bool) (projected : Bool) :
-    admits { p with automountToken := automount, projectedToken := projected } = admits p := by
+theorem r0_token_exempt (p : Pod) (h : p.ring = .r0) (automount : Option Bool) (projected : List String) :
+    admits { p with automountToken := automount, projected } = admits p := by
   simp [admits, admitRing, admitEpoch, admitToken, admitHost, admitPortsAndCaps, Pod.allContainers, h]
 
 /-- No admitted pod gets a blocked capability, however its name is spelled. `upper` is the container
@@ -197,16 +208,19 @@ theorem no_new_token_secret (ring : Ring) (hr : Not (ring = .r0)) (writes : List
     clear ih hs
     cases w <;> grind [Write.apply, admitsSecret, cases Secret]
 
-/-- Outside R0, Kubernetes gives no admitted pod a service account token: it mounts none, projects none,
-and keeps none in a Secret of the pod's namespace, if there was none to begin with. -/
+/-- Outside R0, Kubernetes gives no admitted pod a service account token or a certificate: it mounts none, projects none,
+and keeps no token in a Secret of the pod's namespace, if there was none to begin with. -/
 theorem no_token_outside_r0 (p : Pod) (h : admits p = true) (hr : Not (p.ring = .r0))
     (writes : List Write) (start : List Secret)
     (h0 : forall s, List.Mem s start -> Not (s.type = tokenType)) :
-    p.automountToken = some false /\ p.projectedToken = false /\
+    p.automountToken = some false /\
+    Not (List.Mem "serviceAccountToken" p.projected) /\ Not (List.Mem "podCertificate" p.projected) /\
     forall s, List.Mem s (writes.foldl (Write.apply p.ring) start) -> Not (s.type = tokenType) := by
   have ht := ((admits_iff p).mp h).2.2.1.resolve_left hr
-  exact And.intro ht.1 (And.intro ht.2 fun s hs ht =>
-    h0 s (no_new_token_secret p.ring hr writes start s hs ht) ht)
+  have absent (kind : String) (hk : harmlessSources.contains kind = false) : Not (List.Mem kind p.projected) :=
+    fun hp => Bool.false_ne_true (hk.symm.trans (List.contains_iff_mem.mpr (ht.2 kind hp)))
+  exact And.intro ht.1 (And.intro (absent _ (by decide)) (And.intro (absent _ (by decide)) fun s hs ht =>
+    h0 s (no_new_token_secret p.ring hr writes start s hs ht) ht))
 
 /-! ## Admission: `ring-capability-guard` -/
 

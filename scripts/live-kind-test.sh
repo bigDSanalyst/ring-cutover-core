@@ -120,6 +120,8 @@ adds() { echo ".spec.containers[1].securityContext.capabilities.add = [\"$1\"]";
 RINGS="r0-identity r1-store-ot r2-inventory r3-pii r4-edge"
 AUTOMOUNT='.spec.automountServiceAccountToken = true'
 PROJECT='.spec.volumes += [{"name": "token", "projected": {"sources": [{"serviceAccountToken": {"path": "token"}}]}}]'
+CERTIFICATE='.spec.volumes += [{"name": "cert", "projected": {"sources": [{"podCertificate":
+  {"signerName": "example.com/any", "keyType": "ED25519", "credentialBundlePath": "cert"}}]}}]'
 TOKEN_SECRET=kubernetes.io/service-account-token
 PRIVILEGED='.spec.containers[1].securityContext = {"privileged": true}'
 NODE_FILES='.spec.volumes += [{"name": "node", "hostPath": {"path": "/"}}]'
@@ -157,7 +159,10 @@ echo "  OK: Pod Security levels denied SYS_MODULE and BPF in all 5 rings and loo
 
 # If several checks refuse a pod, Kubernetes names only one of them. So that every policy has to refuse by itself, the
 # levels are off from here to the flip, and the capability guard until its own turn. Without both, SYS_MODULE passes.
-kubectl label ns -l ring pod-security.kubernetes.io/enforce-
+# The namespaces also lose their label `ring`, but not their name: Kubernetes puts that label back at once. So the guard
+# has to find them by it.
+kubectl label ns -l ring ring- kubernetes.io/metadata.name- pod-security.kubernetes.io/enforce-
+[ -z "$(kubectl get ns -l ring -o name)" ] || { echo "FAIL: namespaces kept their label ring!" >&2; exit 1; }
 kubectl delete validatingadmissionpolicybinding ring-capability-guard-binding
 for ring in $RINGS; do
   for _ in $(seq 1 15); do
@@ -297,13 +302,16 @@ for ring in $RINGS; do
 done
 echo "  OK: ValidatingAdmissionPolicy denied the pod of ARTEX-Harvester, and each of its settings alone, in all 5 rings."
 
-# R0 needs a token to reach the API server, whether Kubernetes mounts it (as a projected volume) or the pod does.
+# R0 needs a token to reach the API server, whether Kubernetes mounts it (as a projected volume) or the pod does. Before
+# version 1.37, certificates are switched off, and all that arrives of such a volume is a source without a kind.
 expect_admitted pod r0-identity "$AUTOMOUNT"
-expect_admitted pod r0-identity "$PROJECT"
-for ring in r1-store-ot r2-inventory r3-pii r4-edge; do
-  expect_refused ring-label-integrity-guard pod "$ring" "$PROJECT"
+for volume in "$PROJECT" "$CERTIFICATE"; do
+  expect_admitted pod r0-identity "$volume"
+  for ring in r1-store-ot r2-inventory r3-pii r4-edge; do
+    expect_refused ring-label-integrity-guard pod "$ring" "$volume"
+  done
 done
-echo "  OK: ValidatingAdmissionPolicy denied projected service account tokens outside ring0-identity."
+echo "  OK: ValidatingAdmissionPolicy denied projected service account tokens and certificates outside ring0-identity."
 
 for ring in $RINGS; do
   expect_admitted secret "$ring" Opaque
@@ -320,6 +328,7 @@ expect_refused ring-secret-guard \
 expect_refused "field is immutable" kubectl -n ring3-pii patch secret old-token -p '{"type": "Opaque"}'
 expect_admitted kubectl -n ring3-pii delete secret old-token
 echo "  OK: ValidatingAdmissionPolicy denied new service account token Secrets outside ring0-identity."
+echo "  OK: the guard found the ring namespaces by name, without their label ring."
 
 echo "[6/7] Deploying canary pods & verifying pre-flip datapath + L7 DNS lock..."
 kubectl apply -f - <<'EOF'

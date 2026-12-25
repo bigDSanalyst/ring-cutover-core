@@ -170,7 +170,7 @@ KUBE_DNS_LABELS = {
 POD_GUARD_EXPRS = [
     "has(object.metadata.labels) && 'ring' in object.metadata.labels && ((object.metadata.namespace == 'ring0-identity' && object.metadata.labels['ring'] == 'r0-identity') || (object.metadata.namespace == 'ring1-store-ot' && object.metadata.labels['ring'] == 'r1-store-ot') || (object.metadata.namespace == 'ring2-inventory' && object.metadata.labels['ring'] == 'r2-inventory') || (object.metadata.namespace == 'ring3-pii' && object.metadata.labels['ring'] == 'r3-pii') || (object.metadata.namespace == 'ring4-edge' && object.metadata.labels['ring'] == 'r4-edge'))",
     "object.metadata.namespace == 'ring4-edge' ? (has(object.metadata.labels) && 'epoch' in object.metadata.labels && object.metadata.labels['epoch'] in ['t', 't-plus-1']) : (!has(object.metadata.labels) || !('epoch' in object.metadata.labels))",
-    "object.metadata.namespace == 'ring0-identity' || (has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.projected) || !has(v.projected.sources) || type(v.projected.sources) != list || v.projected.sources.all(s, !has(s.serviceAccountToken)))))",
+    "object.metadata.namespace == 'ring0-identity' || (has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.projected) || !has(v.projected.sources) || type(v.projected.sources) != list || v.projected.sources.all(s, has(s.secret) || has(s.configMap) || has(s.downwardAPI) || has(s.clusterTrustBundle)))))",
     '!(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID) && object.spec.hostPID) && !(has(object.spec.hostIPC) && object.spec.hostIPC) && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))) && object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged))',
     "object.spec.containers.all(c, (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && (!has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, !n.matches('[^A-Za-z_]') && !n.matches('(?i)^(CAP_)?(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE)$')))) && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && (!has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, !n.matches('[^A-Za-z_]') && !n.matches('(?i)^(CAP_)?(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE)$'))))) && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) && (!has(c.securityContext) || !has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || c.securityContext.capabilities.add.all(n, !n.matches('[^A-Za-z_]') && !n.matches('(?i)^(CAP_)?(ALL|SYS_ADMIN|NET_ADMIN|SYS_PTRACE)$')))))",
 ]
@@ -191,6 +191,9 @@ EXPECTED_VAPS = {
     "ring-capability-guard": ([vap_rule(["CREATE"], ["pods"]), vap_rule(["UPDATE"], ["pods/ephemeralcontainers"])],
                               CAPABILITY_GUARD_EXPRS),
 }
+# What every binding covers: the ring namespaces, by the label that the API server sets itself.
+GUARDED_NAMESPACES = {"namespaceSelector": {"matchExpressions": [
+    {"key": "kubernetes.io/metadata.name", "operator": "In", "values": list(RING_FOR_NS)}]}}
 R4_INGRESS_POLICY_FOR_NS = {
     "ring0-identity": "r0-allow-r4-edge",
     "ring2-inventory": "r2-allow-r4-edge",
@@ -319,14 +322,8 @@ for p in sorted(DIR.glob("*.yaml")):
                 fail_msg(f"{p.name}: Binding must reference {policy}")
             if spec.get("validationActions") != ["Deny"]:
                 fail_msg(f"{p.name}: Binding must use validationActions: [Deny]")
-            mr = spec.get("matchResources") or {}
-            ns_sel = mr.get("namespaceSelector") if isinstance(mr, dict) else None
-            if not isinstance(mr, dict) or set(mr.keys()) != {"namespaceSelector"} or not isinstance(ns_sel, dict) or set(ns_sel.keys()) != {"matchExpressions"}:
-                fail_msg(f"{p.name}: Binding matchResources must contain ONLY namespaceSelector.matchExpressions (no matchLabels)")
-            else:
-                me = ns_sel.get("matchExpressions") or []
-                if len(me) != 1 or not isinstance(me[0], dict) or me[0].get("key") != "ring" or me[0].get("operator") != "In" or set(me[0].get("values") or []) != set(NS_FOR_RING.keys()):
-                    fail_msg(f"{p.name}: Binding namespaceSelector must select all 5 rings via single In expression")
+            if spec.get("matchResources") != GUARDED_NAMESPACES:
+                fail_msg(f"{p.name}: Binding matchResources must be exactly {GUARDED_NAMESPACES}")
             found_vapbs.add(policy)
 
         elif kind == "CiliumNetworkPolicy":
