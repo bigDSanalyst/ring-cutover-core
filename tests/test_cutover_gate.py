@@ -362,8 +362,14 @@ def _sign_all(tmp, rec):
 
 @pytest.fixture(autouse=True)
 def signals():
-    """From the flip to its end, the gate ignores some signals. Inside of pytest, that must end with the test."""
+    """From the flip to its end, the gate ignores some signals. Inside of pytest, that must end with the test.
+
+    If pytest itself ignores one, for example under nohup, the test must not take that over.
+    """
     before = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)}
+    for sig, handler in before.items():
+        if handler == signal.SIG_IGN:
+            signal.signal(sig, signal.SIG_DFL)
     yield
     for sig, handler in before.items():
         signal.signal(sig, handler)
