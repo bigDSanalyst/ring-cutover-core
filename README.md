@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.5.1)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.6.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -10,6 +10,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - The signed field `scripts_sha384` lists the gate, the validator and the flip script with their hashes from `SHA384SUMS`. If one of them differs, the gate stops. Otherwise it runs its own copies of them, and Python imports nothing from their directory or the current one.
   - Holds exclusive `fcntl.flock` over a private `0700` TOCTOU-free snapshot of manifests and scripts across `snapshot -> verify -> validate (--require-cluster under --execute) -> seq-consume -> epoch-flip`.
   - Disjoint post-consumption exit codes (`20 + flip exit`, capped at 255; see the table below) so flip failures after sequence consumption never collide with `0`, `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
+  - The gate prints the time and the last sequence number of its decision to stdout. If that fails because the log disk is full or its reader has gone, it stops before anything has changed.
   - Every input file is opened with `O_NOFOLLOW` and must be a regular file. Directory arguments may be symlinks, and so may an artifact that stays inside `--artifacts-dir`: its signed SHA-384 is what counts. The lock and state files are never written through a symlink.
 - **Admission Guard (`manifests/admission-ring-guard.yaml`):**
   - Its policies find the ring namespaces by their name, which nobody can change, not by a label that someone could take off.
@@ -28,7 +29,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - Full-cluster live-vs-disk drift check across all 5 ring namespaces, before the flip and again after it: every field of each `CiliumNetworkPolicy` but its metadata and status, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, and every `ValidatingAdmissionPolicy` and `Binding` of the guard.
   - The same check asks every Cilium agent whether the policies are in force: each running ring pod must be restricted in both directions, each agent must be connected to SPIRE, and none may apply rules from elsewhere, such as those of a `ClusterNetworkPolicy`. `bash scripts/epoch-flip.sh check` runs only the drift check and changes nothing.
   - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure, confirmed by reading the live specs back (a failed `kubectl patch` may still have been applied).
-  - The exit code says which epoch is live:
+  - The exit code says which epoch is live, even if no message can be written because the log disk is full or its reader has gone:
 
     | flip | gate | R0/R2 epochs |
     |---|---|---|
@@ -36,7 +37,11 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
     | `1`-`5` | `21`-`25` | unchanged (never patched, or rolled back and read back) |
     | `6` | `26` | **indeterminate**: rollback not confirmed, R0 and R2 may differ |
     | `7` | `27` | both on the new epoch, but the drift check after the flip failed: stderr says what no longer matches or could not be read |
-    | killed by signal `N` | `148 + N` | **indeterminate** |
+    | killed by signal `N` | `148 + N`, so `157` after `kill -9` | **indeterminate** |
+
+    Closing the terminal or Ctrl-C stops a flip only as long as nothing has been patched, with exit code `1`. If the gate itself ends that way, for example with `130`, the flip had not even begun. After the first patch, a flip runs to its end, and the gate waits for it. If a call of `kubectl` hangs then, Ctrl-\\ ends this call alone, and the flip treats that like any other failure.
+
+    After `26` or `148 + N`, or if `kill -9` or a crash has ended the gate itself (`137`), see [If R0 and R2 May Differ](#if-r0-and-r2-may-differ).
 
 ## The Signed Record
 
@@ -73,6 +78,29 @@ for f in manifests/*.yaml; do printf '%s\0' "${f##*/}"; cat "$f"; printf '\0'; d
 ```
 
 If a later version changes a field or its meaning, it also changes `schemaVersion`. So no gate reads a record in another way than its approvers meant it.
+
+## If R0 and R2 May Differ
+
+After `26` or `148 + N`, nobody has confirmed which epoch R0 and R2 are on. The same goes for a gate that `kill -9` or a crash has ended.
+
+1. Where the gate ran, wait until `pgrep -af 'epoch-flip|r4-edge'` prints nothing. After `kill -9`, what the gate or the flip had started runs on, and may still patch a policy.
+2. `bash scripts/epoch-flip.sh check`. If it ends with `0`, R0 and R2 are on the same epoch, which it names. The old one means that nothing has been flipped. The new one means that the flip is done, but maybe nobody has waited for the Cilium agents. This prints the epochs that they admit. Repeat it until the old one is gone:
+
+   ```bash
+   kubectl -n kube-system get pods -l k8s-app=cilium -o name |
+     xargs -I{} kubectl -n kube-system exec {} -c cilium-agent -- cilium-dbg policy get | grep epoch | sort | uniq -c
+   ```
+
+3. If it says that `r0-allow-r4-edge` drifted, R0 and R2 are on different epochs, so no R4 pod reaches both. Put both back on the old one, here `t`, and repeat step 2:
+
+   ```bash
+   for p in ring0-identity/r0 ring2-inventory/r2; do
+     kubectl -n "${p%/*}" patch ciliumnetworkpolicies.cilium.io "${p#*/}-allow-r4-edge" --type=json \
+       -p '[{"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": "t"}]'
+   done
+   ```
+
+4. A flip uses up its record. For another one, sign a new record with a higher `cutover_seq`.
 
 ## Formal Model (`formal/`)
 
@@ -135,11 +163,15 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in "If R0 and R2 May Differ" find and repair, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
 
-## Upgrade from v12.5.0
+## Upgrade from v12.5.0 or v12.5.1
 
-Nothing to do: v12.5.1 adds tests and changes nothing that runs in or against a cluster.
+Sign new records, with the `scripts_sha384` of this version: the gate refuses those that were signed for another one. The manifests are the same, so nothing in the cluster changes.
+
+v12.6.0 corrects exit codes. If a message could not be written, the gate ended with `120` instead of `1` or `2`, and with `140` or `161` for a flip that had stopped before it changed anything. If it could not delete its own copy of the manifests after a flip, it ended with `1`, as if there had been none. And if the reader of the messages had gone, a flip was rolled back, because `kubectl patch` then reports a failure for a change that it has made.
+
+It also finishes every flip that has begun. Before, R0 and R2 stayed on different epochs if someone closed the terminal, pressed Ctrl-C or used `kill` between the two patches: nothing was rolled back. `bash scripts/epoch-flip.sh check` tells you whether that has happened to you. They can still end up on different epochs if `kill -9` or a crash ends a flip part-way, or if a rollback fails as well. After a failed rollback, the gate says so with `26`.
 
 ## Upgrade from v12.4.0
 
@@ -248,7 +280,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 ```bash
 # Is this the SHA384SUMS that was published with the release? (Use gh 2.93.0 or later: older versions leak your GitHub
 # token, CVE-2026-48501.)
-gh release verify-asset v12.5.1 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+gh release verify-asset v12.6.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 # Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```

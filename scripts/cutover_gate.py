@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cutover_gate.py -- v12.5 fail-closed DFIR ring cutover gate.
+cutover_gate.py -- v12.6 fail-closed DFIR ring cutover gate.
 ASD ISM (post-2030) & NSA CNSA 2.0 aligned: ML-DSA-87 + SHA-384.
 Holds exclusive flock across private snapshot (manifests, scripts) -> verify -> validate -> seq-consume -> epoch-flip.
 """
@@ -11,6 +11,7 @@ import sys
 sys.path[:] = [p for p in sys.path if p != os.path.dirname(os.path.realpath(__file__))]
 
 import argparse
+import atexit
 import stat
 import base64
 import contextlib
@@ -18,6 +19,7 @@ import fcntl
 import hashlib
 import json
 import re
+import signal
 import subprocess
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -145,11 +147,35 @@ def canonical_payload_bytes(record: dict) -> bytes:
     ).encode("utf-8")
 
 
+def _say(message: str) -> None:
+    """Print to stderr. If that fails (log disk full, reader gone), the exit code still has to be the right one."""
+    with contextlib.suppress(OSError):
+        print(message, file=sys.stderr)
+
+
+def _let_go_of_dead_logs() -> None:
+    """Python flushes both streams once more when it ends. If it cannot, it exits with 120 instead of our code."""
+    for stream in filter(None, (sys.stdout, sys.stderr)):
+        try:
+            stream.flush()
+        except OSError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def _outlast_the_flip():
+    """From here on, a closed terminal, Ctrl-C or kill no longer ends the gate: it has to say how the flip ended.
+
+    What this returns takes that back. The flip script's process calls it, because the script may stop until its first patch.
+    """
+    before = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)}
+    return lambda: [signal.signal(sig, handler) for sig, handler in before.items()]
+
+
 def load_oqs():
     try:
         import oqs
     except ImportError:
-        print("FATAL: liboqs-python (oqs) required for ML-DSA-87.", file=sys.stderr)
+        _say("FATAL: liboqs-python (oqs) required for ML-DSA-87.")
         sys.exit(10)
     return oqs
 
@@ -426,7 +452,7 @@ def _post_consume_exit(flip_returncode: int) -> int:
 
 
 def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None) -> int:
-    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.5, ML-DSA-87 + SHA-384).")
+    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.6, ML-DSA-87 + SHA-384).")
     ap.add_argument("--record", required=True, type=Path)
     ap.add_argument("--artifacts-dir", required=True, type=Path)
     ap.add_argument("--pubkeys-dir", required=True, type=Path)
@@ -447,12 +473,13 @@ def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None)
     try:
         lock = open(lock_path, "w", encoding="utf-8", opener=_nofollow)
     except OSError as exc:
-        print(f"GATE BLOCKED: {exc}", file=sys.stderr)
+        _say(f"GATE BLOCKED: {exc}")
         return 1
     with lock as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            with tempfile.TemporaryDirectory(prefix="cutover-") as snap_root:
+            # A snapshot that cannot be deleted must not hide how the flip ended.
+            with tempfile.TemporaryDirectory(prefix="cutover-", ignore_cleanup_errors=True) as snap_root:
                 snap_dir = Path(snap_root) / "manifests"
                 snap_scripts = Path(snap_root) / "scripts"
                 try:
@@ -466,7 +493,7 @@ def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None)
                     )
                     last_seq = _read_last_seq(args.state_file)
                 except Exception as exc:
-                    print(f"GATE BLOCKED: {exc}", file=sys.stderr)
+                    _say(f"GATE BLOCKED: {exc}")
                     return 1
 
                 val_cmd = ["bash", str(snap_scripts / "validate-cnp.sh")]
@@ -475,42 +502,40 @@ def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None)
                 val_cmd.append(str(snap_dir))
                 val = subprocess.run(val_cmd)
                 if val.returncode != 0:
-                    print("GATE BLOCKED: validate-cnp.sh failed.", file=sys.stderr)
+                    _say("GATE BLOCKED: validate-cnp.sh failed.")
                     return 2
 
-                # What formal/check_decision.py needs to know besides the files that the gate has read.
-                # Flushed, so that a full log disk stops the gate here, before anything has changed.
-                print(f"ATTESTATION VERIFIED: epoch={epoch} seq={seq} alg={REQUIRED_SIG_ALG} last_seq={last_seq} "
-                      f"now={now.isoformat()} min_quorum={args.min_quorum} max_ttl_minutes={args.max_ttl_minutes}",
-                      flush=True)
-
-                if not args.execute:
-                    print("DRY-RUN COMPLETE: pass --execute to invoke epoch-flip.sh.")
-                    return 0
-
                 try:
+                    # What formal/check_decision.py needs to know besides the files that the gate has read.
+                    # Flushed, so that a full log disk stops the gate here, before anything has changed.
+                    print(f"ATTESTATION VERIFIED: epoch={epoch} seq={seq} alg={REQUIRED_SIG_ALG} last_seq={last_seq} "
+                          f"now={now.isoformat()} min_quorum={args.min_quorum} max_ttl_minutes={args.max_ttl_minutes}",
+                          flush=True)
+                    if not args.execute:
+                        print("DRY-RUN COMPLETE: pass --execute to invoke epoch-flip.sh.")
+                        return 0
                     _write_seq_unlocked(args.state_file, seq)
                 except (OSError, ValueError) as exc:
-                    print(f"GATE BLOCKED: cutover_seq={seq} not consumed, nothing flipped: {exc}", file=sys.stderr)
+                    _say(f"GATE BLOCKED: cutover_seq={seq} not consumed, nothing flipped: {exc}")
                     return 1
 
-                flip = subprocess.run(["bash", str(snap_scripts / "epoch-flip.sh"), epoch, str(snap_dir)])
-                if flip.returncode != 0:
-                    code = _post_consume_exit(flip.returncode)
-                    warning = (
-                        f"WARNING: epoch-flip.sh exited {flip.returncode} (gate exit {code}); cutover_seq={seq} "
-                        "has been consumed (non-replayable). Inspect r2/r0 r4-edge policies before issuing a new seq.\n"
-                    )
-                    # Unbuffered: if this cannot be written, print() would replace the exit code with 1 or 120.
-                    with contextlib.suppress(OSError):
-                        os.write(2, warning.encode())
-                    return code
-                return 0
+                try:
+                    flip = subprocess.run(["bash", str(snap_scripts / "epoch-flip.sh"), epoch, str(snap_dir)],
+                                          preexec_fn=_outlast_the_flip()).returncode
+                except OSError as exc:
+                    _say(f"ERROR: could not start epoch-flip.sh: {exc}")
+                    flip = 1
+                code = _post_consume_exit(flip)
+                if code != 0:
+                    _say(f"WARNING: epoch-flip.sh exited {flip} (gate exit {code}); cutover_seq={seq} has been consumed "
+                         "(non-replayable). Inspect r2/r0 r4-edge policies before issuing a new seq.")
+                return code
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def main() -> int:
+    atexit.register(_let_go_of_dead_logs)
     return run_cli()
 
 
