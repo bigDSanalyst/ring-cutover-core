@@ -146,7 +146,7 @@ Sign new records, with the `scripts_sha384` of this version: the gate refuses th
 
 v12.6.0 corrects exit codes. If a message could not be written, the gate ended with `120` instead of `1` or `2`, and with `140` or `161` for a flip that had stopped before it changed anything. If it could not delete its own copy of the manifests after a flip, it ended with `1`, as if there had been none. And if the reader of the messages had gone, a flip was rolled back, because `kubectl patch` then reports a failure for a change that it has made.
 
-It also finishes every flip that has begun. Before, R0 and R2 stayed on different epochs if someone closed the terminal, pressed Ctrl-C or used `kill` between the two patches: nothing was rolled back. `bash scripts/epoch-flip.sh check` tells you whether that has happened to you. Only `kill -9` or a crash can still do that.
+It also finishes every flip that has begun. Before, R0 and R2 stayed on different epochs if someone closed the terminal, pressed Ctrl-C or used `kill` between the two patches: nothing was rolled back. `bash scripts/epoch-flip.sh check` tells you whether that has happened to you. They can still end up on different epochs if `kill -9` or a crash ends a flip part-way, or if a rollback fails as well. After a failed rollback, the gate says so with `26`.
 
 ## Upgrade from v12.4.0
 
