@@ -19,6 +19,7 @@ import fcntl
 import hashlib
 import json
 import re
+import signal
 import subprocess
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -159,6 +160,15 @@ def _let_go_of_dead_logs() -> None:
             stream.flush()
         except OSError:
             os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def _outlast_the_flip():
+    """From here on, a closed terminal, Ctrl-C or kill no longer ends the gate: it has to say how the flip ended.
+
+    What this returns takes that back. The flip script's process calls it, because the script may stop until its first patch.
+    """
+    before = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)}
+    return lambda: [signal.signal(sig, handler) for sig, handler in before.items()]
 
 
 def load_oqs():
@@ -510,7 +520,8 @@ def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None)
                     return 1
 
                 try:
-                    flip = subprocess.run(["bash", str(snap_scripts / "epoch-flip.sh"), epoch, str(snap_dir)]).returncode
+                    flip = subprocess.run(["bash", str(snap_scripts / "epoch-flip.sh"), epoch, str(snap_dir)],
+                                          preexec_fn=_outlast_the_flip()).returncode
                 except OSError as exc:
                     _say(f"ERROR: could not start epoch-flip.sh: {exc}")
                     flip = 1

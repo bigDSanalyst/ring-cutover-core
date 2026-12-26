@@ -656,9 +656,19 @@ GATE_ARGS=(--record "$GATE_TMP/attestation.yaml" --artifacts-dir "$GATE_TMP/arti
 cp -r scripts "$GATE_TMP/scripts"
 echo "# changed" >> "$GATE_TMP/scripts/epoch-flip.sh"
 expect_refused "scripts_sha384 mismatch" python3 "$GATE_TMP/scripts/cutover_gate.py" "${GATE_ARGS[@]}" --init-state
-python3 scripts/cutover_gate.py "${GATE_ARGS[@]}" --init-state
+# Someone keeps pressing Ctrl-C while kubectl patches R0, the second of the two policies. The flip has to finish.
+mkdir "$GATE_TMP/ctrl-c"
+cat > "$GATE_TMP/ctrl-c/kubectl" <<EOF
+#!/bin/bash
+if [[ "\$*" == *"/r0-allow-r4-edge.fwd.json" ]]; then
+  for i in {1..20}; do kill -INT 0; sleep 0.02; done &
+fi
+exec "$(command -v kubectl)" "\$@"
+EOF
+chmod +x "$GATE_TMP/ctrl-c/kubectl"
+PATH="$GATE_TMP/ctrl-c:$PATH" setsid --wait python3 scripts/cutover_gate.py "${GATE_ARGS[@]}" --init-state
 expect_refused "Replay detected" python3 scripts/cutover_gate.py "${GATE_ARGS[@]}"
-echo "  OK: live ML-DSA-87 gate refused a changed flip script, flipped the epoch and blocked the replay."
+echo "  OK: live ML-DSA-87 gate refused a changed flip script, flipped the epoch in spite of Ctrl-C and blocked the replay."
 
 wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443
 if kubectl -n ring4-edge exec r4-new -- nc -zv -w 3 r2-svc.ring2-inventory.svc.cluster.local 8443 >/dev/null 2>&1; then

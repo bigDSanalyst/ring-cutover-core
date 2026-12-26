@@ -4,7 +4,7 @@
 # With `check` instead of an epoch, it only runs the drift check, for the epoch that is live. That changes nothing.
 # Exit codes (cutover_gate.py adds 20):
 #   0    flipped, all agents converged, everything else still as signed
-#   1-5  epochs unchanged: preflight failed, or the flip was rolled back and the old specs read back
+#   1-5  epochs unchanged: preflight failed or was stopped, or the flip was rolled back and the old specs read back
 #   6    rollback not confirmed: r0 and r2 may be on different epochs
 #   7    flipped, but the drift check afterwards failed: stderr says what no longer matches or could not be read
 set -euo pipefail
@@ -235,6 +235,9 @@ if [ "$NEW_EPOCH" = check ]; then
   exit 0
 fi
 
+# Until the first patch, a closed terminal, Ctrl-C or kill stops the flip.
+trap 'say "STOPPED: nothing has been patched."; exit 1' HUP INT QUIT TERM
+
 READY=$(kubectl -n ring4-edge get pods -l "ring=r4-edge,epoch=$NEW_EPOCH" \
         -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}{end}' \
         | grep -cx "True" || true)
@@ -285,7 +288,9 @@ rollback_and_exit() {
 }
 
 # From the first patch on, every failure is handled below: none may end the script with the epochs flipped or split.
+# Nor may a closed terminal, Ctrl-C, Ctrl-Z or kill. What still dies from kill and Ctrl-\ is kubectl: a failure like any other.
 set +e
+trap '' HUP INT QUIT TERM TSTP
 
 if ! { relay apply_patch_file ring2-inventory r2-allow-r4-edge "$PATCH_TMP/r2-allow-r4-edge.fwd.json" &&
        relay apply_patch_file ring0-identity  r0-allow-r4-edge "$PATCH_TMP/r0-allow-r4-edge.fwd.json"; }; then

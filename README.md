@@ -39,6 +39,8 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
     | `7` | `27` | both on the new epoch, but the drift check after the flip failed: stderr says what no longer matches or could not be read |
     | killed by signal `N` | `148 + N` | **indeterminate** |
 
+    Closing the terminal or Ctrl-C stops a flip only as long as nothing has been patched, with exit code `1`. If the gate itself ends that way, for example with `130`, the flip had not even begun. After the first patch, a flip runs to its end, and the gate waits for it. If a call of `kubectl` hangs then, Ctrl-\\ ends this call alone, and the flip treats that like any other failure.
+
 ## The Signed Record
 
 The gate reads a YAML file like this one:
@@ -136,13 +138,15 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
 
 ## Upgrade from v12.5.0 or v12.5.1
 
 Sign new records, with the `scripts_sha384` of this version: the gate refuses those that were signed for another one. The manifests are the same, so nothing in the cluster changes.
 
 v12.6.0 corrects exit codes. If a message could not be written, the gate ended with `120` instead of `1` or `2`, and with `140` or `161` for a flip that had stopped before it changed anything. If it could not delete its own copy of the manifests after a flip, it ended with `1`, as if there had been none. And if the reader of the messages had gone, a flip was rolled back, because `kubectl patch` then reports a failure for a change that it has made.
+
+It also finishes every flip that has begun. Before, R0 and R2 stayed on different epochs if someone closed the terminal, pressed Ctrl-C or used `kill` between the two patches: nothing was rolled back. `bash scripts/epoch-flip.sh check` tells you whether that has happened to you. Only `kill -9` or a crash can still do that.
 
 ## Upgrade from v12.4.0
 

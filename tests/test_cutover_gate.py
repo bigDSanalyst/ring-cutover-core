@@ -1,4 +1,4 @@
-import base64, os, copy, hashlib, importlib.util, json, re, shutil, subprocess, sys
+import base64, os, copy, hashlib, importlib.util, json, re, shutil, signal, subprocess, sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -358,6 +358,15 @@ def _sign_all(tmp, rec):
     trusted = {}
     rec["quorum_signatures"] = [_sign(rec, approver, tmp/"pubkeys", trusted) for approver in ("alice", "bob")]
     (tmp/"trusted_keys.json").write_text(json.dumps(trusted))
+
+
+@pytest.fixture(autouse=True)
+def signals():
+    """From the flip to its end, the gate ignores some signals. Inside of pytest, that must end with the test."""
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)}
+    yield
+    for sig, handler in before.items():
+        signal.signal(sig, handler)
 
 
 @pytest.fixture
@@ -1036,8 +1045,10 @@ def test_mutant_authentication_extra_key_blocked(tmp_path):
 
 FAKE_KUBECTL = r"""
 import contextlib, json, os, signal, sys
-# Like the real one, it does not notice a full disk but dies if its reader has gone, even if the caller ignores SIGPIPE.
-signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+# Like the real one, it does not notice a full disk. But it dies if its reader has gone, and from Ctrl-\ and kill, even if the
+# caller ignores these signals.
+for name in ("SIGPIPE", "SIGQUIT", "SIGTERM"):
+    signal.signal(getattr(signal, name), signal.SIG_DFL)
 a = sys.argv[1:]
 sp = os.environ["FAKE_KUBE_STATE"]
 with open(sp) as fh:
@@ -1051,6 +1062,8 @@ ns = a[a.index("-n") + 1] if "-n" in a else None
 if st.get("warns") and "ciliumnetworkpolicies.cilium.io" in a:  # comes with the first answer, so before the patch
     with contextlib.suppress(OSError):
         os.write(2, b"Warning: cilium.io/v2 CiliumNetworkPolicy is deprecated\n")
+if "signal" in st and st["signal"][1] in " ".join(a):  # During this call, a terminal sends it to everything that runs there.
+    os.killpg(0, getattr(signal, st["signal"][0]))
 if st["rev"] >= st["rev0"] + 2:  # both policies are flipped
     st.update(st.get("late", {}))
 if a[0] in ("cluster-info", "apply"):
@@ -1212,7 +1225,8 @@ def _run_with_cluster(tmp_path, st, cmd, stdout=subprocess.PIPE, stderr=subproce
     bindir, sf = _install_fake_kubectl(tmp_path, st)
     env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ["PATH"], FAKE_KUBE_STATE=str(sf))
     env.pop("PYTHONUNBUFFERED", None)
-    r = subprocess.run(cmd, stdout=stdout, stderr=stderr, text=True, env=env, cwd=cwd)
+    # In a process group of its own, as in a terminal, so that a signal to the group does not reach the tests.
+    r = subprocess.run(cmd, stdout=stdout, stderr=stderr, text=True, env=env, cwd=cwd, preexec_fn=os.setpgrp, timeout=30)
     return r, json.loads(sf.read_text())
 
 def _run_flip(tmp_path, st, epoch="t-plus-1", man=MANIFESTS, **log):
@@ -1484,6 +1498,37 @@ def test_flip_finishes_with_a_log_at_its_size_limit(tmp_path):
         r, after = _run_with_cluster(tmp_path, _fake_cluster(), cmd, stdout=log, stderr=log)
     assert (r.returncode, _live_epochs(after)) == (0, ["t-plus-1", "t-plus-1"])
 
+# Parts of kubectl's command line, in the order in which the flip calls it
+PREFLIGHT, R2_FLIPS, R0_FLIPS, BARRIER = "clusterwide", "r2-allow-r4-edge.fwd", "r0-allow-r4-edge.fwd", "policy wait"
+R2_RETURNS = "r2-allow-r4-edge.rev"
+
+@pytest.mark.parametrize("name", ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"])
+def test_flip_can_be_stopped_before_its_first_patch(tmp_path, name):
+    """By closing the terminal, by Ctrl-C, by Ctrl-\\ or by kill."""
+    r, after = _run_flip(tmp_path, {**_fake_cluster(), "signal": [name, PREFLIGHT]})
+    assert r.returncode == 1, r.stderr
+    assert after["rev"] == after["rev0"]  # nothing was patched
+
+@pytest.mark.parametrize("name, call, code, epochs", [
+    ("SIGINT", R2_FLIPS, 0, ["t-plus-1", "t-plus-1"]),
+    ("SIGHUP", R0_FLIPS, 0, ["t-plus-1", "t-plus-1"]),
+    ("SIGINT", R0_FLIPS, 0, ["t-plus-1", "t-plus-1"]),
+    ("SIGTSTP", R0_FLIPS, 0, ["t-plus-1", "t-plus-1"]),  # Ctrl-Z
+    ("SIGQUIT", R0_FLIPS, 4, ["t", "t"]),
+    ("SIGTERM", R0_FLIPS, 4, ["t", "t"]),
+    ("SIGINT", BARRIER, 0, ["t-plus-1", "t-plus-1"]),
+    ("SIGTERM", BARRIER, 5, ["t", "t"]),
+    ("SIGINT", R2_RETURNS, 4, ["t", "t"]),
+    ("SIGTERM", R2_RETURNS, 6, ["t", "t-plus-1"]),
+])
+def test_flip_finishes_once_it_has_begun(tmp_path, name, call, code, epochs):
+    """A signal ends at most one call of kubectl, which is a failure like any other."""
+    st = {**_fake_cluster(), "signal": [name, call]}
+    if call == R2_RETURNS:
+        st["fail_patches"] = [[R4_KEYS[0], "t-plus-1"]]
+    r, after = _run_flip(tmp_path, st)
+    assert (r.returncode, _live_epochs(after)) == (code, epochs), r.stderr
+
 @needs_oqs
 @needs_yq
 def test_gate_execute_drives_real_flip(signed):
@@ -1533,13 +1578,47 @@ def test_gate_does_not_flip_if_nobody_can_read_it(signed, dead_log, quiet, code)
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 0}
 
 @needs_oqs
+@needs_yq
+@pytest.mark.parametrize("name, call, code, epochs", [
+    ("SIGHUP", PREFLIGHT, 21, ["t", "t"]),
+    ("SIGINT", PREFLIGHT, 21, ["t", "t"]),
+    ("SIGHUP", R0_FLIPS, 0, ["t-plus-1", "t-plus-1"]),
+    ("SIGINT", R0_FLIPS, 0, ["t-plus-1", "t-plus-1"]),
+    ("SIGQUIT", R0_FLIPS, 24, ["t", "t"]),
+    ("SIGTERM", R0_FLIPS, 24, ["t", "t"]),
+])
+def test_gate_says_how_the_flip_ended_after_a_signal(signed, name, call, code, epochs):
+    world, rec = signed; tmp, man = world
+    r, after = _run_with_cluster(tmp, {**_fake_cluster(), "signal": [name, call]}, _cli_args(tmp, rec, man, ["--execute"]))
+    assert (r.returncode, _live_epochs(after)) == (code, epochs), r.stderr
+    assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
+
+@needs_oqs
+@needs_yq
+def test_flip_goes_on_under_nohup(signed):
+    """Then the terminal may be closed at any time."""
+    world, rec = signed; tmp, man = world
+    cmd = ["bash", "-c", "trap '' HUP; exec \"$@\"", "-", *_cli_args(tmp, rec, man, ["--execute"])]
+    r, after = _run_with_cluster(tmp, {**_fake_cluster(), "signal": ["SIGHUP", PREFLIGHT]}, cmd)
+    assert (r.returncode, _live_epochs(after)) == (0, ["t-plus-1", "t-plus-1"]), r.stderr
+
+@needs_oqs
+def test_signals_after_the_flip_do_not_change_the_exit_code(signed):
+    """They begin when the flip script ends and stop when the gate has gone."""
+    world, rec = signed; tmp, man = world
+    keep_on = "(while kill -HUP $PPID && kill -INT $PPID && kill -QUIT $PPID && kill $PPID; do :; done) >/dev/null 2>&1 &\n"
+    scripts = _sign_scripts(tmp, rec, {"validate-cnp.sh": "exit 0\n", "epoch-flip.sh": keep_on + "exit 6\n"})
+    r = subprocess.run(_cli_args(tmp, rec, man, ["--execute"], script=scripts / GATE.name), capture_output=True, text=True, timeout=30)
+    assert r.returncode == 26, r.stderr
+
+@needs_oqs
 def test_flip_that_cannot_start_is_not_reported_as_blocked(signed, monkeypatch):
     world, rec = signed; tmp, man = world
     scripts = _sign_scripts(tmp, rec, {"validate-cnp.sh": "exit 0\n"})
-    def run(cmd, _real=subprocess.run):
+    def run(cmd, _real=subprocess.run, **kwargs):
         if cmd[1].endswith("epoch-flip.sh"):
             raise BlockingIOError("no more processes")
-        return _real(cmd)
+        return _real(cmd, **kwargs)
     monkeypatch.setattr(gate.subprocess, "run", run)
     assert gate.run_cli(_cli_args(tmp, rec, man, ["--execute"])[2:], _scripts_dir=scripts) == 21
     assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
