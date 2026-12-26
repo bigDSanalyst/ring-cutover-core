@@ -83,6 +83,23 @@ jobs:
       - name: Compare the model with real API servers, on random writes
         run: pytest -v tests/test_apiserver.py
 
+  cel-proofs:
+    name: Proofs about the CEL expressions of the guard (Z3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install the pinned CEL verifier & Python deps
+        run: |
+          set -euo pipefail
+          pip install -q pyyaml pytest pytest-xdist "cel-python==0.5.0" "cryptography>=48" grpcio-tools
+          bash tests/install_cel_verifier.sh >> "$GITHUB_PATH"
+
+      - name: Prove what each CEL expression of the guard means
+        run: pytest -v -n 4 tests/test_cel_proofs.py
+
   live-kind-cilium-canary:
     name: Live kind + Cilium, Kubernetes ${{ matrix.version }} (CRD dry-run, Admission, Datapath/DNS Canary & Epoch Flip)
     runs-on: ubuntu-latest
