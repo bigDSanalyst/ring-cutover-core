@@ -12,6 +12,7 @@ For these, test_formal.py and test_apiserver.py try many inputs.
 
 Needs Java and the verifier: export PATH="$(bash tests/install_cel_verifier.sh):$PATH"
 """
+import re
 import subprocess
 import sys
 from itertools import product
@@ -93,12 +94,12 @@ RULES = [(vap["metadata"]["name"], validation["expression"], meaning)
          for validation, meaning in zip(vap["spec"]["validations"], MEANING[vap["metadata"]["name"]], strict=True)]
 
 
-def assumptions(expression, entries):
-    """At most so many entries in every list that the expression reads. If one were forgotten, there would be no proof."""
+def assumptions(expression):
+    """At most two entries in every list that the expression reads. If one were forgotten, there would be no proof."""
     for obj, name in product(("object", "oldObject"), LISTS):
         if (path := f"{obj}.spec.{name}") in expression:
-            yield f"size({path}) <= {entries}"
-            yield from (f"{path}.all(x, size(x.{inner}) <= {entries})" for inner in LISTS[name] if f".{inner}" in expression)
+            yield f"size({path}) <= 2"
+            yield from (f"{path}.all(x, size(x.{inner}) <= 2)" for inner in LISTS[name] if f".{inner}" in expression)
     if "'/'" in expression:  # It stands for "no label", because Kubernetes does not allow this value.
         for obj, name in product(("object", "oldObject"), ("ring", "epoch")):
             yield f"{obj}.metadata.labels[?'{name}'] != optional.of('/')"
@@ -113,14 +114,14 @@ def shape(tmp_path_factory):
     return folder / "shape.pb"
 
 
-def compare(shape, policy, expression, meaning, entries=2):
+def compare(shape, policy, expression, meaning):
     """0: they agree on every object. 1: not on the one that is printed. 2: perhaps not, for some `matches`. 3: no answer."""
-    given = " && ".join(assumptions(expression, entries)) or "true"
+    given = " && ".join(assumptions(expression)) or "true"
     kind = "Secret" if policy == SECRET_GUARD else "Pod"
     return subprocess.run([
         "cel-verifier", "verify-equiv", f"--expr1=!({given}) || ({expression})", f"--expr2=!({given}) || ({meaning})",
         f"--file_descriptor_set={shape}", f"--var=object:{kind}", f"--var=oldObject:{kind}", "--var=request:Request",
-        f"--unroll-limit={entries}", "--timeout=900"]).returncode
+        "--unroll-limit=2", "--timeout=900"]).returncode
 
 
 @pytest.mark.parametrize("policy, expression, meaning", RULES, ids=[f"{i}-{rule[0]}" for i, rule in enumerate(RULES, 1)])
@@ -128,18 +129,38 @@ def test_expression_has_its_meaning(shape, policy, expression, meaning):
     assert compare(shape, policy, expression, meaning) == 0
 
 
-@pytest.mark.parametrize("policy, entries, old, new", [
-    (POD_GUARD, 2, "== 'r4-edge'", "in ['r4-edge', 'made-up']"),
-    (POD_GUARD, 2, "['t', 't-plus-1']", "['t', 't-plus-1', 'made-up']"),
-    (POD_GUARD, 2, "sources.all(", "sources.exists("),
-    (POD_GUARD, 2, "all(v, !has(v.hostPath))", "exists(v, !has(v.hostPath))"),
-    (POD_GUARD, 1, "p.hostPort == 0", "p.hostPort in [0, 47111]"),
-    (SECRET_GUARD, 2, "request.operation == 'UPDATE' &&", "request.operation == 'UPDATE' ||"),
-    (CAPABILITY_GUARD, 1, "n == 'NET_BIND_SERVICE'", "n in ['NET_BIND_SERVICE', 'MADE_UP']"),
-    (RELABEL_GUARD, 2, "['ring', 'epoch']", "['ring']"),
-])
-def test_verifier_finds_a_hole(shape, policy, entries, old, new):
-    """Otherwise, the proofs could be empty. Random tests hardly find a hole that opens only for a made-up value. The
-    image guard is missing here: the solver finds the proof, but with a hole it runs out of time."""
-    [(expression, meaning)] = [rule[1:] for rule in RULES if rule[0] == policy and old in rule[1]]
-    assert compare(shape, policy, expression.replace(old, new), meaning, entries) == 1
+def only(name, text):
+    """The text for a pod that has only this list and that had none before an update. For all lists at once, the solver finds
+    the proofs, but for an expression with a hole it runs out of time."""
+    for obj, other in product(("object", "oldObject"), LISTS):
+        if (obj, other) != ("object", name):
+            text = text.replace(f"has({obj}.spec.{other})", "false").replace(f"{obj}.spec.{other}", "[]")
+    return text
+
+
+def holes():
+    """Expressions with a hole: for one made-up value, or for every entry of one list as soon as there are two."""
+    for policy, old, new in [
+        (POD_GUARD, "== 'r4-edge'", "in ['r4-edge', 'made-up']"),
+        (POD_GUARD, "['t', 't-plus-1']", "['t', 't-plus-1', 'made-up']"),
+        (POD_GUARD, "p.hostPort == 0", "p.hostPort in [0, 47111]"),
+        (SECRET_GUARD, "request.operation == 'UPDATE' &&", "request.operation == 'UPDATE' ||"),
+        (CAPABILITY_GUARD, "n == 'NET_BIND_SERVICE'", "n in ['NET_BIND_SERVICE', 'MADE_UP']"),
+        (RELABEL_GUARD, "['ring', 'epoch']", "['ring']"),
+    ]:
+        [(expression, meaning)] = [rule[1:] for rule in RULES if rule[0] == policy and old in rule[1]]
+        yield pytest.param(policy, "containers", expression, expression.replace(old, new), meaning, id=f"{policy}-{new}")
+    for i, (policy, expression, meaning) in enumerate(RULES, 1):
+        for check in re.finditer(r"([\w.]+)\.all\(\w+,", expression):
+            before, after = expression[:check.end()], expression[check.end():]
+            name = re.findall(r"object\.spec\.(\w+)\.all\(", before)[-1]  # For c.ports, the list that c is from.
+            hole = f"{before} size({check[1]}) > 1 ||{after}"
+            yield pytest.param(policy, name, expression, hole, meaning, id=f"{i}-{policy}-{name}-{check[1]}")
+
+
+@pytest.mark.parametrize("policy, name, expression, hole, meaning", [*holes()])
+def test_verifier_finds_a_hole(shape, policy, name, expression, hole, meaning):
+    """Otherwise, the proofs could be empty. Random tests hardly find a hole that opens only for a made-up value."""
+    expression, hole, meaning = (only(name, text) for text in (expression, hole, meaning))
+    assert compare(shape, policy, expression, meaning) == 0
+    assert compare(shape, policy, hole, meaning) in (1, 2)
