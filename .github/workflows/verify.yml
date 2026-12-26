@@ -80,7 +80,7 @@ jobs:
       - name: Compare the model with the manifests, CEL, gate and flip script
         run: pytest -v tests/test_formal.py
 
-      - name: Compare the model with real API servers, on random writes
+      - name: Compare the model and its reading of CEL with real API servers, on random input
         run: pytest -v tests/test_apiserver.py
 
   cel-proofs:

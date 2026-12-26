@@ -8,7 +8,8 @@ an object has. The proofs leave open:
 - What the regular expressions match. For the proofs, `matches` could be any function.
 - Missing fields. The verifier takes their default value. The API server reports an error unless the expression has asked
   with `has` first, and then refuses the write. So it admits the same objects or fewer.
-For these, test_formal.py and test_apiserver.py try many inputs.
+The theorems in formal/RingCutover/Guard.lean cover these, but rest on our own definitions of CEL. test_formal.py and
+test_apiserver.py try many inputs.
 
 Needs Java and the verifier: export PATH="$(bash tests/install_cel_verifier.sh):$PATH"
 """

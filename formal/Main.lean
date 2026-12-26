@@ -1,8 +1,9 @@
 import RingCutover
 
 /-!
-Evaluator for the differential tests in `tests/test_formal.py`. It runs the definitions the
-theorems are about, so the model cannot drift from the scripts and manifests unnoticed.
+Evaluator for the differential tests in `tests/test_formal.py` and `tests/test_apiserver.py`. It
+runs the definitions the theorems are about, so the model cannot drift from the scripts, the
+manifests and the API server unnoticed.
 
 One tab-separated query per input line, one answer per output line. `-` stands for an absent
 value; lists are comma-separated with colon-separated fields.
@@ -147,6 +148,102 @@ def evalStep (fields : List String) : Option String := do
                 undoR0, undoR2, readBack, noPostDrift } }
   some s!"{next.lastSeq}\t{next.live.r0.label}\t{next.live.r2.label}\t{code}"
 
+/-! ## The texts of the guard
+
+A Kubernetes object stands on one line, as `line` in `tests/test_formal.py` writes it. One tab-separated field each:
+
+    null    true    false    -12    'text    [2 (two values follow)    {1 (one name and its value follow)
+
+In a text, a backslash, a newline and a tab are written `\\`, `\n` and `\t`.
+-/
+
+open Cel (Value Fields)
+
+def unescape : List Char -> Option (List Char)
+  | [] => some []
+  | '\\' :: '\\' :: rest => (unescape rest).map ('\\' :: .)
+  | '\\' :: 'n' :: rest => (unescape rest).map ('\n' :: .)
+  | '\\' :: 't' :: rest => (unescape rest).map ('\t' :: .)
+  | '\\' :: _ => none
+  | c :: rest => (unescape rest).map (c :: .)
+
+/-- Takes the names and values of an object from the stack. -/
+def pairs : Nat -> List Value -> Option (Prod Fields (List Value))
+  | 0, stack => some ([], stack)
+  | n + 1, .str name :: value :: stack => do
+    let (fields, stack) <- pairs n stack
+    some ((name, value) :: fields, stack)
+  | _, _ => none
+
+/-- `stack` holds the values that come after this field, the nearest one on top. -/
+def readField (field : String) (stack : List Value) : Option (List Value) :=
+  match field.toList with
+  | '\'' :: text => do some (.str (String.ofList (<- unescape text)) :: stack)
+  | '[' :: count => do
+    let n <- (String.ofList count).toNat?
+    let (entries, rest) := stack.splitAt n
+    if entries.length = n then some (.list entries :: rest) else none
+  | '{' :: count => do
+    let (fields, rest) <- pairs (<- (String.ofList count).toNat?) stack
+    some (.map fields :: rest)
+  | _ => match field with
+    | "null" => some (.null :: stack)
+    | "true" => some (.bool true :: stack)
+    | "false" => some (.bool false :: stack)
+    | _ => field.toInt?.map fun n => .int n :: stack
+
+/-- Goes from the last field to the first. So whatever belongs to a list or an object has been read before its `[` or
+`{`. -/
+def readValue (fields : List String) : Option Value := do
+  let [value] <- fields.foldrM readField [] | none
+  some value
+
+/-- The expressions of a policy, and without a name the names of all policies. -/
+def evalGuard : List String -> Option String
+  | [] => some ("\t".intercalate (Cel.guards.map Prod.fst))
+  | [policy] => (Cel.guards.lookup policy).map ("\t".intercalate .)
+  | _ => none
+
+/-- `[texts, sets of variables]`. The answer has one word per text with one letter per set: `T`rue, `F`alse or an
+`E`rror. It is `-` if the text is not in the part of CEL that `Cel.lean` defines. -/
+def evalRun (fields : List String) : Option String := do
+  let .list [texts, sets] <- readValue fields | none
+  let sets <- Cel.list Cel.object sets
+  some (" ".intercalate ((<- Cel.list Cel.str texts).map fun text => (Cel.parse text).elim "-" fun e =>
+    String.ofList (sets.map fun vars => match Cel.eval vars e with
+      | some (.bool true) => 'T'
+      | some (.bool false) => 'F'
+      | _ => 'E')))
+
+def showBits (bits : List Bool) : String := String.ofList (bits.map fun b => if b then '1' else '0')
+
+def showLabel (label : Option String) : String := label.getD "-"
+
+/-- The inverse of `parseNames`. -/
+def showNames (names : List String) : String := if names = [] then "-" else "+".intercalate names
+
+def showContainer (c : Container) : String :=
+  s!"{showBits [c.privileged]}:{showBits [c.hostPort]}:{showNames c.addedCaps}:{showNames c.droppedCaps}:{c.image}"
+
+def showContainers (l : List Container) : String := if l.isEmpty then "-" else ",".intercalate (l.map showContainer)
+
+/-- What the model gets to know about an object, as in the queries `ADMIT`, `SECRET` and `RELABEL`. -/
+def evalRead : List String -> Option String
+  | "pod" :: fields => do
+    let pod <- Cel.readPod (<- readValue fields)
+    some ("\t".intercalate [
+      pod.ring.ns, showLabel pod.ringLabel, showLabel pod.epochLabel,
+      (pod.automountToken.map fun b => showBits [b]).getD "-", showNames pod.projected, showNames pod.imageVolumes,
+      showBits [pod.hostNetwork, pod.hostPID, pod.hostIPC, pod.hostPath], showContainers pod.containers,
+      showContainers pod.initContainers, showContainers pod.ephemeralContainers])
+  | "secret" :: fields => do
+    let (ring, secret) <- Cel.readSecret (<- readValue fields)
+    some s!"{ring.ns}\t{secret.type}\t{secret.account}"
+  | "labels" :: fields => do
+    let (ring, epoch) <- Cel.readLabels (<- readValue fields)
+    some s!"{showLabel ring}\t{showLabel epoch}"
+  | _ => none
+
 def evalLine (line : String) : Option String :=
   match line.splitOn "\t" with
   | ["EGRESS"] => some (showEdges egress)
@@ -156,6 +253,9 @@ def evalLine (line : String) : Option String :=
   | "RELABEL" :: fields => evalRelabel fields
   | "ACCEPTS" :: fields => evalAccepts fields
   | "STEP" :: fields => evalStep fields
+  | "GUARD" :: fields => evalGuard fields
+  | "RUN" :: fields => evalRun fields
+  | "READ" :: fields => evalRead fields
   | _ => none
 
 /-- A malformed query aborts the run: it must never look like a verdict. -/
