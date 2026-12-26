@@ -100,7 +100,7 @@ After `26` or `148 + N`, nobody has confirmed which epoch R0 and R2 are on. The 
    done
    ```
 
-4. The gate has used up the record. For another flip, sign a new one with a higher `cutover_seq`.
+4. A flip uses up its record. For another one, sign a new record with a higher `cutover_seq`.
 
 ## Formal Model (`formal/`)
 
