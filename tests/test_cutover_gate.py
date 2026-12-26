@@ -1104,8 +1104,11 @@ if "exec" in a:
         sys.exit(0)
     sys.exit(64)
 if "patch" in a:
-    with open(a[a.index("--patch-file") + 1]) as fh:
-        ops = json.load(fh)
+    if "-p" in a:
+        ops = json.loads(a[a.index("-p") + 1])
+    else:
+        with open(a[a.index("--patch-file") + 1]) as fh:
+            ops = json.load(fh)
     key = ns + "/" + a[a.index("ciliumnetworkpolicies.cilium.io") + 1]
     if [key, ops[-1]["value"]] in st.get("fail_patches", []):
         sys.stderr.write("error: injected patch failure\n"); sys.exit(1)
@@ -1441,6 +1444,24 @@ def test_check_reports_what_is_wrong(tmp_path, code, message, change):
     assert r.returncode == code
     assert message in r.stderr
     assert after["rev"] == after["rev0"]
+
+def test_commands_in_readme_find_and_repair_split_epochs(tmp_path):
+    section = (REPO / "README.md").read_text().split("## If R0 and R2 May Differ\n")[1].split("\n## ")[0]
+    ask_agents, repair = re.findall(r"```bash\n(.*?)```", section, re.S)
+    def admitted(st):
+        return re.findall('"epoch": "(.*)"', _run_with_cluster(tmp_path, st, ["bash", "-c", ask_agents])[0].stdout)
+    # A flip was killed between its two patches.
+    st = _fake_cluster()
+    _set_epoch(st, R4_KEYS[1], "t-plus-1")
+    assert _run_flip(tmp_path, st, epoch="check")[0].returncode == 4
+    r, st = _run_with_cluster(tmp_path, st, ["bash", "-c", repair])
+    assert (r.returncode, _live_epochs(st)) == (0, ["t", "t"]), r.stderr
+    assert _run_flip(tmp_path, st, epoch="check")[0].returncode == 0
+    assert admitted(st) == ["t"]
+    # A flip was killed after them, and the last agent has not heard of it yet.
+    late = {**_fake_cluster(), "cnp": _fake_cluster("t-plus-1")["cnp"], "store": ["cnp0"]}
+    assert _run_flip(tmp_path, late, epoch="check")[0].returncode == 0
+    assert admitted(late) == ["t", "t-plus-1"]
 
 def test_flip_waits_for_an_agent_that_has_just_started(tmp_path):
     starting = {"auth": "", "rules": dict.fromkeys(RULES, "none"), "after_sleep": {"auth": "Ok", "rules": RULES}}

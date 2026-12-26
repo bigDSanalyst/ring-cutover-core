@@ -679,6 +679,25 @@ for subresource in "" status; do
     kubectl -n ring4-edge patch pod r4-new --subresource="$subresource" -p '{"metadata": {"labels": {"epoch": "t"}}}'
 done
 echo "  OK: the pod that the flip cut off cannot be moved to the live epoch."
+
+# As if someone had killed a flip to t-plus-1 between its two patches. The commands in the README show that and repair it.
+readme_commands() { awk -v n="$1" '/^## / { on = /If R0 and R2 May Differ/ } on && /```/ { k++; next } on && k == 2 * n - 1' README.md; }
+wait_admitted() { # <the epochs that all agents together admit>
+  for _ in $(seq 1 30); do
+    if [ "$(bash -c "$(readme_commands 1)" | grep -o '"t[^"]*"' | xargs)" = "$1" ]; then return; fi
+    sleep 1
+  done
+  echo "FAIL: the agents do not admit just '$1' within 30s!" >&2; exit 1
+}
+kubectl -n ring2-inventory patch ciliumnetworkpolicies.cilium.io r2-allow-r4-edge --type=json \
+  -p '[{"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": "t-plus-1"}]'
+wait_admitted "t t-plus-1"
+expect_refused "r0-allow-r4-edge drifted" bash scripts/epoch-flip.sh check
+bash -c "$(readme_commands 2)"
+wait_admitted t
+bash scripts/epoch-flip.sh check | grep "on epoch=t,"
+echo "  OK: the commands in the README find split epochs and repair them."
+
 # The agents restart while a policy that has nothing to do with the rings keeps changing. If a ring pod does not get its
 # rules back, the next flip refuses. This happens with Cilium 1.20.2 to 1.20.4 (cilium/cilium#49091).
 kubectl create -f - <<< '{ "apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy",

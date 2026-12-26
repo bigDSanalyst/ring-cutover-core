@@ -37,9 +37,11 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
     | `1`-`5` | `21`-`25` | unchanged (never patched, or rolled back and read back) |
     | `6` | `26` | **indeterminate**: rollback not confirmed, R0 and R2 may differ |
     | `7` | `27` | both on the new epoch, but the drift check after the flip failed: stderr says what no longer matches or could not be read |
-    | killed by signal `N` | `148 + N` | **indeterminate** |
+    | killed by signal `N` | `148 + N`, so `157` after `kill -9` | **indeterminate** |
 
     Closing the terminal or Ctrl-C stops a flip only as long as nothing has been patched, with exit code `1`. If the gate itself ends that way, for example with `130`, the flip had not even begun. After the first patch, a flip runs to its end, and the gate waits for it. If a call of `kubectl` hangs then, Ctrl-\\ ends this call alone, and the flip treats that like any other failure.
+
+    After `26` or `148 + N`, or if `kill -9` or a crash has ended the gate itself (`137`), see [If R0 and R2 May Differ](#if-r0-and-r2-may-differ).
 
 ## The Signed Record
 
@@ -76,6 +78,29 @@ for f in manifests/*.yaml; do printf '%s\0' "${f##*/}"; cat "$f"; printf '\0'; d
 ```
 
 If a later version changes a field or its meaning, it also changes `schemaVersion`. So no gate reads a record in another way than its approvers meant it.
+
+## If R0 and R2 May Differ
+
+After `26` or `148 + N`, nobody has confirmed which epoch R0 and R2 are on. The same goes for a gate that `kill -9` or a crash has ended.
+
+1. Where the gate ran, wait until `pgrep -af 'epoch-flip|r4-edge'` prints nothing. After `kill -9`, what the gate or the flip had started runs on, and may still patch a policy.
+2. `bash scripts/epoch-flip.sh check`. If it ends with `0`, R0 and R2 are on the same epoch, which it names. The old one means that nothing has been flipped. The new one means that the flip is done, but maybe nobody has waited for the Cilium agents. This prints the epochs that they admit. Repeat it until the old one is gone:
+
+   ```bash
+   kubectl -n kube-system get pods -l k8s-app=cilium -o name |
+     xargs -I{} kubectl -n kube-system exec {} -c cilium-agent -- cilium-dbg policy get | grep epoch | sort | uniq -c
+   ```
+
+3. If it says that `r0-allow-r4-edge` drifted, R0 and R2 are on different epochs, so no R4 pod reaches both. Put both back on the old one, here `t`, and repeat step 2:
+
+   ```bash
+   for p in ring0-identity/r0 ring2-inventory/r2; do
+     kubectl -n "${p%/*}" patch ciliumnetworkpolicies.cilium.io "${p#*/}-allow-r4-edge" --type=json \
+       -p '[{"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": "t"}]'
+   done
+   ```
+
+4. The gate has used up the record. For another flip, sign a new one with a higher `cutover_seq`.
 
 ## Formal Model (`formal/`)
 
@@ -138,7 +163,7 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in "If R0 and R2 May Differ" find and repair, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
 
 ## Upgrade from v12.5.0 or v12.5.1
 
