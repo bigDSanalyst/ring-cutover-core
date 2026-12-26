@@ -1035,7 +1035,9 @@ def test_mutant_authentication_extra_key_blocked(tmp_path):
 # ---- v12.1 round-3: real epoch-flip.sh against a fake kubectl (offline) ----
 
 FAKE_KUBECTL = r"""
-import json, os, sys
+import contextlib, json, os, signal, sys
+# Like the real one, it does not notice a full disk but dies if its reader has gone, even if the caller ignores SIGPIPE.
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 a = sys.argv[1:]
 sp = os.environ["FAKE_KUBE_STATE"]
 with open(sp) as fh:
@@ -1046,6 +1048,9 @@ def items(table, ns):
     return {"items": [{"apiVersion": "v", "kind": "k", "metadata": {"name": k.split("/")[1]}, "spec": v, "status": {},
                        **st.get("more", {}).get(k, {})} for k, v in st[table].items() if k.split("/")[0] == ns]}
 ns = a[a.index("-n") + 1] if "-n" in a else None
+if st.get("warns") and "ciliumnetworkpolicies.cilium.io" in a:  # comes with the first answer, so before the patch
+    with contextlib.suppress(OSError):
+        os.write(2, b"Warning: cilium.io/v2 CiliumNetworkPolicy is deprecated\n")
 if st["rev"] >= st["rev0"] + 2:  # both policies are flipped
     st.update(st.get("late", {}))
 if a[0] in ("cluster-info", "apply"):
@@ -1067,6 +1072,8 @@ if "exec" in a:
             sys.exit(1)
         sys.stdout.write(json.dumps(store, indent=1) + "\nRevision: %d\n" % rev); sys.exit(0)
     if cmd[:3] == ["cilium-dbg", "policy", "wait"]:
+        with contextlib.suppress(OSError):
+            os.write(1, b"\rWaiting for endpoints to run policy revision %s: 1/2\n" % cmd[3].encode())
         sys.exit(0 if rev >= int(cmd[3]) else 1)
     if cmd == ["cilium-dbg", "status", "-o", "jsonpath={.auth-certificate-provider.state}"]:
         state = st["auth"] if last else "Ok"
@@ -1102,11 +1109,13 @@ if "patch" in a:
         json.dump(st, fh)
     if [key, ops[-1]["value"]] in st.get("lost_replies", []):
         sys.stderr.write("Unable to connect to the server: EOF\n"); sys.exit(1)
+    with contextlib.suppress(OSError):
+        os.write(1, f"{key} patched\n".encode())
     sys.exit(0)
 if "get" in a:
     kind = a[a.index("get") + 1]
     if kind in st.get("fail_get", []):
-        sys.exit(1)
+        sys.stderr.write("error: injected get failure\n"); sys.exit(1)
     if kind == "pods":
         if ns == "kube-system" and a[-1] == "json":
             out({"items": [{"metadata": {"name": p}} for p in st["cilium_pods"]]})
@@ -1399,16 +1408,17 @@ def test_check_accepts_a_cluster_on_either_epoch(tmp_path, epoch):
     assert f"on epoch={epoch}, and Cilium enforces" in r.stdout
     assert after["rev"] == after["rev0"]  # nothing was patched
 
-@pytest.mark.parametrize("message, change", [
-    ("both directions: ['ring2-inventory/r2']", lambda st: st["rules"].update({"10.0.0.2": "none"})),
-    ("live NetworkPolicy inventory drifted", lambda st: st["netpol"].popitem()),
-    ("live CNP ring0-identity/r0-allow-r4-edge", lambda st: _set_epoch(st, R4_KEYS[0], "t-plus-1")),
-    ("R2 admits R4 pods with epoch='any'", lambda st: [_set_epoch(st, k, "any") for k in R4_KEYS]),
-], ids=["rules-lost", "drift", "split-epochs", "unknown-epoch"])
-def test_check_reports_what_is_wrong(tmp_path, message, change):
+@pytest.mark.parametrize("code, message, change", [
+    (4, "both directions: ['ring2-inventory/r2']", lambda st: st["rules"].update({"10.0.0.2": "none"})),
+    (4, "live NetworkPolicy inventory drifted", lambda st: st["netpol"].popitem()),
+    (4, "live CNP ring0-identity/r0-allow-r4-edge", lambda st: _set_epoch(st, R4_KEYS[0], "t-plus-1")),
+    (4, "R2 admits R4 pods with epoch='any'", lambda st: [_set_epoch(st, k, "any") for k in R4_KEYS]),
+    (1, "injected get failure", lambda st: st.update(fail_get=["ciliumnetworkpolicies.cilium.io"])),
+], ids=["rules-lost", "drift", "split-epochs", "unknown-epoch", "unreadable"])
+def test_check_reports_what_is_wrong(tmp_path, code, message, change):
     st = _fake_cluster(); change(st)
     r, after = _run_flip(tmp_path, st, epoch="check")
-    assert r.returncode == 4
+    assert r.returncode == code
     assert message in r.stderr
     assert after["rev"] == after["rev0"]
 
@@ -1444,12 +1454,35 @@ def dead_log(request):
     yield fd
     os.close(fd)
 
-@pytest.mark.parametrize("refused, code, epoch", [([], 0, "t-plus-1"), ([[R4_KEYS[0], "t-plus-1"]], 4, "t")],
-                         ids=["flips", "rolls-back"])
-def test_flip_finishes_without_a_log(tmp_path, dead_log, refused, code, epoch):
-    st = _fake_cluster(); st["fail_patches"] = refused
-    r, after = _run_flip(tmp_path, st, stdout=dead_log, stderr=dead_log)
-    assert (r.returncode, _live_epochs(after)) == (code, [epoch, epoch])
+@pytest.mark.parametrize("target, change, code, epochs", [
+    ("t-plus-1", {}, 0, ["t-plus-1", "t-plus-1"]),
+    ("t-plus-1", {"fail_get": ["ciliumclusterwidenetworkpolicies.cilium.io"]}, 1, ["t", "t"]),
+    ("t-plus-2", {}, 2, ["t", "t"]),
+    ("t-plus-1", {"ready_epochs": []}, 3, ["t", "t"]),
+    ("t-plus-1", {"netpol": {}}, 4, ["t", "t"]),
+    ("t-plus-1", {"fail_patches": [[R4_KEYS[0], "t-plus-1"]]}, 4, ["t", "t"]),
+    ("t-plus-1", {"cilium_pods": [], "pods": {}}, 5, ["t", "t"]),
+    ("t-plus-1", {"store": []}, 5, ["t", "t"]),
+    ("t-plus-1", {"stale": True}, 5, ["t", "t"]),
+    ("t-plus-1", {"fail_patches": [[R4_KEYS[0], "t-plus-1"], [R4_KEYS[1], "t"]]}, 6, ["t", "t-plus-1"]),
+    ("t-plus-1", {"late": {"netpol": {}}}, 7, ["t-plus-1", "t-plus-1"]),
+    ("check", {}, 0, ["t", "t"]),
+    ("check", {"fail_get": ["ciliumnetworkpolicies.cilium.io"]}, 1, ["t", "t"]),
+    ("check", {"netpol": {}}, 4, ["t", "t"]),
+    ("check", {"cnp": _fake_cluster("any")["cnp"]}, 4, ["any", "any"]),
+], ids=["flips", "unreadable", "no-such-epoch", "no-ready-pod", "drift", "patch-refused", "no-agent", "agent-unreadable",
+        "stale-agent", "rollback-fails", "drift-afterwards", "check", "check-unreadable", "check-finds-drift", "check-unknown-epoch"])
+def test_flip_ends_the_same_without_a_log(tmp_path, dead_log, target, change, code, epochs):
+    r, after = _run_flip(tmp_path, {**_fake_cluster(), "warns": True, **change}, target, stdout=dead_log, stderr=dead_log)
+    assert (r.returncode, _live_epochs(after)) == (code, epochs)
+
+def test_flip_finishes_with_a_log_at_its_size_limit(tmp_path):
+    """Here, the system answers a write with a signal that kills bash unless it is ignored."""
+    cmd = ["bash", "-c", 'ulimit -f 1024 && exec bash "$@"', "-", str(SCRIPTS / "epoch-flip.sh"), "t-plus-1", str(MANIFESTS)]
+    with open(tmp_path / "log", "ab") as log:
+        log.truncate(1024 * 1024)
+        r, after = _run_with_cluster(tmp_path, _fake_cluster(), cmd, stdout=log, stderr=log)
+    assert (r.returncode, _live_epochs(after)) == (0, ["t-plus-1", "t-plus-1"])
 
 @needs_oqs
 @needs_yq
@@ -1464,12 +1497,61 @@ def test_gate_execute_drives_real_flip(signed):
 
 @needs_oqs
 @needs_yq
-def test_gate_exit_code_survives_a_dead_log(signed, dead_log):
-    """Python itself would exit with 1 or 120 when it cannot write the final warning."""
+@pytest.mark.parametrize("fault, code, last_seq", [
+    ("bad-record", 1, 0), ("bad-manifest", 2, 0), ("no-liboqs", 10, 0), ("no-ready-pod", 23, 1), ("patch-refused", 24, 1)])
+def test_gate_exit_code_survives_a_dead_log(signed, dead_log, monkeypatch, fault, code, last_seq):
+    """Python itself would exit with 1 or 120 when it cannot write a message."""
     world, rec = signed; tmp, man = world
-    st = _fake_cluster(); st["fail_patches"] = [[R4_KEYS[0], "t-plus-1"]]
+    st = _fake_cluster()
+    if fault == "bad-record":
+        rec["cutover_seq"] = 2
+    elif fault == "bad-manifest":
+        p = man / "r1-store-ot.yaml"; p.write_text(p.read_text().replace("ring: r2-inventory", "ring: r4-edge"))
+        rec["manifests_sha384"] = gate.manifests_sha384(man); _sign_all(tmp, rec)
+    elif fault == "no-liboqs":
+        (tmp / "oqs.py").write_text("raise ImportError\n"); monkeypatch.setenv("PYTHONPATH", str(tmp))
+    elif fault == "no-ready-pod":
+        st["ready_epochs"] = []
+    else:
+        st["fail_patches"] = [[R4_KEYS[0], "t-plus-1"]]
     r, after = _run_with_cluster(tmp, st, _cli_args(tmp, rec, man, ["--execute"]), stderr=dead_log)
-    assert (r.returncode, _live_epochs(after)) == (24, ["t", "t"])
+    assert (r.returncode, _live_epochs(after)) == (code, ["t", "t"])
+    assert json.loads((tmp/"state.json").read_text()) == {"last_seq": last_seq}
+
+@needs_oqs
+@needs_yq
+@pytest.mark.parametrize("quiet, code", [({}, 2), ({"validate-cnp.sh": "exit 0\n"}, 1)], ids=["validator", "gate"])
+def test_gate_does_not_flip_if_nobody_can_read_it(signed, dead_log, quiet, code):
+    """Its line on stdout is the only place that shows the time and the last sequence number of the decision."""
+    world, rec = signed; tmp, man = world
+    scripts = _sign_scripts(tmp, rec, quiet)
+    r, after = _run_with_cluster(
+        tmp, _fake_cluster(), _cli_args(tmp, rec, man, ["--execute"], script=scripts / GATE.name), stdout=dead_log)
+    assert r.returncode == code
+    assert "GATE BLOCKED" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+    assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 0}
+
+@needs_oqs
+def test_flip_that_cannot_start_is_not_reported_as_blocked(signed, monkeypatch):
+    world, rec = signed; tmp, man = world
+    scripts = _sign_scripts(tmp, rec, {"validate-cnp.sh": "exit 0\n"})
+    def run(cmd, _real=subprocess.run):
+        if cmd[1].endswith("epoch-flip.sh"):
+            raise BlockingIOError("no more processes")
+        return _real(cmd)
+    monkeypatch.setattr(gate.subprocess, "run", run)
+    assert gate.run_cli(_cli_args(tmp, rec, man, ["--execute"])[2:], _scripts_dir=scripts) == 21
+    assert json.loads((tmp/"state.json").read_text()) == {"last_seq": 1}
+
+@needs_oqs
+def test_snapshot_that_cannot_be_deleted_does_not_hide_the_flip(signed, monkeypatch):
+    """For example because the disk has become read-only. Here, the flip puts a symlink in its place."""
+    world, rec = signed; tmp, man = world
+    monkeypatch.setattr(gate.tempfile, "tempdir", str(tmp))
+    swap = 'd=$(dirname "$(dirname "$0")"); mv "$d" "$d.moved"; ln -s "$d.moved" "$d"; exit 6\n'
+    scripts = _sign_scripts(tmp, rec, {"validate-cnp.sh": "exit 0\n", "epoch-flip.sh": swap})
+    assert gate.run_cli(_cli_args(tmp, rec, man, ["--execute"])[2:], _scripts_dir=scripts) == 26
 
 
 @needs_oqs

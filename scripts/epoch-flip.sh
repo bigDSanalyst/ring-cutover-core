@@ -8,13 +8,27 @@
 #   6    rollback not confirmed: r0 and r2 may be on different epochs
 #   7    flipped, but the drift check afterwards failed: stderr says what no longer matches or could not be read
 set -euo pipefail
+
+# A message that cannot be written (log disk full, reader gone) must change neither what happens nor the exit code.
+trap '' PIPE XFSZ
+say() { printf '%s\n' "$1" >&2 || true; }
+
+# Runs a command and passes its messages on. Left alone, Python exits with 120 if it cannot write one, and kubectl dies if the
+# reader has gone, whatever this script does about SIGPIPE: before it patches (a warning of the API server) or afterwards.
+relay() {
+  local log code=0
+  log=$("$@" 2>&1) || code=$?
+  [ -z "$log" ] || say "$log"
+  return "$code"
+}
+
 NEW_EPOCH="${1:?usage: epoch-flip.sh <t|t-plus-1|check> [manifests_dir]}"
 MANIFESTS_DIR="${2:-manifests}"
 case "$NEW_EPOCH" in
   t)        OLD_EPOCH="t-plus-1" ;;
   t-plus-1) OLD_EPOCH="t" ;;
   check)    ;;
-  *) echo "ERROR: illegal epoch: $NEW_EPOCH" >&2; exit 2 ;;
+  *) say "ERROR: illegal epoch: $NEW_EPOCH"; exit 2 ;;
 esac
 # Always the full name: with cnp or ccnp, kubectl may pick another resource that someone has given the same name.
 CNP=ciliumnetworkpolicies.cilium.io
@@ -212,31 +226,33 @@ PY
 }
 
 if [ "$NEW_EPOCH" = check ]; then
-  live=$(kubectl -n ring2-inventory get $CNP r2-allow-r4-edge -o jsonpath='{.spec.ingress[0].fromEndpoints[0].matchLabels.epoch}')
-  case "$live" in t|t-plus-1) ;; *) echo "ERROR: R2 admits R4 pods with epoch='$live'" >&2; exit 4 ;; esac
-  drift_check "$live"
-  echo "OK: the cluster is as in $MANIFESTS_DIR, on epoch=$live, and Cilium enforces the rules of every ring pod."
+  live=$(kubectl -n ring2-inventory get $CNP r2-allow-r4-edge -o jsonpath='{.spec.ingress[0].fromEndpoints[0].matchLabels.epoch}' 2>&1) ||
+    { say "$live"; exit 1; }
+  live="${live##*$'\n'}"  # The API server may send warnings, which stand before the epoch.
+  case "$live" in t|t-plus-1) ;; *) say "ERROR: R2 admits R4 pods with epoch='$live'"; exit 4 ;; esac
+  relay drift_check "$live"
+  echo "OK: the cluster is as in $MANIFESTS_DIR, on epoch=$live, and Cilium enforces the rules of every ring pod." || true
   exit 0
 fi
 
 READY=$(kubectl -n ring4-edge get pods -l "ring=r4-edge,epoch=$NEW_EPOCH" \
         -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}{end}' \
         | grep -cx "True" || true)
-[ "$READY" -ge 1 ] || { echo "ERROR: no Ready R4 pods with epoch=$NEW_EPOCH" >&2; exit 3; }
+[ "$READY" -ge 1 ] || { say "ERROR: no Ready R4 pods with epoch=$NEW_EPOCH"; exit 3; }
 
 PATCH_TMP=$(mktemp -d)
 trap 'rm -rf "$PATCH_TMP"' EXIT
-drift_check "$OLD_EPOCH" "$NEW_EPOCH" "$PATCH_TMP"
+relay drift_check "$OLD_EPOCH" "$NEW_EPOCH" "$PATCH_TMP"
 
 mapfile -t CILIUM_PODS < <(kubectl -n kube-system get pods -l k8s-app=cilium \
   -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
-[ "${#CILIUM_PODS[@]}" -ge 1 ] || { echo "ERROR: no Cilium agent pods" >&2; exit 5; }
+[ "${#CILIUM_PODS[@]}" -ge 1 ] || { say "ERROR: no Cilium agent pods"; exit 5; }
 
 declare -A PRE_REV
 for pod in "${CILIUM_PODS[@]}"; do
   pol_out=$(kubectl -n kube-system exec "$pod" -c cilium-agent -- cilium-dbg policy get 2>/dev/null) || true
   rev=$(printf '%s\n' "$pol_out" | awk '/[Rr]evision:/ {print $NF; exit}')
-  [[ "$rev" =~ ^[0-9]+$ ]] || { echo "ERROR: could not read numeric policy revision from $pod (got '$rev')" >&2; exit 5; }
+  [[ "$rev" =~ ^[0-9]+$ ]] || { say "ERROR: could not read numeric policy revision from $pod (got '$rev')"; exit 5; }
   PRE_REV["$pod"]="$rev"
 done
 
@@ -259,8 +275,8 @@ sys.exit(json.load(sys.stdin)["spec"] != old_spec)' "$PATCH_TMP/$name.fwd.json"
 rollback_and_exit() {
   local code="$1" confirmed=1
   echo "ROLLBACK: reverting r0-allow-r4-edge and r2-allow-r4-edge to $OLD_EPOCH..." >&2
-  undo ring0-identity  r0-allow-r4-edge || confirmed=0
-  undo ring2-inventory r2-allow-r4-edge || confirmed=0
+  relay undo ring0-identity  r0-allow-r4-edge || confirmed=0
+  relay undo ring2-inventory r2-allow-r4-edge || confirmed=0
   if [ "$confirmed" = 0 ]; then
     echo "CRITICAL: rollback not confirmed -- R4-edge epoch state is indeterminate" >&2
     exit 6
@@ -268,13 +284,11 @@ rollback_and_exit() {
   exit "$code"
 }
 
-# From the first patch on, every failure is handled below. A message that cannot be written (log disk full,
-# reader gone) must not end the script with the epochs flipped or split.
+# From the first patch on, every failure is handled below: none may end the script with the epochs flipped or split.
 set +e
-trap '' PIPE
 
-if ! { apply_patch_file ring2-inventory r2-allow-r4-edge "$PATCH_TMP/r2-allow-r4-edge.fwd.json" &&
-       apply_patch_file ring0-identity  r0-allow-r4-edge "$PATCH_TMP/r0-allow-r4-edge.fwd.json"; }; then
+if ! { relay apply_patch_file ring2-inventory r2-allow-r4-edge "$PATCH_TMP/r2-allow-r4-edge.fwd.json" &&
+       relay apply_patch_file ring0-identity  r0-allow-r4-edge "$PATCH_TMP/r0-allow-r4-edge.fwd.json"; }; then
   echo "ERROR: atomic /spec patch failed" >&2
   rollback_and_exit 4
 fi
@@ -282,7 +296,7 @@ echo "PATCHED: epoch $OLD_EPOCH -> $NEW_EPOCH on both R4-edge policies (verifyin
 
 for pod in "${CILIUM_PODS[@]}"; do
   target_rev=$(( PRE_REV["$pod"] + 2 ))
-  if ! kubectl -n kube-system exec "$pod" -c cilium-agent -- \
+  if ! relay kubectl -n kube-system exec "$pod" -c cilium-agent -- \
        cilium-dbg policy wait "$target_rev" --max-wait-time 30; then
     echo "ERROR: $pod did not reach revision >= $target_rev within 30s" >&2
     rollback_and_exit 5
@@ -298,7 +312,7 @@ for pod in "${CILIUM_PODS[@]}"; do
   fi
 done
 # Anything may have changed while the agents converged, so compare everything again.
-if ! drift_check "$NEW_EPOCH"; then
+if ! relay drift_check "$NEW_EPOCH"; then
   echo "ERROR: flipped, but the drift check afterwards failed (see above); epoch=$NEW_EPOCH is live, manual inspection required!" >&2
   exit 7
 fi

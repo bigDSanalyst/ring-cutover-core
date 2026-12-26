@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.5.1)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.6.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -10,6 +10,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - The signed field `scripts_sha384` lists the gate, the validator and the flip script with their hashes from `SHA384SUMS`. If one of them differs, the gate stops. Otherwise it runs its own copies of them, and Python imports nothing from their directory or the current one.
   - Holds exclusive `fcntl.flock` over a private `0700` TOCTOU-free snapshot of manifests and scripts across `snapshot -> verify -> validate (--require-cluster under --execute) -> seq-consume -> epoch-flip`.
   - Disjoint post-consumption exit codes (`20 + flip exit`, capped at 255; see the table below) so flip failures after sequence consumption never collide with `0`, `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
+  - The gate prints the time and the last sequence number of its decision to stdout. If that fails because the log disk is full or its reader has gone, it stops before anything has changed.
   - Every input file is opened with `O_NOFOLLOW` and must be a regular file. Directory arguments may be symlinks, and so may an artifact that stays inside `--artifacts-dir`: its signed SHA-384 is what counts. The lock and state files are never written through a symlink.
 - **Admission Guard (`manifests/admission-ring-guard.yaml`):**
   - Its policies find the ring namespaces by their name, which nobody can change, not by a label that someone could take off.
@@ -28,7 +29,7 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - Full-cluster live-vs-disk drift check across all 5 ring namespaces, before the flip and again after it: every field of each `CiliumNetworkPolicy` but its metadata and status, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, and every `ValidatingAdmissionPolicy` and `Binding` of the guard.
   - The same check asks every Cilium agent whether the policies are in force: each running ring pod must be restricted in both directions, each agent must be connected to SPIRE, and none may apply rules from elsewhere, such as those of a `ClusterNetworkPolicy`. `bash scripts/epoch-flip.sh check` runs only the drift check and changes nothing.
   - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure, confirmed by reading the live specs back (a failed `kubectl patch` may still have been applied).
-  - The exit code says which epoch is live:
+  - The exit code says which epoch is live, even if no message can be written because the log disk is full or its reader has gone:
 
     | flip | gate | R0/R2 epochs |
     |---|---|---|
@@ -137,9 +138,11 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
 - **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
 
-## Upgrade from v12.5.0
+## Upgrade from v12.5.0 or v12.5.1
 
-Nothing to do: v12.5.1 adds tests and changes nothing that runs in or against a cluster.
+Sign new records, with the `scripts_sha384` of this version: the gate refuses those that were signed for another one. The manifests are the same, so nothing in the cluster changes.
+
+v12.6.0 corrects exit codes. If a message could not be written, the gate ended with `120` instead of `1` or `2`, and with `140` or `161` for a flip that had stopped before it changed anything. If it could not delete its own copy of the manifests after a flip, it ended with `1`, as if there had been none. And if the reader of the messages had gone, a flip was rolled back, because `kubectl patch` then reports a failure for a change that it has made.
 
 ## Upgrade from v12.4.0
 
@@ -248,7 +251,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 ```bash
 # Is this the SHA384SUMS that was published with the release? (Use gh 2.93.0 or later: older versions leak your GitHub
 # token, CVE-2026-48501.)
-gh release verify-asset v12.5.1 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+gh release verify-asset v12.6.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 # Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```
