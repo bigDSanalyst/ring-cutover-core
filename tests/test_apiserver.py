@@ -1,4 +1,5 @@
-"""Random writes to real API servers: the guard must let through exactly what the model admits.
+"""Random writes to real API servers: the guard must let through exactly what the model admits, and random expressions must
+mean what the definitions in formal/RingCutover/Cel.lean say.
 
 In test_formal.py, cel-python stands in for the API server. Here, Kubernetes itself completes and checks every object,
 picks the policies to ask for each kind of write, and evaluates them.
@@ -24,9 +25,11 @@ import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from random_cel import Expressions, random_object
 from test_cutover_gate import GUARDS, MANIFESTS, RELABEL_GUARD, SECRET_GUARD
 from test_formal import (
-    ADMITTED_CAPS, BLOCKED_CAPS, DROPS, EPOCHS, NOT_PINNED, PINNED, POD_GUARDS, RING_OF_NS, admit_query, lean, manifest_docs)
+    ADMITTED_CAPS, BLOCKED_CAPS, DROPS, EPOCHS, NOT_PINNED, PINNED, POD_GUARDS, RING_OF_NS, admit_query, lean, line,
+    manifest_docs, pod_fields, read_by_lean)
 
 # The oldest version in the live test, with a feature that newer ones have switched on, and the newest there is.
 SERVERS = {"v1.34.11": ["--feature-gates=ImageVolume=true"], "v1.38.0": []}
@@ -41,6 +44,13 @@ LABELS = {"ring": (None, None, "", "rogue", *RING_OF_NS.values()), "epoch": (Non
 SOURCES = {"secret": {"name": "s"}, "configMap": {"name": "c"}, "downwardAPI": {}, "futureKind": {},
            "clusterTrustBundle": {"name": "b", "path": "bundle"}, "serviceAccountToken": {"path": "token"},
            "podCertificate": {"signerName": "x.example/y", "keyType": "ED25519", "credentialBundlePath": "certificate"}}
+# For the random expressions: how many policies, expressions in each, and writes to each. Objects of kind `Thing` may have any
+# fields.
+POLICIES, EXPRESSIONS, WRITES = 40, 30, 20
+THING = {"metadata": {"name": "things.x.example"}, "spec": {
+    "group": "x.example", "scope": "Cluster", "names": {"plural": "things", "kind": "Thing"},
+    "versions": [{"name": "v1", "served": True, "storage": True, "schema": {"openAPIV3Schema": {
+        "type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]}}
 
 
 # ---------- The API server ----------
@@ -54,7 +64,7 @@ def wait_until(done, seconds=60):
 
 @pytest.fixture(params=SERVERS)
 def api(request, tmp_path):
-    """Sends a request to a new API server and returns the status and the object in the answer.
+    """Sends a request to a new API server and returns the status, the object in the answer and the warnings.
 
     It has the default settings, but does not ask the Pod Security levels: they would refuse most of these pods first.
     """
@@ -82,7 +92,7 @@ def api(request, tmp_path):
         connection.request(method, path, body and json.dumps(body), {
             "Authorization": "Bearer token", "Content-Type": "application/json"})
         with connection.getresponse() as response:
-            return response.status, json.load(response)
+            return response.status, json.load(response), response.headers.get_all("Warning", [])
 
     def ready():
         nonlocal connection
@@ -205,22 +215,30 @@ def random_write(rng, old, ways=WAYS):
 
 # ---------- Both sides ----------
 
+def secret_fields(secret):
+    meta = secret["metadata"]
+    return [meta["namespace"], secret["type"], meta.get("annotations", {}).get(ACCOUNT, "")]
+
+
+def label_fields(obj):
+    labels = obj["metadata"].get("labels", {})
+    return [labels.get(name, "-") for name in ("ring", "epoch")]
+
+
 def objections(writes):
     """The policies that object to each write, by the model. A write is the object before it, None for a new one, and the
     new object or the Binding."""
     queries = []
     for i, (old, new) in enumerate(writes):
-        ns = new["metadata"]["namespace"]
         if "type" in new:
-            accounts = [obj["metadata"].get("annotations", {}).get(ACCOUNT, "") if obj else "-" for obj in (new, old)]
-            queries.append((i, [SECRET_GUARD], ["SECRET", ns, new["type"], *accounts]))
+            queries.append((i, [SECRET_GUARD], ["SECRET", *secret_fields(new), secret_fields(old)[-1] if old else "-"]))
             continue
         if "target" not in new:
             queries.append((i, POD_GUARDS, admit_query(new, old)))
         if old:
-            before, after = ([obj["metadata"].get("labels", {}).get(name, "-") for name in ("ring", "epoch")]
-                             for obj in (old, new))
-            queries.append((i, [RELABEL_GUARD], ["RELABEL", ns, *before, "BIND" if "target" in new else "UPDATE", *after]))
+            way = "BIND" if "target" in new else "UPDATE"
+            queries.append((i, [RELABEL_GUARD], [
+                "RELABEL", new["metadata"]["namespace"], *label_fields(old), way, *label_fields(new)]))
     found = [set() for _ in writes]
     for (i, policies, _), answer in zip(queries, lean([query for _, _, query in queries]), strict=True):
         verdicts = [{"true": True, "false": False}[word] for word in answer.split()]
@@ -265,12 +283,16 @@ def refused_by(answer):
     return found[1]
 
 
+def random_numbers():
+    seed = int(os.environ.get("SEED") or random.SystemRandom().randrange(10**9))
+    print(f"SEED={seed}")
+    return random.Random(seed)
+
+
 def test_random_writes_match_model(api):
     """Every object has a twin. Before the guard is there, the twin gets the same write, which shows what Kubernetes itself
     makes of it. That is what the model judges, and what the guard has to judge in the same way afterwards."""
-    seed = int(os.environ.get("SEED") or random.SystemRandom().randrange(10**9))
-    print(f"SEED={seed}")
-    rng = random.Random(seed)
+    rng = random_numbers()
     for namespace in manifest_docs("Namespace"):
         accepted(api("POST", "/api/v1/namespaces", namespace))
         # In a cluster, a controller creates this account.
@@ -305,6 +327,14 @@ def test_random_writes_match_model(api):
     for doc in yaml.safe_load_all((MANIFESTS / "admission-ring-guard.yaml").read_text(encoding="ascii")):
         kind = {"ValidatingAdmissionPolicy": "policies", "ValidatingAdmissionPolicyBinding": "policybindings"}[doc["kind"]]
         accepted(api("POST", f"/apis/admissionregistration.k8s.io/v1/validatingadmission{kind}", doc))
+    # In formal/RingCutover/Guard.lean, the theorems about the guard are about what Lean reads from such an object.
+    objects = [obj for _, _, old, _, seen in cases for obj in (old, seen) if obj]
+    for kind, fields, chosen in (("secret", secret_fields, [obj for obj in objects if "type" in obj]),
+                                 ("labels", label_fields, [obj for obj in objects if "type" not in obj]),
+                                 ("pod", pod_fields, [obj for obj in objects if "spec" in obj])):
+        for obj, read in zip(chosen, read_by_lean(kind, chosen), strict=True):
+            assert read == fields(obj), obj
+
     for policy in GUARDS:
         operation, resource, _, obj, _ = cases[expected.index({policy})]
         wait_until(lambda: refused_by(send(api, operation, resource, obj, "?dryRun=All")) == policy)
@@ -314,7 +344,67 @@ def test_random_writes_match_model(api):
         assert refused_by(send(api, operation, resource, obj)) in (policies or {None}), (case, policies)
 
     # Whatever got through, by whichever way: the model finds nothing wrong with it that was not there before.
-    results = [(old, now) for _, _, old, obj, _ in cases for status, now in [get(obj)] if status == 200]
+    results = [(old, now) for _, _, old, obj, _ in cases for status, now, _ in [get(obj)] if status == 200]
     known = iter(objections([(old, old) for old, _ in results if old]))
     for (old, now), found in zip(results, objections(results), strict=True):
         assert found <= (next(known) if old else set()), (old, now, found)
+
+
+def warnings_of(answer):
+    """What each policy that only warns says about an accepted write."""
+    accepted(answer)
+    return [re.fullmatch("299 - \"Validation failed for ValidatingAdmissionPolicy '.+' with binding '.+': (.+)\"", text)[1]
+            for text in answer[2]]
+
+
+def test_random_expressions_match_definitions(api):
+    """Each expression is true, false or an error, by the API server and by Lean.
+
+    A policy only tells which of its expressions are false. So each one stands there twice, the second time with a `!`: neither
+    of the two is false if there is an error. One more is always false, which shows that the policy is there.
+    """
+    rng, group = random_numbers(), "/apis/admissionregistration.k8s.io/v1/validatingadmission"
+    accepted(api("POST", "/apis/apiextensions.k8s.io/v1/customresourcedefinitions", THING))
+    expressions, policies = Expressions(rng), {}
+    for name in (f"policy-{i}" for i in range(POLICIES)):
+        policies[name] = [expressions.text() for _ in range(EXPRESSIONS)]
+        validations = [{"expression": "false", "message": "asked"}]
+        for i, text in enumerate(policies[name]):
+            validations += [{"expression": f"({text}) && true", "message": f"F{i}"}, {"expression": f"!({text})", "message": f"T{i}"}]
+        rule = {"apiGroups": ["x.example"], "apiVersions": ["*"], "operations": ["*"], "resources": ["things"]}
+        accepted(api("POST", f"{group}policies", {"metadata": {"name": name}, "spec": {
+            "failurePolicy": "Ignore", "matchConstraints": {"resourceRules": [rule]}, "validations": validations}}))
+        accepted(api("POST", f"{group}policybindings", {"metadata": {"name": name}, "spec": {
+            "policyName": name, "validationActions": ["Warn"],
+            "matchResources": {"objectSelector": {"matchLabels": {"policy": name}}}}}))
+
+    path = "/apis/x.example/v1/things"
+    wait_until(lambda: api("GET", path)[0] == 200)
+    queries, found = [], []
+    for name, texts in policies.items():
+        def thing(**metadata):
+            return {"apiVersion": "x.example/v1", "kind": "Thing", "spec": random_object(rng),
+                    "metadata": {"name": "new", "labels": {"policy": name}} | metadata}
+
+        wait_until(lambda: "asked" in warnings_of(api("POST", f"{path}?dryRun=All", thing())))
+        before, variables, answers = thing(name=name), [], []
+        version = accepted(api("POST", path, before))["metadata"]["resourceVersion"]
+        for i in range(WRITES):
+            if i % 4:
+                after = thing(name=name, resourceVersion=version)
+                answer = api("PUT", f"{path}/{name}?dryRun=All", after)
+            else:
+                after = thing()
+                answer = api("POST", f"{path}?dryRun=All", after)
+            asked_first, *said = warnings_of(answer)
+            assert asked_first == "asked"
+            values = {int(message[1:]): message[0] for message in said}
+            assert len(values) == len(said), said
+            answers.append([values.get(j, "E") for j in range(len(texts))])
+            variables.append({"object": after, "oldObject": before if i % 4 else None,
+                              "request": {"operation": "UPDATE" if i % 4 else "CREATE"}})
+        queries.append(["RUN", line([texts, variables])])
+        found.append((texts, variables, answers))
+    for (texts, variables, answers), by_lean in zip(found, lean(queries), strict=True):
+        for text, word, values in zip(texts, by_lean.split(" "), zip(*answers, strict=True), strict=True):
+            assert word == "".join(values), (text, variables)
