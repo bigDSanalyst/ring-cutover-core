@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.6.0)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.7.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -104,7 +104,7 @@ After `26` or `148 + N`, nobody has confirmed which epoch R0 and R2 are on. The 
 
 ## Formal Model (`formal/`)
 
-A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-flip.sh`, using only Lean's `Init` library. Main results:
+A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-flip.sh`, using only Lean's `Init` library. For the guard, the proofs reach down to the text of its CEL expressions. Main results:
 
 | Theorem | Statement |
 |---|---|
@@ -114,6 +114,7 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | `blocked_caps_unreachable` | no admitted pod gets `ALL`, `SYS_ADMIN`, `NET_ADMIN` or `SYS_PTRACE`, however the name is spelled |
 | `only_net_bind_outside_r0` | outside R0, no container of an admitted pod gets any capability but `NET_BIND_SERVICE`, whatever the runtime grants by default |
 | `pulled_image_has_named_digest` | whatever a registry serves: an image that a node pulls for an admitted pod, also after any updates of the pod, has the digest in the pod's spec |
+| `label_integrity_guard`, `secret_guard`, `capability_guard`, `image_guard`, `relabel_guard_update`, `relabel_guard_bind` | each policy of the guard, with its CEL expressions as they stand in the manifest, lets a write through exactly if the model admits it, whatever names, images and labels there are, however many, and whichever optional fields are missing |
 | `edge_iff` | the eight permitted ring-to-ring edges; every other pair is blocked |
 | `r4_r1_airgap` | R4 never reaches R1 directly, whatever epochs are live, so also mid-flip and after a failed rollback |
 | `r2_cuts_r1` | every multi-hop path into R1 goes through R2 |
@@ -126,11 +127,13 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 
 `formal/verify_lean.sh` scans the source, audits the axioms of everything in the compiled environment, and has the six kernels that come with Lean re-check the theorems (`lake check --paranoid`): Lean's own, a hardened build of it, `lean4lean`, `nanoda`, `con-leche` and its port `con-ron`. It needs `bubblewrap`. Its exit code separates a rejected proof (`1`) from a check that could not run (`2`) or whose kernel was killed (`3`).
 
-`tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation` and `check_decision.py` (see below), and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart.
+For the guard, these proofs rest on two sets of definitions that no proof can check: what the parts of CEL and RE2 mean that its expressions use (`formal/RingCutover/Cel.lean`), and what the model gets to know about an object (`Rules.lean`). About an object that `Rules.lean` cannot read, they say nothing. The tests below compare both with real API servers.
 
-In these tests, `cel-python` stands in for the API server. `tests/test_apiserver.py` asks real ones, Kubernetes 1.34.11 and 1.38.0: every run sends each of them 4400 random writes to pods and `Secrets`, in every way that they offer, and the guard has to let through exactly those that the model admits.
+`tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation` and `check_decision.py` (see below), and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart. It also compares the texts of the CEL expressions in Lean with those in the manifest.
 
-`tests/test_cel_proofs.py` proves instead of trying. For each CEL expression of the guard, it states in one line what the expression means, and Google's CEL verifier shows with the solver Z3 that the two agree, whatever labels, images, ports and capabilities an object has. "Honest Limits" says what these proofs leave open.
+In these tests, `cel-python` stands in for the API server. `tests/test_apiserver.py` asks real ones, Kubernetes 1.34.11 and 1.38.0: every run sends each of them 4400 random writes to pods and `Secrets`, in every way that they offer, and the guard has to let through exactly those that the model admits. `Rules.lean` has to read every object from them as the tests do. Each of them also evaluates 1200 random CEL expressions, each for 20 random objects, and `Cel.lean` has to get the same results.
+
+`tests/test_cel_proofs.py` proves the meaning of the expressions a second time, independently of Lean and of our definitions. For each CEL expression of the guard, it states in one line what the expression means, and Google's CEL verifier shows with the solver Z3 that the two agree, whatever labels, images, ports and capabilities an object has. "Honest Limits" says what these proofs leave open.
 
 ```bash
 export PATH="$(bash formal/install_lean.sh)/bin:$(bash tests/install_apiservers.sh):$(bash tests/install_cel_verifier.sh):$PATH"
@@ -165,9 +168,13 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
 - **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in "If R0 and R2 May Differ" find and repair, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
 
+## Upgrade from v12.6.0
+
+There is nothing to do. The scripts and manifests are the same, and records signed for v12.6.0 stay valid. New are the proofs about the text of the guard's expressions and the tests for them.
+
 ## Upgrade from v12.5.0 or v12.5.1
 
-Sign new records, with the `scripts_sha384` of this version: the gate refuses those that were signed for another one. The manifests are the same, so nothing in the cluster changes.
+Sign new records, with the `scripts_sha384` of this version: the gate refuses those that were signed for v12.5. The manifests are the same, so nothing in the cluster changes.
 
 v12.6.0 corrects exit codes. If a message could not be written, the gate ended with `120` instead of `1` or `2`, and with `140` or `161` for a flip that had stopped before it changed anything. If it could not delete its own copy of the manifests after a flip, it ended with `1`, as if there had been none. And if the reader of the messages had gone, a flip was rolled back, because `kubectl patch` then reports a failure for a change that it has made.
 
@@ -262,8 +269,9 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 - Cilium does not go by the labels of the pod itself, but by a copy of them in its `CiliumIdentity`. Whoever may change that copy can move a pod to the live epoch without touching the pod, and neither the guard nor the drift check notices. Every Cilium agent has this right, so control of any node is enough.
 - The rules between the rings need Cilium 1.20 for now. Cilium calls the mutual authentication that they demand beta and incomplete, has deprecated it in 1.20 ([documentation](https://github.com/cilium/cilium/blob/v1.20.6/Documentation/network/servicemesh/mutual-authentication/mutual-authentication.rst)) and removes it in 1.21 ([cilium#50299](https://github.com/cilium/cilium/pull/50299)). The preview 1.21.0-pre.5 refuses to create or change such rules. Those already in the cluster still decide who may talk to whom, but nobody has to prove their identity any more. The flip refuses to run there. How long 1.20 will do and what can follow is in [`docs/cilium-1.21.md`](docs/cilium-1.21.md).
 - Only the approvals are signed with a post-quantum algorithm. An ordinary API server has classical certificates, and whether connections to it use a post-quantum key exchange depends on the versions on both sides. Mutual authentication does not encrypt the traffic between the rings; the bundle neither turns encryption on nor checks it.
-- The Lean proofs are about the model. The tests show that model and code agree on the inputs tried, not on all inputs. They run the compiled model and so trust Lean's compiler, too; the six kernels check only the proofs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
-- The proofs about the CEL expressions trust Google's verifier and Z3. They compare each expression with one line of CEL, not with the Lean model. They cover lists of up to two entries, but not what the regular expressions match, nor the errors that the API server reports for missing fields and that can only make it refuse more. For these, the tests show only that it agrees with the model on the inputs tried.
+- The Lean proofs are about the model. For the guard, they also cover the text of its expressions, but then rest on our own definitions of what CEL means and of what Kubernetes objects look like. The tests show that model, definitions and code agree on the inputs tried, not on all inputs. They run the compiled model and so trust Lean's compiler, too; the six kernels check only the proofs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
+- The proofs in `tests/test_cel_proofs.py` trust Google's verifier and Z3 instead. They compare each expression with one line of CEL, not with the Lean model. They cover lists of up to two entries, but not what the regular expressions match, nor the errors that the API server reports for missing fields. For these, there are only the Lean proofs and the tests.
+- The API server gives up on an expression that takes too much work, and refuses the write. It does that for a capability name of a million letters, for example. The proofs do not count the work.
 - The proof of a decision covers the step from the facts to the decision, not the facts. `check_decision.py` reads YAML and JSON with the same libraries as the gate, so a fault in one of them can mislead both.
 - R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
 - R1-R4 are on `restricted`. It still allows the capability `NET_BIND_SERVICE` and, from Kubernetes 1.35 on, containers that run as root if their pod has a user namespace of its own (`hostUsers: false`).
@@ -280,7 +288,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 ```bash
 # Is this the SHA384SUMS that was published with the release? (Use gh 2.93.0 or later: older versions leak your GitHub
 # token, CVE-2026-48501.)
-gh release verify-asset v12.6.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+gh release verify-asset v12.7.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 # Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```
