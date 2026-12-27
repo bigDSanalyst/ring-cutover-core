@@ -35,6 +35,8 @@ An entry has four parts: ring, storage class, driver, and the account of the dri
 |---|---|
 | any driver that makes each volume itself, if the class names a share or pool and credentials that only this ring has | can be listed |
 | `nfs.csi.k8s.io`, `smb.csi.k8s.io` | can be listed in that way, but never in a pod, which would name the server |
+| `iscsi.csi.k8s.io` | out: it makes no volumes itself (from its source code), so all of them would be made by hand |
+| `hostpath.csi.k8s.io` | a [demo driver for tests](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.19.0/README.md). It gave no other files of the node (tried with the handle `../etc`), so it is not the gap that its name suggests. The trials here list it, a real cluster should not. |
 | `csi.spiffe.io` | exists only in pods and takes nothing from them. If a ring needs it, the rule for pods can name it (tried). |
 | `secrets-store.csi.k8s.io` | out for now: the pod names a `SecretProviderClass` of its namespace, and that can name a server (`vaultAddress`, for example) |
 | `rancher.io/local-path`, the default of `kind` and [K3s](https://docs.k3s.io/add-ons/storage) | out, even if its class were listed: it makes `hostPath` volumes |
@@ -112,7 +114,7 @@ New in the model are claims, volumes (which have no namespace), the types of a p
 ## What it does not stop
 
 - **Whoever can act as the listed account**, for example by creating pods in its namespace. That namespace has to be as well protected as the rings. The driver's other accounts count as well: the node takes from the status of a `VolumeAttachment` how to reach a volume.
-- **What a driver does.** The rules see which driver, class and account it was, not where the data ends up.
+- **What a driver does.** The rules see which driver, class and account it was. They do not see where the data ends up, or whether the driver wipes the space of a deleted volume before another ring gets it.
 - **Whoever may delete volumes**, also those of a ring.
 - **Volumes outside the rings.** Whoever may create `PersistentVolumes` can make one for another namespace that points at the storage of a ring. Only the storage system can refuse that, with credentials for each ring.
 - **Whoever may change the rules or the storage classes**, as with the guard today. The [lock](static-admission.md) could cover both.
