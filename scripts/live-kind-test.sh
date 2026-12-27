@@ -11,6 +11,7 @@
 #   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion + refusal while Cilium does not enforce
 #      the rules of a ring pod, also after a restart of the agents during policy changes, or while a ring has an old volume
 #   5. Storage for one ring from a real CSI driver, once its storage class is listed, and a flip with it
+#   6. Names for the ring pods from a SPIRE of their own, services that check them, and a flip with them
 set -euo pipefail
 
 wait_tcp_allow() {
@@ -30,7 +31,7 @@ CLUSTER="${CLUSTER:-ring-confinement-test}"
 BUSYBOX=busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
 trap 'kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
 
-echo "[1/8] Creating kind cluster ($CLUSTER) without default CNI..."
+echo "[1/9] Creating kind cluster ($CLUSTER) without default CNI..."
 kind create cluster --name "$CLUSTER" ${NODE_IMAGE:+--image "$NODE_IMAGE"} --config - <<'EOF'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -42,7 +43,7 @@ nodes:
 EOF
 kubectl version
 
-echo "[2/8] Installing Cilium with SPIRE mutual authentication..."
+echo "[2/9] Installing Cilium with SPIRE mutual authentication..."
 if ! cilium install --version 1.20.6 \
   --set authentication.enabled=true \
   --set authentication.mutual.spire.enabled=true \
@@ -57,11 +58,11 @@ if ! cilium install --version 1.20.6 \
   exit 1
 fi
 
-echo "[3/8] Creating ring namespaces & running validate-cnp.sh with live server dry-run..."
+echo "[3/9] Creating ring namespaces & running validate-cnp.sh with live server dry-run..."
 kubectl apply -f manifests/namespaces.yaml
 bash scripts/validate-cnp.sh --require-cluster manifests
 
-echo "[4/8] Applying namespaces, ValidatingAdmissionPolicies, and ring policies..."
+echo "[4/9] Applying namespaces, ValidatingAdmissionPolicies, and ring policies..."
 kubectl apply -f manifests/namespaces.yaml
 # A token Secret, a pod and a volume from before the guard: step 5 checks what can still be done with them. The volume is a
 # folder of a node.
@@ -103,7 +104,7 @@ kubectl apply -f manifests/admission-ring-guard.yaml
 kubectl apply -f manifests/r0-identity.yaml -f manifests/r1-store-ot.yaml \
               -f manifests/r2-inventory.yaml -f manifests/r3-pii.yaml -f manifests/r4-edge.yaml
 
-echo "[5/8] Verifying the Pod Security levels and the ValidatingAdmissionPolicy guard..."
+echo "[5/9] Verifying the Pod Security levels and the ValidatingAdmissionPolicy guard..."
 # Server-side dry run of a pod that passes every check, after the caller's changes to it: <ring> [yq expression]
 pod() {
   local ring="$1" epoch="" safe="securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }"
@@ -447,7 +448,7 @@ done
 echo "  OK: ValidatingAdmissionPolicy denied claims and PersistentVolumes for all 5 rings while no storage class is listed."
 echo "  OK: the guard found the ring namespaces by name, without their label ring."
 
-echo "[6/8] Deploying canary pods & verifying pre-flip datapath + L7 DNS lock..."
+echo "[6/9] Deploying canary pods & verifying pre-flip datapath + L7 DNS lock..."
 kubectl apply -f - <<EOF
 apiVersion: v1
 kind: Pod
@@ -616,19 +617,20 @@ echo "  OK: ValidatingAdmissionPolicy denied containers outside ring0-identity t
 with_volume() { echo ".spec.volumes += [{\"name\": \"more\", $1}]"; }
 wait_refused ring-pod-volume-guard pod r4-edge "$(with_volume '"csi": {"driver": "hostpath.csi.k8s.io"}')"
 for ring in $RINGS; do
-  for volume in '"csi": {"driver": "hostpath.csi.k8s.io"}' '"nfs": {"server": "192.0.2.1", "path": "/"}' \
+  for volume in '"csi": {"driver": "hostpath.csi.k8s.io"}' '"csi": {"driver": "csi.spiffe.io"}' \
+      '"csi": {"driver": "hostpath.csi.k8s.io", "readOnly": true}' '"nfs": {"server": "192.0.2.1", "path": "/"}' \
       '"iscsi": {"targetPortal": "192.0.2.1", "iqn": "iqn.2001-04.com.example:any", "lun": 0}'; do
     expect_refused ring-pod-volume-guard pod "$ring" "$(with_volume "$volume")"
   done
   for volume in '"persistentVolumeClaim": {"claimName": "any"}' '"configMap": {"name": "any"}' '"secret": {"secretName": "any"}' \
-      '"downwardAPI": {}' \
+      '"downwardAPI": {}' '"csi": {"driver": "csi.spiffe.io", "readOnly": true}' \
       '"ephemeral": {"volumeClaimTemplate": {"spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Mi"}}}}}'; do
     expect_admitted pod "$ring" "$(with_volume "$volume")"
   done
 done
 echo "  OK: ValidatingAdmissionPolicy denied pods that name their storage themselves in all 5 rings."
 
-echo "[7/8] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
+echo "[7/9] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
 GATE_TMP=$(mktemp -d)
 trap 'rm -rf "$GATE_TMP"; kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
 
@@ -674,11 +676,11 @@ mkdir "$GATE_TMP/lossy"
 cat > "$GATE_TMP/lossy/kubectl" <<EOF
 #!/bin/bash
 "$(command -v kubectl)" "\$@" || exit
-if [[ "\$*" == *"/r0-allow-r4-edge.fwd.json" ]]; then exit 1; fi
+if [[ "\$*" == *"/\$LOST.fwd.json" ]]; then exit 1; fi
 EOF
 chmod +x "$GATE_TMP/lossy/kubectl"
 RC=0
-PATH="$GATE_TMP/lossy:$PATH" bash scripts/epoch-flip.sh t manifests || RC=$?
+LOST=r0-allow-r4-edge PATH="$GATE_TMP/lossy:$PATH" bash scripts/epoch-flip.sh t manifests || RC=$?
 [ "$RC" -eq 4 ] || { echo "FAIL: flip with a lost reply exited $RC, expected 4 (rolled back)!" >&2; exit 1; }
 for policy in "ring0-identity r0-allow-r4-edge" "ring2-inventory r2-allow-r4-edge"; do
   read -r ns name <<<"$policy"
@@ -771,10 +773,12 @@ done
 echo "  OK: the pod that the flip cut off cannot be moved to the live epoch."
 
 # As if someone had killed a flip to t-plus-1 between its two patches. The commands in the README show that and repair it.
-readme_commands() { awk -v n="$1" '/^## / { on = /If R0 and R2 May Differ/ } on && /```/ { k++; next } on && k == 2 * n - 1' README.md; }
+readme() { # <heading> <number of the code block under it>
+  awk -v title="## $1" -v n="$2" '/^## / { on = $0 == title } on && /```/ { k++; next } on && k == 2 * n - 1' README.md
+}
 wait_admitted() { # <the epochs that all agents together admit>
   for _ in $(seq 1 30); do
-    if [ "$(bash -c "$(readme_commands 1)" | grep -o '"t[^"]*"' | xargs)" = "$1" ]; then return; fi
+    if [ "$(bash -c "$(readme "If R0 and R2 May Differ" 1)" | grep -o '"t[^"]*"' | xargs)" = "$1" ]; then return; fi
     sleep 1
   done
   echo "FAIL: the agents do not admit just '$1' within 30s!" >&2; exit 1
@@ -783,7 +787,7 @@ kubectl -n ring2-inventory patch ciliumnetworkpolicies.cilium.io r2-allow-r4-edg
   -p '[{"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": "t-plus-1"}]'
 wait_admitted "t t-plus-1"
 expect_refused "r0-allow-r4-edge drifted" bash scripts/epoch-flip.sh check
-bash -c "$(readme_commands 2)"
+bash -c "$(readme "If R0 and R2 May Differ" 2)"
 wait_admitted t
 bash scripts/epoch-flip.sh check | grep "on epoch=t,"
 echo "  OK: the commands in the README find split epochs and repair them."
@@ -823,7 +827,7 @@ echo "  OK: the ring pods kept their rules when the agents restarted during poli
 echo "  OK: epoch-flip.sh reported a policy that appeared during the flip."
 kubectl -n ring1-store-ot delete ciliumnetworkpolicies.cilium.io late
 
-echo "[8/8] Listing a storage class for ring1-store-ot, using its storage and flipping to t with it..."
+echo "[8/9] Listing a storage class for ring1-store-ot, using its storage and flipping to t with it..."
 kubectl apply -f tests/csi-hostpath.yaml
 kubectl -n storage rollout status statefulset/csi-hostpath --timeout=180s
 # In the way that the README describes: the class goes into the file of the ring and the entry into the guard. The validator
@@ -909,4 +913,136 @@ kubectl apply -f "$SITE/r1-store-ot.yaml"
 bash scripts/epoch-flip.sh t "$SITE"
 wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443
 echo "  OK: epoch-flip.sh refused to run with another class of the same name, and flipped with the storage in place."
-echo "PASS: live cluster CRD dry-run, admission guard, datapath/DNS canary, epoch-flip barrier, and storage verified."
+
+echo "[9/9] Giving the ring pods names from a SPIRE of their own and flipping to t-plus-1 with them..."
+# With the commands and the proxy of the README, in a copy of this repository that has the manifests of step 8.
+mkdir "$GATE_TMP/copy"
+ln -s "$PWD/README.md" "$PWD/scripts" "$PWD/spiffe" "$GATE_TMP/copy"
+ln -s "$SITE" "$GATE_TMP/copy/manifests"
+(
+  cd "$GATE_TMP/copy"
+  timeout 300 bash -ec "$(readme "Give the Rings Names" 1)"
+  bash -ec "$(readme "Give the Rings Names" 2)" | grep "on epoch=t,"
+)
+bash scripts/validate-cnp.sh --require-cluster "$SITE"
+AGENT=$(yq 'select(.kind == "DaemonSet") | .spec.template.spec.containers[0].image' spiffe/spire.yaml)
+PROXY=$(readme "Give the Rings Names" 4 | yq -o json -I 0 '.containers[0]')
+# A pod with a proxy from the README, a program next to it, and SPIRE's own program, which asks for the names of the pod:
+# <ring> <name> <number of the code block in the README> <what the program does> [yq expression]
+with_names() {
+  yq "${5:-.}" <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata: { name: $2, namespace: ring${1#r}, labels: { ring: $1, app: $2 } }
+spec:
+  automountServiceAccountToken: false
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
+$(readme "Give the Rings Names" "$3" | sed 's/^ //')
+    - name: program
+      image: $BUSYBOX
+      command: [sh, -c, "$4"]
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+    - name: ask
+      image: $AGENT
+      command: [/opt/spire/bin/spire-agent, api, watch, -socketPath, /spiffe/agent.sock]
+      volumeMounts: [{ name: names, mountPath: /spiffe, readOnly: true }]
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+EOF
+}
+wait_name() { # <namespace> <pod> <what it has to get>
+  local got=""
+  for _ in $(seq 1 60); do
+    got=$(kubectl -n "$1" exec "$2" -c ask -- /opt/spire/bin/spire-agent api fetch x509 -socketPath /spiffe/agent.sock 2>&1 |
+      grep -oE "spiffe://.*|no identity issued" || true)
+    if [ "$got" = "$3" ]; then return; fi
+    sleep 1
+  done
+  echo "FAIL: $1/$2 got '$got' instead of '$3'!" >&2; exit 1
+}
+# The service in R2 is on another node than the pods in R4. In its own pod, there is also a proxy that asks it with the name of
+# R2. The pods in R4 have one that expects the name of R0 from it, and one that does not say its own.
+SLEEP="sleep 3600"
+with_names r2-inventory inventory 3 "while true; do echo ok | nc -l -s 127.0.0.1 -p 8080; done" \
+  ".spec.nodeName = \"$CLUSTER-control-plane\" | .spec.containers += ($PROXY | .name = \"from-r2\" |
+    .args[] |= sub(\"inventory.ring2-inventory.svc.cluster.local\", \"127.0.0.1\") | .args[] |= sub(\"8080\", \"8081\"))"
+kubectl -n ring2-inventory create service clusterip inventory --tcp=8443
+for epoch in t t-plus-1; do
+  with_names r4-edge "edge-$epoch" 4 "$SLEEP" ".metadata.labels.epoch = \"$epoch\" | .spec.containers += [
+    ($PROXY | .name = \"to-r0\" | .args[] |= sub(\"ring2-inventory$\", \"ring0-identity\") | .args[] |= sub(\"8080\", \"8081\")),
+    ($PROXY | .name = \"nameless\" | .args += [\"--disable-authentication\"] | .args[] |= sub(\"8080\", \"8082\"))]"
+done
+for ring in r0-identity r1-store-ot r3-pii; do with_names "$ring" named 4 "$SLEEP"; done
+for ring in r0-identity r1-store-ot r3-pii; do
+  kubectl -n "ring${ring#r}" wait --for=condition=Ready pod/named --timeout=120s
+  wait_name "ring${ring#r}" named "spiffe://rings.example/ring${ring#r}"
+done
+kubectl -n ring2-inventory wait --for=condition=Ready pod/inventory --timeout=120s
+kubectl -n ring4-edge wait --for=condition=Ready pod/edge-t pod/edge-t-plus-1 --timeout=120s
+wait_name ring2-inventory inventory spiffe://rings.example/ring2-inventory
+wait_name ring4-edge edge-t spiffe://rings.example/ring4-edge/t
+wait_name ring4-edge edge-t-plus-1 "no identity issued"
+# The server has an entry for each pod of the rings that may have a name, bound to the agent on the node of the pod, and no more.
+kubectl -n ring-spire exec spire-server-0 -c spire-server -- /opt/spire/bin/spire-server entry show -output json > /tmp/entries.json
+kubectl get pods -A -o json > /tmp/pods.json
+kubectl get nodes -o json > /tmp/nodes.json
+python3 - <<'PY'
+import json
+entries, pods, nodes = (json.load(open(f"/tmp/{name}.json")) for name in ("entries", "pods", "nodes"))
+node = {n["metadata"]["name"]: n["metadata"]["uid"] for n in nodes["items"]}
+have = sorted((e["spiffe_id"]["path"], e["parent_id"]["path"], [s["value"] for s in e["selectors"]]) for e in entries["entries"])
+want = sorted(("/" + m["namespace"] + ("/t" if m["namespace"] == "ring4-edge" else ""),
+               "/spire/agent/k8s_psat/rings/" + node[p["spec"]["nodeName"]], ["pod-uid:" + m["uid"]])
+              for p in pods["items"] for m in [p["metadata"]] if m["namespace"][:4] == "ring" and m["namespace"] != "ring-spire"
+              and m["labels"].get("epoch", "t") == "t")
+assert have == want and len({parent for _, parent, _ in have}) == 2, f"\nFAIL: the server has {have}\nexpected {want}"
+PY
+echo "  OK: each ring pod got the name of its ring, on its own node only, and in R4 only the live epoch got one."
+
+# What the service in R2 answers through a proxy: <namespace> <pod> <port of the proxy>
+answer() { kubectl -n "$1" exec "$2" -c program -- sh -c "nc -w 5 127.0.0.1 $3 </dev/null" 2>/dev/null || true; }
+wait_answer() { # <pod in R4>
+  for _ in $(seq 1 30); do
+    if [ "$(answer ring4-edge "$1" 8080)" = ok ]; then return; fi
+    sleep 2
+  done
+  echo "FAIL: ring4-edge/$1 got no answer from the service in R2:" >&2
+  kubectl -n ring4-edge logs "$1" -c names --tail=20 >&2
+  kubectl -n ring2-inventory logs inventory -c names --tail=20 >&2; exit 1
+}
+no_answer() { # <namespace> <pod> <port of the proxy> [namespace/pod of the proxy that refused, its container, and what its log says]
+  [ -z "$(answer "$1" "$2" "$3")" ] || { echo "FAIL: the service in R2 answered $1/$2 on port $3!" >&2; exit 1; }
+  [ -z "${4:-}" ] || kubectl -n "${4%/*}" logs "${4#*/}" -c "$5" > /tmp/proxy.out
+  [ -z "${4:-}" ] || grep -qE "$6" /tmp/proxy.out || {
+    echo "FAIL: $4 refused, but not because of the name:" >&2; tail -20 /tmp/proxy.out >&2; exit 1; }
+}
+wait_answer edge-t
+no_answer ring4-edge edge-t 8081 ring4-edge/edge-t to-r0 "error on dial: unauthorized"
+no_answer ring4-edge edge-t 8082 ring2-inventory/inventory names "handshake .*: tls: client didn't provide a certificate"
+no_answer ring2-inventory inventory 8081 ring2-inventory/inventory names "handshake from 127\.0\.0\.1:.*: unauthorized"
+no_answer ring4-edge edge-t-plus-1 8080
+echo "  OK: R4 and R2 proved their names to each other. A wrong name on either side and no name were refused."
+
+# A rule that nobody has signed gives a pod of R4 the name of R3. Then the flip must not start.
+yq 'select(.metadata.name == "ring4-edge") | .metadata.name = "more" | .spec.spiffeIDTemplate = "spiffe://rings.example/ring3-pii"' \
+  spiffe/ring-names.yaml | kubectl apply -f -
+expect_refused "who gets a name from SPIRE is not as signed: ['more']" bash scripts/epoch-flip.sh t-plus-1 "$SITE"
+kubectl delete clusterspiffeids.spire.spiffe.io more
+wait_name ring4-edge edge-t-plus-1 "no identity issued"
+RC=0
+LOST=ring4-edge PATH="$GATE_TMP/lossy:$PATH" bash scripts/epoch-flip.sh t-plus-1 "$SITE" || RC=$?
+[ "$RC" -eq 4 ] || { echo "FAIL: flip with a lost reply for the names exited $RC, expected 4 (rolled back)!" >&2; exit 1; }
+bash scripts/epoch-flip.sh check "$SITE" | grep "on epoch=t,"
+echo "  OK: epoch-flip.sh refused to run with a rule for names that nobody signed, and rolled back when the reply was lost."
+
+bash scripts/epoch-flip.sh t-plus-1 "$SITE"
+wait_name ring4-edge edge-t-plus-1 spiffe://rings.example/ring4-edge/t-plus-1
+wait_name ring4-edge edge-t "no identity issued"
+wait_answer edge-t-plus-1
+no_answer ring4-edge edge-t 8080
+# As if a flip had put back the policies, but not the names. The README has the command for that, too.
+bash -c "$(readme "If R0 and R2 May Differ" 2)"
+expect_refused "who gets a name from SPIRE is not as signed: ['ring4-edge']" bash scripts/epoch-flip.sh check "$SITE"
+bash -c "$(readme "If R0 and R2 May Differ" 3)"
+bash scripts/epoch-flip.sh check "$SITE" | grep "on epoch=t,"
+echo "  OK: a flip moves the names in R4 with the policies, and the commands in the README repair names that differ from them."
+echo "PASS: live cluster CRD dry-run, admission guard, datapath/DNS canary, epoch-flip barrier, storage, and names verified."

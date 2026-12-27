@@ -69,7 +69,7 @@ variable {volume : Volume}
 
 theorem no_host_path (hv : readVolume v = some volume) :
     Says (("v", v) :: vars) (cel "!has(v.hostPath)") (!volume.hostPath) := by
-  steps hv with hv _ _ _ _
+  steps hv with hv _ _ _ _ _
   exact says_not (says_has (.here hv))
 
 theorem harmless_source {kind : String} (hs : readSource v = some kind) : Says (("s", v) :: vars)
@@ -93,7 +93,7 @@ theorem harmless_sources (hv : readVolume v = some volume) : Says (("v", v) :: v
     (cel "!has(v.projected) || !has(v.projected.sources) || type(v.projected.sources) != list || \
       v.projected.sources.all(s, has(s.secret) || has(s.configMap) || has(s.downwardAPI) || has(s.clusterTrustBundle))")
     (volume.projected.all harmlessSources.contains) := by
-  steps hv with hv hprojected _ hsources _
+  steps hv with hv hprojected _ hsources _ _
   refine says_unless_has (.here hv) hprojected (by missing) fun h => says_unless_has h hsources (by missing) fun h => ?_
   have .intro sources (.intro hs hl) := h.exists_value
   cases sources
@@ -103,7 +103,7 @@ theorem harmless_sources (hv : readVolume v = some volume) : Says (("v", v) :: v
 
 theorem pinned_volume (hv : readVolume v = some volume) : Says (("v", v) :: vars)
     (cel "!has(v.image) || v.image.reference.matches('@sha256:[0-9a-f]{64}$')") (volume.image.all pinned) := by
-  steps hv with hv _ _ _ himage
+  steps hv with hv _ _ _ himage _
   refine says_unless_has (.here hv) himage (by missing) fun h => ?_
   have .intro _ (.intro hi h) := h.exists_value
   steps h with ho hr

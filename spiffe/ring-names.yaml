@@ -1,0 +1,38 @@
+# The names that the SPIRE of the rings gives out (spire.yaml). A site that uses them copies this file into its manifests, where
+# it is checked and signed with the rest. The README says how, under "Give the Rings Names".
+#
+# R0 to R3: the name is the namespace of the pod, which nobody can change.
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: rings
+spec:
+  className: rings
+  spiffeIDTemplate: 'spiffe://{{ .TrustDomain }}/{{ .PodMeta.Namespace }}'
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: In
+      values:
+      - ring0-identity
+      - ring1-store-ot
+      - ring2-inventory
+      - ring3-pii
+  ttl: 5m
+---
+# R4: the epoch is part of the name, and only pods of the live epoch get one. Like the two policies for R4, the signed file has
+# the epoch that the flip leads to, and the flip changes the live object.
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: ring4-edge
+spec:
+  className: rings
+  spiffeIDTemplate: 'spiffe://{{ .TrustDomain }}/{{ .PodMeta.Namespace }}/{{ index .PodMeta.Labels "epoch" }}'
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: ring4-edge
+  podSelector:
+    matchLabels:
+      epoch: t-plus-1
+  ttl: 5m

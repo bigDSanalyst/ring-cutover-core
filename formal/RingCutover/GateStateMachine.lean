@@ -2,7 +2,7 @@ import RingCutover.PolicyGraph
 
 /-!
 `scripts/cutover_gate.py` (acceptance, sequence consumption, exit codes) and
-`scripts/epoch-flip.sh` (two sequential patches, barrier, rollback with read-back).
+`scripts/epoch-flip.sh` (two sequential patches, barrier, a third patch if there are names, rollback with read-back).
 
 Hashing and ML-DSA-87 are abstracted to Boolean outcomes per artifact or signature. The
 arithmetic, ordering and counting around them is modelled on the actual values. Times are in
@@ -148,6 +148,9 @@ structure Faults where
   patchR2 : Patch
   patchR0 : Patch
   barrier : Bool
+  /-- For the names. It does not matter at a site without them. -/
+  patchNames : Patch
+  undoNames : Patch
   undoR0 : Patch
   undoR2 : Patch
   /-- The live specs can be read back after a rollback. -/
@@ -155,34 +158,40 @@ structure Faults where
   /-- After the barrier, everything still matches the signed manifests. -/
   noPostDrift : Bool
 
-/-- Undo both policies, then report `code` only if both are seen to be back on the old epoch.
-Undoing a policy that never changed is refused by the patch's `test` and leaves it as it is. -/
+/-- Undo the names and both policies, then report `code` only if all are seen to be back on the old epoch.
+Undoing what never changed is refused by the patch's `test` and leaves it as it is. -/
 def rollback (old now : Live) (f : Faults) (code : Nat) : Prod Live Nat :=
   let l : Live := {
     r0 := if f.undoR0.applied then old.r0 else now.r0
-    r2 := if f.undoR2.applied then old.r2 else now.r2 }
+    r2 := if f.undoR2.applied then old.r2 else now.r2
+    names := if f.undoNames.applied then old.names else now.names }
   (l, if f.readBack && decide (l = old) then code else 6)
+
+/-- All of it on this epoch. A flip does not decide whether the site gives the rings names. -/
+def Live.on (l : Live) (e : Epoch) : Live := { r0 := e, r2 := e, names := l.names.map fun _ => e }
 
 /-- Result: live epochs and the script's exit code. -/
 def flip (l : Live) (target : Epoch) (f : Faults) : Prod Live Nat :=
   let one : Live := if f.patchR2.applied then { l with r2 := target } else l
   let two : Live := if f.patchR0.applied then { one with r0 := target } else one
+  let three : Live := if f.patchNames.applied then { two with names := l.names.map fun _ => target } else two
   if !f.preflight then (l, max 1 f.preflightExit)
   else if !f.patchR2.reported then rollback l one f 4
   else if !f.patchR0.reported then rollback l two f 4
   else if !f.barrier then rollback l two f 5
-  else (two, if f.noPostDrift then 0 else 7)
+  else if l.names.isSome && !f.patchNames.reported then rollback l three f 4
+  else (three, if f.noPostDrift then 0 else 7)
 
 theorem rollback_outcome (old now : Live) (f : Faults) (code : Nat) :
     (rollback old now f code).2 = 6 \/ rollback old now f code = (old, code) := by
   grind [rollback]
 
-/-- The script ends in one of three ways: it admits not knowing, nothing changed, or both changed. -/
+/-- The script ends in one of three ways: it admits not knowing, nothing changed, or everything changed. -/
 theorem flip_outcome (l : Live) (target : Epoch) (f : Faults) :
     (flip l target f).2 = 6 \/
     ((flip l target f).1 = l /\ 1 <= (flip l target f).2 /\
       (flip l target f).2 <= max 5 f.preflightExit) \/
-    ((flip l target f).1 = { r0 := target, r2 := target } /\
+    ((flip l target f).1 = l.on target /\
       ((flip l target f).2 = 0 \/ (flip l target f).2 = 7)) := by
   have undone : forall now code, 1 <= code -> code <= 5 ->
       (rollback l now f code).2 = 6 \/
@@ -204,7 +213,14 @@ theorem flip_outcome (l : Live) (target : Epoch) (f : Faults) :
   case lost => exact weaken (undone _ 4 (by omega) (by omega))
   cases f.barrier
   case false => exact weaken (undone _ 5 (by omega) (by omega))
-  cases f.noPostDrift <;> simp [Patch.applied, Patch.reported]
+  cases hl : l.names.isSome
+  case false =>
+    have hl : l.names = none := by simpa using hl
+    cases f.patchNames <;> cases f.noPostDrift <;> simp [Patch.applied, Patch.reported, Live.on, hl]
+  cases hn : f.patchNames
+  case refused => exact weaken (undone _ 4 (by omega) (by omega))
+  case lost => exact weaken (undone _ 4 (by omega) (by omega))
+  cases f.noPostDrift <;> simp [Patch.applied, Patch.reported, Live.on]
 
 /-! ## The gate as a transition system -/
 
@@ -287,8 +303,7 @@ theorem replay_impossible (s s' : State) (a : Attempt) (codes : List Nat)
 theorem exit_code_determines_epochs (s : State) (a : Attempt) (hexec : a.execute = true)
     (h26 : Not ((step s a).2 = 26)) (hpre : a.faults.preflightExit <= 5) :
     (step s a).1.live =
-      if (step s a).2 = 0 \/ (step s a).2 = 27
-      then { r0 := a.record.manifests.r0, r2 := a.record.manifests.r0 } else s.live := by
+      if (step s a).2 = 0 \/ (step s a).2 = 27 then s.live.on a.record.manifests.r0 else s.live := by
   revert h26
   unfold step
   cases accepts a.env s.lastSeq a.record <;> cases a.validatorOk <;> simp [hexec]
@@ -309,15 +324,49 @@ theorem run_coherent {s s' : State} {codes : List Nat} (h : Run s codes s')
       simp [hs]
     have := flip_outcome s.live a.record.manifests.r0 a.faults
     simp only [Live.coherent] at hs |-
-    grind [gateExit]
+    grind [gateExit, Live.on]
+
+theorem Live.on_on (l : Live) (e e' : Epoch) : (l.on e).on e' = l.on e' := by
+  simp only [Live.on]
+  cases l.names <;> rfl
+
+/-- The same with the names: if everything was on one epoch, it is so after any run that never reported 26. And no flip
+gives names to a site without them or takes them away. -/
+theorem run_keeps_names_on_the_live_epoch {s s' : State} {codes : List Nat} (h : Run s codes s')
+    (h26 : Not (List.Mem 26 codes)) (hs : s.live = s.live.on s.live.r0) : s'.live = s.live.on s'.live.r0 := by
+  induction h with
+  | done _ => exact hs
+  | @next s s' codes a _ ih =>
+    have hone : (step s a).1.live = s.live.on (step s a).1.live.r0 := by
+      have hne : Not ((step s a).2 = 26) := fun he => h26 (by rw [he]; exact List.Mem.head _)
+      revert hne
+      unfold step
+      cases accepts a.env s.lastSeq a.record <;> cases a.validatorOk <;> cases a.execute <;> try exact fun _ => hs
+      intro hne
+      cases flip_outcome s.live a.record.manifests.r0 a.faults with
+      | inl h => exact absurd (by simp [h, gateExit]) hne
+      | inr h =>
+        cases h with
+        | inl h => simpa [h.1] using hs
+        | inr h => simp [h.1, Live.on]
+    rw [ih (fun hm => h26 (List.Mem.tail _ hm)) (by rw [hone, Live.on_on]; rfl), hone, Live.on_on]
+    rfl
 
 /-- The exception is real: if the undo of R2 fails, the two policies disagree. The air gap
 theorems quantify over all `Live`, so they still hold there; `r4_single_epoch` does not. -/
 theorem failed_rollback_splits_epochs :
     flip { r0 := .t, r2 := .t } .tPlus1
       { preflight := true, preflightExit := 0, patchR2 := .ok, patchR0 := .refused, barrier := true,
-        undoR0 := .refused, undoR2 := .refused, readBack := true, noPostDrift := true }
+        patchNames := .ok, undoNames := .ok, undoR0 := .refused, undoR2 := .refused, readBack := true, noPostDrift := true }
       = ({ r0 := .t, r2 := .tPlus1 }, 6) := by
+  decide
+
+/-- The names, too, can stay behind: here, their patch was applied, but the reply was lost, and the way back is refused. -/
+theorem failed_rollback_splits_names :
+    flip { r0 := .t, r2 := .t, names := some .t } .tPlus1
+      { preflight := true, preflightExit := 0, patchR2 := .ok, patchR0 := .ok, barrier := true,
+        patchNames := .lost, undoNames := .refused, undoR0 := .ok, undoR2 := .ok, readBack := true, noPostDrift := true }
+      = ({ r0 := .t, r2 := .t, names := some .tPlus1 }, 6) := by
   decide
 
 /-! ## Non-vacuity -/

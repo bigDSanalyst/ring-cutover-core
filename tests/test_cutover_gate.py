@@ -1068,12 +1068,12 @@ def items(table, ns):
     return {"items": [{"apiVersion": "v", "kind": "k", "metadata": {"name": k.split("/")[1]}, "spec": v, "status": {},
                        **st.get("more", {}).get(k, {})} for k, v in st[table].items() if k.split("/")[0] == ns]}
 ns = a[a.index("-n") + 1] if "-n" in a else None
-if st.get("warns") and "ciliumnetworkpolicies.cilium.io" in a:  # comes with the first answer, so before the patch
-    with contextlib.suppress(OSError):
-        os.write(2, b"Warning: cilium.io/v2 CiliumNetworkPolicy is deprecated\n")
+if st.get("warns") and {"ciliumnetworkpolicies.cilium.io", "clusterspiffeids.spire.spiffe.io"} & {*a}:
+    with contextlib.suppress(OSError):  # It comes with the first answer, so before the patch.
+        os.write(2, b"Warning: this version is deprecated\n")
 if "signal" in st and st["signal"][1] in " ".join(a):  # During this call, a terminal sends it to everything that runs there.
     os.killpg(0, getattr(signal, st["signal"][0]))
-if st["rev"] >= st["rev0"] + 2:  # both policies are flipped
+if len(st["patches"]) >= 2 + bool(st["names"]):  # all is flipped
     st.update(st.get("late", {}))
 if a[0] in ("cluster-info", "apply"):
     sys.exit(0)
@@ -1112,10 +1112,11 @@ if "patch" in a:
     else:
         with open(a[a.index("--patch-file") + 1]) as fh:
             ops = json.load(fh)
-    key = ns + "/" + a[a.index("ciliumnetworkpolicies.cilium.io") + 1]
+    kind, name = a[a.index("patch") + 1:][:2]
+    key, table = {"ciliumnetworkpolicies.cilium.io": (f"{ns}/{name}", "cnp"), "clusterspiffeids.spire.spiffe.io": (name, "names")}[kind]
     if [key, ops[-1]["value"]] in st.get("fail_patches", []):
         sys.stderr.write("error: injected patch failure\n"); sys.exit(1)
-    obj = {"spec": st["cnp"][key]}
+    obj = {"spec": st[table][key]}
     for op in ops:
         parts = op["path"].strip("/").split("/")
         cur = obj
@@ -1129,7 +1130,8 @@ if "patch" in a:
             cur[last] = op["value"]
         else:
             sys.exit(64)
-    st["rev"] += 1
+    st["patches"].append(key)
+    st["rev"] += table == "cnp"  # Cilium knows nothing of the names.
     with open(sp, "w") as fh:
         json.dump(st, fh)
     if [key, ops[-1]["value"]] in st.get("lost_replies", []):
@@ -1157,6 +1159,12 @@ if "get" in a:
     if kind == "persistentvolumes":
         out({"items": st["volumes"]})
     name = a[a.index("get") + 2]
+    if [kind, name] == ["--raw", "/apis"]:
+        out({"groups": [{"name": group} for group in st["groups"]]})
+    if kind == "clusterspiffeids.spire.spiffe.io" and "spire.spiffe.io" in st["groups"]:
+        if name != "-o":
+            sys.exit(1) if st.get("fail_read_back") else out({"spec": st["names"][name]})
+        out({"items": [{"metadata": {"name": k}, "spec": v} for k, v in st["names"].items()]})
     if kind == "storageclasses.storage.k8s.io":
         out(st["classes"][name])
     if kind == "ciliumnetworkpolicies.cilium.io" and name != "-o":
@@ -1186,6 +1194,7 @@ with open(os.environ["FAKE_KUBE_STATE"], "r+") as fh:
 """
 
 R4_KEYS = ("ring0-identity/r0-allow-r4-edge", "ring2-inventory/r2-allow-r4-edge")
+NAMES_KEY = "ring4-edge"  # the rule for the names of R4, at a site that uses them
 RULES = {"10.0.0.1": "both", "10.0.0.2": "both", "fd00::4": "both"}  # what the agents enforce for each address
 ORIGIN = "io.cilium.k8s.policy.derived-from"
 
@@ -1196,7 +1205,7 @@ def _volume(ns, storage_class, driver, name="data", **more):
 
 def _fake_cluster(old_epoch="t", man=MANIFESTS):
     """Live state = these manifests with the R4 ingress epoch still at old_epoch, plus modelled API-server defaults."""
-    cnp, netpol, ns_labels, guards, classes = {}, {}, {}, {}, {}
+    cnp, netpol, ns_labels, guards, classes, names = {}, {}, {}, {}, {}, {}
     for p in sorted(man.glob("*.yaml")):
         for doc in yaml.safe_load_all(p.read_text()):
             if not isinstance(doc, dict):
@@ -1210,6 +1219,8 @@ def _fake_cluster(old_epoch="t", man=MANIFESTS):
                 ns_labels[meta["name"]] = {**meta["labels"], "kubernetes.io/metadata.name": meta["name"]}
             elif kind == "StorageClass":
                 classes[meta["name"]] = {"reclaimPolicy": "Delete", "volumeBindingMode": "Immediate", **doc}
+            elif kind == "ClusterSPIFFEID":
+                names[meta["name"]] = doc["spec"]
             else:
                 spec = guards[meta["name"]] = doc["spec"]
                 if kind == "ValidatingAdmissionPolicy":
@@ -1220,12 +1231,14 @@ def _fake_cluster(old_epoch="t", man=MANIFESTS):
                 else:
                     match = spec.get("matchResources", {})
                 match.update({"matchPolicy": "Equivalent", "objectSelector": {}})
-    for k in R4_KEYS:
-        _set_epoch({"cnp": cnp}, k, old_epoch)
+    for k in (*R4_KEYS, *([NAMES_KEY] if names else [])):
+        _set_epoch({"cnp": cnp, "names": names}, k, old_epoch)
     return {
         "cnp": cnp, "cnp0": copy.deepcopy(cnp), "store": ["cnp"], "netpol": netpol, "guards": guards, "ccnp": [],
         "ns_labels": ns_labels, "classes": classes, "volumes": [_volume("default", None, None, hostPath={"path": "/"})],
+        "names": names, "groups": ["apps", *(["spire.spiffe.io"] if names else [])],
         "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10, "auth": "Ok",
+        "patches": [],
         "rules": dict(RULES), "origins": [{ORIGIN: "CiliumNetworkPolicy"}, {ORIGIN: "NetworkPolicy"}],
         "pods": {
             "ring1-store-ot/r1": {"phase": "Running", "podIP": "10.0.0.1"},
@@ -1255,11 +1268,20 @@ def _run_with_cluster(tmp_path, st, cmd, stdout=subprocess.PIPE, stderr=subproce
 def _run_flip(tmp_path, st, epoch="t-plus-1", man=MANIFESTS, **log):
     return _run_with_cluster(tmp_path, st, ["bash", str(REPO/"scripts"/"epoch-flip.sh"), epoch, str(man)], **log)
 
+def _r4_labels(st, key):
+    """Where this policy or the rule for the names of R4 says the epoch."""
+    return (st["names"][key]["podSelector"] if key == NAMES_KEY else st["cnp"][key]["ingress"][0]["fromEndpoints"][0])["matchLabels"]
+
 def _set_epoch(st, key, epoch):
-    st["cnp"][key]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] = epoch
+    _r4_labels(st, key)["epoch"] = epoch
 
 def _live_epochs(st):
-    return [st["cnp"][k]["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] for k in R4_KEYS]
+    """Of R0, of R2 and, at a site that uses them, of the names."""
+    return [_r4_labels(st, k)["epoch"] for k in (*R4_KEYS, *([NAMES_KEY] if st["names"] else []))]
+
+def _patched(st):
+    """What has been patched, in this order: r0, r2 or ring4-edge, which stands for the names."""
+    return " ".join(key.split("/")[-1].removesuffix("-allow-r4-edge") for key in st["patches"])
 
 def test_flip_clean_cluster_flips_both_policies(tmp_path):
     r, after = _run_flip(tmp_path, _fake_cluster())
@@ -1445,7 +1467,7 @@ def test_flip_failure_keeps_the_old_epoch(tmp_path, change, code, message):
         "rules"])
 def test_flip_reports_what_changed_meanwhile(tmp_path, message, change):
     late = _fake_cluster(old_epoch="t-plus-1"); change(late)
-    del late["rev"], late["rev0"]
+    del late["rev"], late["rev0"], late["patches"]
     r, after = _run_flip(tmp_path, {**_fake_cluster(), "late": late})
     assert r.returncode == 7
     assert message in r.stderr
@@ -1456,7 +1478,7 @@ def test_check_accepts_a_cluster_on_either_epoch(tmp_path, epoch):
     r, after = _run_flip(tmp_path, {**_fake_cluster(old_epoch=epoch), "ready_epochs": []}, epoch="check")
     assert r.returncode == 0, r.stderr
     assert f"on epoch={epoch}, and Cilium enforces" in r.stdout
-    assert after["rev"] == after["rev0"]  # nothing was patched
+    assert after["patches"] == []
 
 @pytest.mark.parametrize("code, message, change", [
     (4, "both directions: ['ring2-inventory/r2']", lambda st: st["rules"].update({"10.0.0.2": "none"})),
@@ -1470,11 +1492,13 @@ def test_check_reports_what_is_wrong(tmp_path, code, message, change):
     r, after = _run_flip(tmp_path, st, epoch="check")
     assert r.returncode == code
     assert message in r.stderr
-    assert after["rev"] == after["rev0"]
+    assert after["patches"] == []
+
+README_REPAIR = re.findall(r"```bash\n(.*?)```", (REPO / "README.md").read_text()
+                           .split("## If R0 and R2 May Differ\n")[1].split("\n## ")[0], re.S)
 
 def test_commands_in_readme_find_and_repair_split_epochs(tmp_path):
-    section = (REPO / "README.md").read_text().split("## If R0 and R2 May Differ\n")[1].split("\n## ")[0]
-    ask_agents, repair = re.findall(r"```bash\n(.*?)```", section, re.S)
+    ask_agents, repair, _ = README_REPAIR
     def admitted(st):
         return re.findall('"epoch": "(.*)"', _run_with_cluster(tmp_path, st, ["bash", "-c", ask_agents])[0].stdout)
     # A flip was killed between its two patches.
@@ -1561,7 +1585,7 @@ def test_flip_can_be_stopped_before_its_first_patch(tmp_path, name):
     """By closing the terminal, by Ctrl-C, by Ctrl-\\ or by kill."""
     r, after = _run_flip(tmp_path, {**_fake_cluster(), "signal": [name, PREFLIGHT]})
     assert r.returncode == 1, r.stderr
-    assert after["rev"] == after["rev0"]  # nothing was patched
+    assert after["patches"] == []
 
 @pytest.mark.parametrize("name, call, code, epochs", [
     ("SIGINT", R2_FLIPS, 0, ["t-plus-1", "t-plus-1"]),
@@ -1859,7 +1883,8 @@ def test_mutant_vap_overlooks_a_write_blocked(tmp_path, guard, i, key, value):
     ("'ALL' in", "true ||"), ("n == 'NET_BIND_SERVICE'", "n != 'SYS_ADMIN'"),
     ("[0-9a-f]{64}$", ""), ("o.image == c.image", "true"), ("!has(v.image)", "true"),
     ("['ring', 'epoch']", "['ring']"),
-    ("has(v.secret))", "has(v.secret) || has(v.nfs))"), ("v, has(v.configMap)", "v, !has(v.hostPath) || has(v.configMap)"),
+    ("has(v.secret) ||", "has(v.secret) || has(v.nfs) ||"), ("v, has(v.configMap)", "v, !has(v.hostPath) || has(v.configMap)"),
+    ("has(v.csi) && v.csi.driver == 'csi.spiffe.io' &&", "has(v.csi) &&"), ("has(v.csi.readOnly) && v.csi.readOnly", "true"),
     ("request.operation == 'UPDATE'\n", "'true'\n"), ("has(oldObject.spec.volumeAttributesClassName) &&", ""),
     (", 'ring4-edge'].all(r,", "].all(r,"), ("== r) ==\n", "== r) !=\n"), ("== r))", "== r) || r == 'ring4-edge')"),
     ("object.spec.mountOptions == oldObject.spec.mountOptions)", "true)"),
@@ -2082,3 +2107,169 @@ def test_flip_without_live_storage_class_blocked(tmp_path, with_storage):
     assert r.returncode == 4
     assert "kubectl get storageclasses.storage.k8s.io ring2 failed" in r.stderr
     assert _live_epochs(after) == ["t", "t"]
+
+
+# ---- v13.0: names (SPIFFE/SPIRE) ----
+
+@pytest.fixture
+def with_names(tmp_path):
+    """The manifests of a site that gives the rings names, as the README says."""
+    man = shutil.copytree(MANIFESTS, tmp_path / "manifests")
+    shutil.copy(REPO / "spiffe" / "ring-names.yaml", man)
+    return man
+
+def _put_on_epoch_t(man):
+    for name in ("r0-identity.yaml", "r2-inventory.yaml", "ring-names.yaml"):
+        p = man / name
+        p.write_text(re.sub(r'epoch: "?t-plus-1"?', "epoch: t", p.read_text()))
+
+@needs_yq
+@pytest.mark.parametrize("epoch", ["t", "t-plus-1"])
+def test_names_accepted(with_names, epoch):
+    if epoch == "t":
+        _put_on_epoch_t(with_names)
+    r = _validate(with_names)
+    assert r.returncode == 0, r.stderr
+
+def _names_change(rule, **fields):
+    """These fields of the spec, or without them (None)."""
+    def change(docs):
+        spec = docs[["rings", "ring4-edge"].index(rule)]["spec"]
+        spec.update(fields)
+        for key in [key for key, value in fields.items() if value is None]:
+            del spec[key]
+    return change
+
+TRUST = "spiffe://{{ .TrustDomain }}/"
+# What would give a pod another name, or give one to a pod that should not have it.
+WRONG_NAMES = {
+    "one-rule-missing": lambda docs: docs.pop(0), "r4-missing": lambda docs: docs.pop(),
+    "one-more": lambda docs: docs.append(copy.deepcopy(docs[1]) | {"metadata": {"name": "more"}}),
+    "name-from-a-label": _names_change("rings", spiffeIDTemplate=TRUST + '{{ index .PodMeta.Labels "app" }}'),
+    "name-of-another-ring": _names_change("rings", spiffeIDTemplate=TRUST + "ring2-inventory"),
+    "every-namespace": _names_change("rings", namespaceSelector=None),
+    "r4-in-the-first-rule": _names_change("rings", namespaceSelector={"matchExpressions": [
+        {"key": "kubernetes.io/metadata.name", "operator": "In", "values": NAMESPACES}]}),
+    "by-another-label": _names_change("rings", namespaceSelector={"matchExpressions": [
+        {"key": "ring", "operator": "In", "values": NAMESPACES[:4]}]}),
+    "no-epoch-in-the-name": _names_change("ring4-edge", spiffeIDTemplate=TRUST + "{{ .PodMeta.Namespace }}"),
+    "every-epoch": _names_change("ring4-edge", podSelector=None),
+    "other-epoch": _names_change("ring4-edge", podSelector={"matchLabels": {"epoch": "t"}}),
+    "no-class": _names_change("rings", className=None), "other-class": _names_change("ring4-edge", className="x"),
+    "one-day": _names_change("rings", ttl="24h"), "default-lifetime": _names_change("ring4-edge", ttl=None),
+    "admin": _names_change("rings", admin=True), "downstream": _names_change("rings", downstream=True),
+    "other-trust-domain": _names_change("rings", federatesWith=["x.example"]),
+    "labelled": lambda docs: docs[0]["metadata"].update(labels={"x": "y"}),
+    "api-version": lambda docs: docs[0].update(apiVersion="spire.spiffe.io/v1alpha2"),
+    "other-kind": lambda docs: docs[0].update(kind="ClusterStaticEntry"),
+}
+
+@needs_yq
+@pytest.mark.parametrize("change", WRONG_NAMES.values(), ids=WRONG_NAMES)
+def test_mutant_names_blocked(with_names, change):
+    p = with_names / "ring-names.yaml"
+    docs = list(yaml.safe_load_all(p.read_text())); change(docs)
+    p.write_text(yaml.safe_dump_all(docs))
+    r = _validate(with_names)
+    assert r.returncode == 1
+    assert "FAIL: with names for SPIRE" in r.stderr or "FAIL: ring-names.yaml" in r.stderr
+
+@needs_oqs
+@needs_yq
+def test_gate_flips_a_cluster_with_names(signed):
+    world, rec = signed; tmp, man = world
+    shutil.copy(REPO / "spiffe" / "ring-names.yaml", man)
+    rec["manifests_sha384"] = gate.manifests_sha384(man); _sign_all(tmp, rec)
+    r, after = _run_with_cluster(tmp, _fake_cluster(man=man), _cli_args(tmp, rec, man, ["--execute"]))
+    assert r.returncode == 0, r.stderr
+    assert (_live_epochs(after), _patched(after)) == (["t-plus-1"] * 3, "r2 r0 ring4-edge")
+
+@pytest.mark.parametrize("target", ["t", "t-plus-1"])
+def test_flip_and_check_a_cluster_with_names(tmp_path, with_names, target):
+    old = {"t": "t-plus-1", "t-plus-1": "t"}[target]
+    st = _fake_cluster(old, with_names)
+    st["names"]["elsewhere"] = {"className": "x", "spiffeIDTemplate": TRUST + "x"}  # for another SPIRE in this cluster
+    for epoch, live in (("check", old), (target, target), ("check", target)):
+        r, st = _run_flip(tmp_path, st, epoch, with_names)
+        assert (r.returncode, _live_epochs(st)) == (0, [live] * 3), r.stderr
+    assert _patched(st) == "r2 r0 ring4-edge"
+
+@pytest.mark.parametrize("change, code, epochs, patched", [
+    ({"fail_patches": [[R4_KEYS[1], "t-plus-1"]]}, 4, ["t", "t", "t"], ""),
+    ({"stale": True}, 5, ["t", "t", "t"], "r2 r0 r0 r2"),  # The names have not been touched yet.
+    ({"fail_patches": [[NAMES_KEY, "t-plus-1"]]}, 4, ["t", "t", "t"], "r2 r0 r0 r2"),
+    ({"lost_replies": [[NAMES_KEY, "t-plus-1"]]}, 4, ["t", "t", "t"], "r2 r0 ring4-edge ring4-edge r0 r2"),
+    ({"lost_replies": [[NAMES_KEY, "t-plus-1"], [NAMES_KEY, "t"]]}, 4, ["t", "t", "t"], "r2 r0 ring4-edge ring4-edge r0 r2"),
+    ({"lost_replies": [[NAMES_KEY, "t-plus-1"]], "fail_patches": [[NAMES_KEY, "t"]]}, 6, ["t", "t", "t-plus-1"],
+     "r2 r0 ring4-edge r0 r2"),
+    ({"fail_patches": [[NAMES_KEY, "t-plus-1"], [R4_KEYS[1], "t"]]}, 6, ["t", "t-plus-1", "t"], "r2 r0 r0"),
+    ({"fail_patches": [[NAMES_KEY, "t-plus-1"]], "fail_read_back": True}, 6, ["t", "t", "t"], "r2 r0 r0 r2"),
+], ids=["policy-refused", "stale-agent", "refused", "reply-lost", "both-replies-lost", "names-stay-flipped", "r2-stays-flipped",
+        "unreadable"])
+def test_flip_failure_with_names(tmp_path, with_names, change, code, epochs, patched):
+    r, after = _run_flip(tmp_path, {**_fake_cluster(man=with_names), **change}, man=with_names)
+    assert (r.returncode, _live_epochs(after), _patched(after)) == (code, epochs, patched), r.stderr
+
+@pytest.mark.parametrize("change, code, epochs", [
+    ({}, 0, ["t-plus-1"] * 3), ({"fail_patches": [[NAMES_KEY, "t-plus-1"]]}, 4, ["t"] * 3),
+    ({"lost_replies": [[NAMES_KEY, "t-plus-1"]]}, 4, ["t"] * 3)], ids=["flips", "refused", "reply-lost"])
+def test_flip_with_names_ends_the_same_without_a_log(tmp_path, with_names, dead_log, change, code, epochs):
+    st = {**_fake_cluster(man=with_names), "warns": True, **change}
+    r, after = _run_flip(tmp_path, st, man=with_names, stdout=dead_log, stderr=dead_log)
+    assert (r.returncode, _live_epochs(after)) == (code, epochs)
+
+def test_flip_reports_a_name_that_appears_meanwhile(tmp_path, with_names):
+    names = _fake_cluster("t-plus-1", with_names)["names"]
+    st = {**_fake_cluster(man=with_names), "late": {"names": names | {"more": names["rings"]}}}
+    r, after = _run_flip(tmp_path, st, man=with_names)
+    assert (r.returncode, _live_epochs(after)) == (7, ["t-plus-1"] * 3), r.stderr
+    assert "not as signed: ['more']" in r.stderr
+
+@pytest.mark.parametrize("name, call, code, epoch", [
+    ("SIGINT", "ring4-edge.fwd", 0, "t-plus-1"), ("SIGHUP", "ring4-edge.fwd", 0, "t-plus-1"), ("SIGTERM", "ring4-edge.fwd", 4, "t")])
+def test_signal_while_the_names_change(tmp_path, with_names, name, call, code, epoch):
+    r, after = _run_flip(tmp_path, {**_fake_cluster(man=with_names), "signal": [name, call]}, man=with_names)
+    assert (r.returncode, _live_epochs(after)) == (code, [epoch] * 3), r.stderr
+
+STRANGE_NAMES = {
+    "r4-gone": (lambda st: st["names"].pop("ring4-edge"), "['ring4-edge']"),
+    "one-more": (lambda st: st["names"].update(more=st["names"]["rings"]), "['more']"),
+    "changed": (lambda st: st["names"]["rings"].update(admin=True), "['rings']"),
+    "class-gone": (lambda st: st["names"]["rings"].pop("className"), "['rings']"),
+    "other-epoch": (lambda st: _set_epoch(st, NAMES_KEY, "t-plus-1"), "['ring4-edge']"),
+    "no-spire": (lambda st: st.update(groups=["apps"]), "['ring4-edge', 'rings']"),
+}
+
+@pytest.mark.parametrize("mode", ["t-plus-1", "check"])
+@pytest.mark.parametrize("change, found", STRANGE_NAMES.values(), ids=STRANGE_NAMES)
+def test_flip_strange_names_blocked(tmp_path, with_names, change, found, mode):
+    st = _fake_cluster(man=with_names); change(st)
+    r, after = _run_flip(tmp_path, st, mode, with_names)
+    assert r.returncode == 4
+    assert f"who gets a name from SPIRE is not as signed: {found}" in r.stderr
+    assert after["patches"] == []
+
+@pytest.mark.parametrize("on_the_new_epoch", [[], [NAMES_KEY], R4_KEYS, R4_KEYS[1:], [R4_KEYS[1], NAMES_KEY]], ids=len)
+def test_commands_in_readme_repair_names(tmp_path, with_names, on_the_new_epoch):
+    st = _fake_cluster(man=with_names)
+    for key in on_the_new_epoch:
+        _set_epoch(st, key, "t-plus-1")
+    assert _run_flip(tmp_path, st, "check", with_names)[0].returncode == (4 if on_the_new_epoch else 0)
+    r, st = _run_with_cluster(tmp_path, st, ["bash", "-ec", "".join(README_REPAIR[1:])])
+    assert (r.returncode, _live_epochs(st)) == (0, ["t"] * 3), r.stderr
+    assert _run_flip(tmp_path, st, "check", with_names)[0].returncode == 0
+
+def test_flip_names_that_nobody_has_signed_blocked(tmp_path, with_names):
+    r, after = _run_flip(tmp_path, _fake_cluster(man=with_names))
+    assert r.returncode == 4
+    assert "not as signed: ['ring4-edge', 'rings']" in r.stderr
+    assert after["patches"] == []
+
+@pytest.mark.parametrize("fails, message", [
+    ("--raw", "kubectl get --raw /apis failed"),
+    ("clusterspiffeids.spire.spiffe.io", "kubectl get clusterspiffeids.spire.spiffe.io failed")])
+def test_flip_unreadable_names_blocked(tmp_path, with_names, fails, message):
+    r, after = _run_flip(tmp_path, {**_fake_cluster(man=with_names), "fail_get": [fails]}, man=with_names)
+    assert r.returncode == 4
+    assert message in r.stderr
+    assert after["patches"] == []

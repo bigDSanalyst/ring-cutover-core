@@ -65,6 +65,7 @@ structure Volume where
   hostPath : Bool
   projected : List String
   image : Option String
+  csi : Option (Prod String Bool)
 
 /-- The kind of a source of a projected volume. Kubernetes allows each source one kind, and drops any that it does not
 know. -/
@@ -86,12 +87,18 @@ def readType (volume : Fields) : Option String :=
   | [(type, _)] => some type
   | _ => none
 
+/-- The driver of a `csi` volume, and whether the volume is read-only. -/
+def readCsi (csi : Value) : Option (Option (Prod String Bool)) := do
+  let csi <- object csi
+  some (some (<- required csi "driver" str, <- optional csi "readOnly" false bool))
+
 def readVolume (volume : Value) : Option Volume := do
   let v <- object volume
   let projected <- optional v "projected" [] object
   some {
     type := (<- readType v), hostPath := (v.lookup "hostPath").isSome, projected := (<- optional projected "sources" [] readSources),
-    image := (<- optional v "image" none fun image => do some (<- required (<- object image) "reference" str)) }
+    image := (<- optional v "image" none fun image => do some (<- required (<- object image) "reference" str)),
+    csi := (<- optional v "csi" none readCsi) }
 
 def readRing (ns : Value) : Option Ring := do
   let ns <- str ns
@@ -117,7 +124,7 @@ def readPod (pod : Value) : Option Pod := do
     ring := (<- required metadata "namespace" readRing), ringLabel := labels.1, epochLabel := labels.2,
     automountToken := (<- optional spec "automountServiceAccountToken" none fun v => (bool v).map some),
     projected := volumes.flatMap Volume.projected, imageVolumes := volumes.filterMap Volume.image,
-    volumes := volumes.map Volume.type,
+    volumes := volumes.map Volume.type, csiVolumes := volumes.filterMap Volume.csi,
     hostNetwork := (<- optional spec "hostNetwork" false bool), hostPID := (<- optional spec "hostPID" false bool),
     hostIPC := (<- optional spec "hostIPC" false bool), hostPath := volumes.any Volume.hostPath,
     containers := (<- required spec "containers" (list readContainer)),
@@ -280,7 +287,7 @@ rule relabelRule :=
 rule podVolumeRule :=
   "!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.configMap) || has(v.downwardAPI) || \
    has(v.emptyDir) || has(v.ephemeral) || has(v.image) || has(v.persistentVolumeClaim) || has(v.projected) || \
-   has(v.secret))"
+   has(v.secret) || (has(v.csi) && v.csi.driver == 'csi.spiffe.io' && has(v.csi.readOnly) && v.csi.readOnly))"
 
 rule claimRule :=
   "request.operation == 'UPDATE'"

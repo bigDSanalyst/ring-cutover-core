@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # v12.1 fail-closed manifest validator:
-#   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirs)
+#   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirs), one more file for a site with names
 #   - Strict YAML loader rejecting duplicate mapping keys
 #   - Top-level key allowlist (blocks specs: plural on CNPs)
 #   - Exact Namespace labels: ring and pod-security.kubernetes.io/enforce (blocks weaker levels, enforce-version, etc.)
 #   - Strict ValidatingAdmissionPolicy & Binding checks (blocks matchConditions, matchLabels)
 #   - Storage: reads the entries from the rule about volumes, writes both rules that depend on them anew and compares; exactly
 #     one entry for each signed StorageClass, and none without
+#   - Names for SPIRE: none, or exactly the two rules, that for R4 on the epoch of the policies
 #   - Strict per-direction CNP rule-key allowlists (blocks fromNodes/toNodes/icmps/etc.)
 #   - Exact (port, protocol) allowlists (blocks endPort & protocol wildcards)
 #   - Strict single-toPorts L7 DNS lock (blocks extra toPorts, matchName, http rules)
@@ -29,6 +30,7 @@ bad() { printf '  FAIL: %s\n' "$*" >&2; fail=1; }
 
 echo "== 0. Flat layout & exact filename allowlist =="
 EXPECTED_FILES="admission-ring-guard.yaml namespaces.yaml r0-identity.yaml r1-store-ot.yaml r2-inventory.yaml r3-pii.yaml r4-edge.yaml"
+OPTIONAL_FILES="ring-names.yaml"
 for req in $EXPECTED_FILES; do
   [ -f "$DIR/$req" ] && [ ! -L "$DIR/$req" ] || bad "missing or non-regular required manifest: $DIR/$req"
 done
@@ -38,7 +40,7 @@ while IFS= read -r -d '' entry; do
     bad "non-regular entry forbidden in $DIR: $base"
     continue
   fi
-  case " $EXPECTED_FILES " in
+  case " $EXPECTED_FILES $OPTIONAL_FILES " in
     *" $base "*) ;;
     *) bad "unexpected file in $DIR: $base" ;;
   esac
@@ -107,6 +109,7 @@ ALLOWED_KINDS = {
     "ValidatingAdmissionPolicy",
     "ValidatingAdmissionPolicyBinding",
     "StorageClass",
+    "ClusterSPIFFEID",
 }
 ALLOWED_TOP_KEYS = {"apiVersion", "kind", "metadata", "spec"}
 STORAGE_CLASS_TOP_KEYS = {"apiVersion", "kind", "metadata", "provisioner", "parameters", "reclaimPolicy", "mountOptions",
@@ -118,6 +121,7 @@ API_VERSION_FOR_KIND = {
     "ValidatingAdmissionPolicy": "admissionregistration.k8s.io/v1",
     "ValidatingAdmissionPolicyBinding": "admissionregistration.k8s.io/v1",
     "StorageClass": "storage.k8s.io/v1",
+    "ClusterSPIFFEID": "spire.spiffe.io/v1alpha1",
 }
 META_KEYS_FOR_KIND = {
     "Namespace": {"name", "labels"},
@@ -126,6 +130,7 @@ META_KEYS_FOR_KIND = {
     "ValidatingAdmissionPolicy": {"name"},
     "ValidatingAdmissionPolicyBinding": {"name"},
     "StorageClass": {"name"},
+    "ClusterSPIFFEID": {"name"},
 }
 seen_objects = set()
 ALLOWED_CNP_SPEC_KEYS = {"endpointSelector", "ingress", "egress"}
@@ -196,7 +201,7 @@ RELABEL_GUARD_EXPRS = [
 ]
 
 POD_VOLUME_GUARD_EXPRS = [
-    "!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.configMap) || has(v.downwardAPI) || has(v.emptyDir) || has(v.ephemeral) || has(v.image) || has(v.persistentVolumeClaim) || has(v.projected) || has(v.secret))",
+    "!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.configMap) || has(v.downwardAPI) || has(v.emptyDir) || has(v.ephemeral) || has(v.image) || has(v.persistentVolumeClaim) || has(v.projected) || has(v.secret) || (has(v.csi) && v.csi.driver == 'csi.spiffe.io' && has(v.csi.readOnly) && v.csi.readOnly))",
 ]
 
 # An entry says which account makes the volumes of which storage class for which ring, and with which driver. All entries stand
@@ -224,6 +229,20 @@ def storage_exprs(entries):
             f"{rings}.all(r, (has(object.spec.claimRef) && has(object.spec.claimRef.namespace) && object.spec.claimRef.namespace == r) == ({volume}))",
             f"request.operation == 'CREATE' || !has(object.spec.claimRef) || !has(object.spec.claimRef.namespace) || !(object.spec.claimRef.namespace in {rings}) || (has(object.spec.mountOptions) == has(oldObject.spec.mountOptions) && (!has(object.spec.mountOptions) || object.spec.mountOptions == oldObject.spec.mountOptions))",
         ],
+    }
+
+def name_rules(epoch):
+    """Who gets which name from SPIRE: R0 to R3 that of their namespace, and R4 one with the epoch, but only this epoch."""
+    *others, r4 = RING_FOR_NS
+    name = "spiffe://{{ .TrustDomain }}/{{ .PodMeta.Namespace }}"
+    return {
+        "rings": {
+            "className": "rings", "spiffeIDTemplate": name, "ttl": "5m",
+            "namespaceSelector": {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "In", "values": others}]}},
+        r4: {
+            "className": "rings", "spiffeIDTemplate": name + '/{{ index .PodMeta.Labels "epoch" }}', "ttl": "5m",
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": r4}},
+            "podSelector": {"matchLabels": {"epoch": epoch}}},
     }
 
 def vap_rule(operations, resources):
@@ -276,7 +295,7 @@ found_ns = {}
 found_dd = set()
 r4_ingress_epochs = {}
 found_vaps, found_vapbs = set(), set()
-found_storage_exprs, storage_classes = {}, {}
+found_storage_exprs, storage_classes, found_names = {}, {}, {}
 
 for p in sorted(DIR.glob("*.yaml")):
     raw_text = _read_text_nofollow(p)
@@ -388,6 +407,9 @@ for p in sorted(DIR.glob("*.yaml")):
             if "${" in str(doc.get("parameters")):
                 fail_msg(f"{p.name}: StorageClass {name!r} must not have ${{...}} in its parameters")
             storage_classes[name] = doc.get("provisioner")
+
+        elif kind == "ClusterSPIFFEID":
+            found_names[name] = spec
 
         elif kind == "CiliumNetworkPolicy":
             if ns not in RING_FOR_NS:
@@ -527,6 +549,8 @@ if set(r4_ingress_epochs.keys()) != set(R4_INGRESS_POLICY_FOR_NS.keys()):
     fail_msg(f"missing r4-edge ingress policy in: {sorted(set(R4_INGRESS_POLICY_FOR_NS.keys()) - set(r4_ingress_epochs.keys()))}")
 elif len(set(r4_ingress_epochs.values())) != 1:
     fail_msg(f"r0 and r2 r4-edge ingress policies disagree on epoch: {r4_ingress_epochs}")
+elif found_names and found_names != (rules := name_rules(r4_ingress_epochs["ring0-identity"])):
+    fail_msg(f"with names for SPIRE, the ClusterSPIFFEIDs and their specs must be exactly {rules} (got {found_names})")
 
 sys.exit(1 if bad else 0)
 PY

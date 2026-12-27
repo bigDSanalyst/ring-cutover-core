@@ -30,7 +30,7 @@ import yaml
 from celpy.adapter import json_to_cel
 
 from test_cutover_gate import (  # noqa: F401 (signed and world are fixtures)
-    CAPABILITY_GUARD, CLAIM_GUARD, IMAGE_GUARD, MANIFESTS, POD_GUARD, POD_VOLUME_GUARD, R4_KEYS, RELABEL_GUARD, REPO, SCRIPTS,
+    CAPABILITY_GUARD, CLAIM_GUARD, IMAGE_GUARD, MANIFESTS, NAMES_KEY, POD_GUARD, POD_VOLUME_GUARD, R4_KEYS, RELABEL_GUARD, REPO, SCRIPTS,
     SECRET_GUARD, VOLUME_GUARD, _cli_args, _fake_cluster, _install_fake_kubectl, _list_storage, _live_epochs, gate, needs_oqs,
     needs_yq, signed, world)
 
@@ -156,10 +156,11 @@ NOT_PINNED = ("busybox", "busybox:1.36", f"busybox@sha256:{HEX}:1.36", f"busybox
 # Harmless to the pod guard. The image guard refuses the last image, and the pod volume guard the last three volumes.
 HARMLESS_VOLUMES = ({"emptyDir": {}}, {"projected": {}}, *({"projected": {"sources": [s]}} for s in HARMLESS_SOURCES),
                     {"image": {"reference": PINNED[0]}}, {"image": {"reference": NOT_PINNED[0]}},
-                    {"persistentVolumeClaim": {"claimName": "c"}}, {"csi": {"driver": "x"}}, {"futureType": {}}, {})
-# The types that the pod volume guard allows, then some that it refuses: one that no Kubernetes has yet, and none.
+                    {"persistentVolumeClaim": {"claimName": "c"}}, {"csi": {"driver": "csi.spiffe.io", "readOnly": True}},
+                    {"csi": {"driver": "x"}}, {"futureType": {}}, {})
+# The types that the pod volume guard allows, then all that it looks for in a `csi` volume.
 ALLOWED_VOLUMES = ("configMap", "downwardAPI", "emptyDir", "ephemeral", "image", "persistentVolumeClaim", "projected", "secret")
-OTHER_VOLUMES = ("csi", "hostPath", "nfs", "futureType", "")
+NAME_SOCKET = "v.csi.driver == 'csi.spiffe.io' && v.csi.readOnly"
 HARMLESS_PORTS = ({"containerPort": 80}, {"containerPort": 80, "hostPort": 0})
 # Every other Linux capability, then near-misses of the blocked ones.
 ADMITTED_CAPS = (*"""CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP LINUX_IMMUTABLE
@@ -228,6 +229,7 @@ def pod_fields(pod):
     volumes = spec.get("volumes", [])
     types = [name for v in volumes for name in v.keys() - {"name"} or [""]]
     projected = [kind for v in volumes for source in v.get("projected", {}).get("sources") or [] for kind in source or [""]]
+    csi = [f"{bits(v['csi'].get('readOnly', False))}:{v['csi']['driver']}" for v in volumes if "csi" in v]
 
     def row(container):
         context = container.get("securityContext", {})
@@ -240,6 +242,7 @@ def pod_fields(pod):
             {None: "-", True: "1", False: "0"}[spec.get("automountServiceAccountToken")],
             "+".join(projected) if projected else "-",
             "+".join(v["image"]["reference"] for v in volumes if "image" in v) or "-", "+".join(types) if types else "-",
+            "+".join(csi) or "-",
             bits(*(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
                  any("hostPath" in v for v in volumes)),
             *(",".join(map(row, spec.get(group, []))) or "-" for group in GROUPS)]
@@ -422,15 +425,18 @@ def test_secret_model_matches_real_cel(cel_admits):
 
 
 def test_pod_volume_guard_model_matches_real_cel(cel_admits):
-    """Every type of volume, alone and beside each type."""
-    types = (*ALLOWED_VOLUMES, *OTHER_VOLUMES)
+    """Every type of volume, alone and beside each type. The guard refuses a type that no Kubernetes has yet, and none."""
+    allowed = [*({name: {"reference": PINNED[0]} if name == "image" else {}} for name in ALLOWED_VOLUMES),
+               {"csi": {"driver": "csi.spiffe.io", "readOnly": True}}]
+    others = [{"csi": {"driver": "csi.spiffe.io"}}, {"csi": {"driver": "csi.spiffe.io", "readOnly": False}},
+              {"csi": {"driver": "x.example", "readOnly": True}}, {"hostPath": {}}, {"nfs": {}}, {"futureType": {}}, {}]
     pods = [{"metadata": {"name": "x", "namespace": ns}, "spec": {"containers": [], "volumes": [
-        {"name": f"v{i}"} | ({name: {"reference": PINNED[0]} if name == "image" else {}} if name else {})
-        for i, name in enumerate(names)]}} for ns in RING_OF_NS for n in range(3) for names in itertools.product(types, repeat=n)]
+        {"name": f"v{i}"} | volume for i, volume in enumerate(volumes)]}}
+        for ns in RING_OF_NS for n in range(3) for volumes in itertools.product(allowed + others, repeat=n)]
     model = [verdicts.split()[3] for verdicts in lean([admit_query(pod) for pod in pods])]
     for pod, verdict in zip(pods, model, strict=True):
         assert (verdict == "true") == cel_admits(POD_VOLUME_GUARD, pod), pod
-    assert model.count("true") == len(RING_OF_NS) * sum(len(ALLOWED_VOLUMES) ** n for n in range(3))
+    assert model.count("true") == len(RING_OF_NS) * sum(len(allowed) ** n for n in range(3))
 
 
 # ---------- Storage ----------
@@ -834,11 +840,12 @@ def test_lean_reads_every_string_as_it_was(tmp_path):
 
 # ---------- Gate transitions through the real epoch-flip.sh ----------
 
-def fault_cases():
+def fault_cases(names):
     """Every distinguishable path through epoch-flip.sh, as the model's `Faults`. A patch is applied (1),
-    refused (0), or applied but reported as failed because the reply was lost (?)."""
+    refused (0), or applied but reported as failed because the reply was lost (?). At a site with names, only what
+    is different there."""
     ok = {"preflight": "1", "barrier": "1", "read_back": "1", "no_post_drift": "1",
-          "patch_r2": "1", "patch_r0": "1", "undo_r0": "1", "undo_r2": "1"}
+          "patch_r2": "1", "patch_r0": "1", "patch_names": "1", "undo_names": "1", "undo_r0": "1", "undo_r2": "1"}
 
     def rollback(cause, *undone):
         yield {**ok, **cause, "read_back": "0"}
@@ -846,6 +853,11 @@ def fault_cases():
             yield {**ok, **cause, **dict(zip(undone, how, strict=True))}
 
     yield from (ok, {**ok, "preflight": "0"}, {**ok, "no_post_drift": "0"})
+    if names:
+        yield from ({**ok, "patch_r2": "0"}, {**ok, "patch_r0": "0"}, {**ok, "barrier": "0"})
+        yield from rollback({"patch_names": "0"}, "undo_r0", "undo_r2")
+        yield from rollback({"patch_names": "?"}, "undo_names", "undo_r0", "undo_r2")
+        return
     yield from rollback({"patch_r2": "0"})
     yield from rollback({"patch_r2": "?"}, "undo_r2")
     yield from rollback({"patch_r0": "0"}, "undo_r2")
@@ -859,24 +871,29 @@ def fault_id(faults):
 
 @pytest.mark.skipif(shutil.which("yq") is None, reason="yq v4 not installed")
 @pytest.mark.parametrize("target", EPOCHS)
-@pytest.mark.parametrize("faults", list(fault_cases()), ids=fault_id)
-def test_gate_step_matches_model(site, stub_oqs, monkeypatch, faults, target):
+@pytest.mark.parametrize("names, faults", [
+    pytest.param(names, faults, id=("names-" if names else "") + fault_id(faults)) for names in (False, True) for faults in fault_cases(names)])
+def test_gate_step_matches_model(site, stub_oqs, monkeypatch, names, faults, target):
     """Real run_cli -> validate-cnp.sh -> epoch-flip.sh against a fault-injecting kubectl."""
     old = EPOCHS[target == "t"]
     case = clean_case()
     case["record"]["target_epoch"], case["manifests"] = target, (target, target)
+    man = site / f"{target}+{target}"
+    if names:
+        rules = (REPO / "spiffe/ring-names.yaml").read_text()
+        (man / "ring-names.yaml").write_text(rules.replace("epoch: t-plus-1", f"epoch: {target}"))
     assert gate_accepts(site, case)  # also writes the files that run_cli reads
 
-    cluster = _fake_cluster(old_epoch=old)
+    cluster = _fake_cluster(old, man)
     if faults["preflight"] == "0":
         cluster["ccnp"] = [{"metadata": {"name": "rogue"}}]
     cluster["stale"] = faults["barrier"] == "0"
     if faults["no_post_drift"] == "0":
         cluster["late"] = {"ccnp": [{"metadata": {"name": "late"}}]}
     cluster["fail_read_back"] = faults["read_back"] == "0"
-    # A patch is identified by the policy and the epoch it sets.
-    patches = {"patch_r2": [R4_KEYS[1], target], "patch_r0": [R4_KEYS[0], target],
-               "undo_r0": [R4_KEYS[0], old], "undo_r2": [R4_KEYS[1], old]}
+    # A patch is identified by the object and the epoch it sets.
+    patches = {"patch_r2": [R4_KEYS[1], target], "patch_r0": [R4_KEYS[0], target], "patch_names": [NAMES_KEY, target],
+               "undo_names": [NAMES_KEY, old], "undo_r0": [R4_KEYS[0], old], "undo_r2": [R4_KEYS[1], old]}
     cluster["fail_patches"] = [patch for name, patch in patches.items() if faults[name] == "0"]
     cluster["lost_replies"] = [patch for name, patch in patches.items() if faults[name] == "?"]
     bindir, state_file = _install_fake_kubectl(site, cluster)
@@ -886,14 +903,14 @@ def test_gate_step_matches_model(site, stub_oqs, monkeypatch, faults, target):
 
     argv = ["--record", site / "record.yaml", "--artifacts-dir", site / "artifacts", "--pubkeys-dir", site / "pubkeys",
             "--trusted-keys", site / "trusted.json", "--state-file", site / "state.json",
-            "--manifests-dir", site / f"{target}+{target}", "--execute"]
-    live = (old, old)
+            "--manifests-dir", man, "--execute"]
+    live = (old, old, old if names else "-")
     for attempt in ("first", "replay"):
         case["last_seq"] = json.loads((site / "state.json").read_text())["last_seq"]
         outcome = "".join(faults.values())
         [answer] = lean([["STEP", *model_fields(case), *live, 1, 1, outcome[:4], outcome[4:], 4]])
         code = gate.run_cli([str(a) for a in argv], _require_cluster=False)
-        live = tuple(_live_epochs(json.loads(state_file.read_text())))
+        live = (*_live_epochs(json.loads(state_file.read_text())), *([] if names else ["-"]))
         seq = json.loads((site / "state.json").read_text())["last_seq"]
         assert answer.split("\t") == [str(seq), *live, str(code)], attempt
     assert code == 1, "the replay must be blocked"

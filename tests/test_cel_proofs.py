@@ -23,7 +23,7 @@ import pytest
 
 from test_cutover_gate import (
     CAPABILITY_GUARD, CLAIM_GUARD, IMAGE_GUARD, POD_GUARD, POD_VOLUME_GUARD, RELABEL_GUARD, SECRET_GUARD, VOLUME_GUARD, needs_yq)
-from test_formal import ACCOUNTS, ALLOWED_VOLUMES, GROUPS, RING_OF_NS, manifest_docs, site_manifests
+from test_formal import ACCOUNTS, ALLOWED_VOLUMES, GROUPS, NAME_SOCKET, RING_OF_NS, manifest_docs, site_manifests
 
 # The fields that the expressions read. If one were missing here, its expression would not compile.
 SHAPE = """
@@ -46,7 +46,7 @@ message Spec {
 message Volume {
   optional Empty hostPath = 1; optional Projected projected = 2; optional Image image = 3; optional Empty configMap = 4;
   optional Empty downwardAPI = 5; optional Empty emptyDir = 6; optional Empty ephemeral = 7;
-  optional Empty persistentVolumeClaim = 8; optional Empty secret = 9;
+  optional Empty persistentVolumeClaim = 8; optional Empty secret = 9; optional Csi csi = 10;
 }
 message Projected { repeated Source sources = 1; }
 message Source {
@@ -67,7 +67,7 @@ message VolumeSpec {
   optional ClaimRef claimRef = 1; optional string storageClassName = 2; optional Csi csi = 3; repeated string mountOptions = 4;
 }
 message ClaimRef { optional string namespace = 1; }
-message Csi { optional string driver = 1; }
+message Csi { optional string driver = 1; optional bool readOnly = 2; }
 """
 # What a site may list: ring, storage class, driver and account.
 ENTRIES = [["ring0-identity", "a", "a", ACCOUNTS[0]], ["ring4-edge", "a.b", "a", ACCOUNTS[0]], ["ring4-edge", "b", "a.b", ACCOUNTS[-1]]]
@@ -132,7 +132,8 @@ MEANING = {
     RELABEL_GUARD: [
         "['ring', 'epoch'].all(l, object.metadata.labels[?l] "
         "== (request.operation == 'CREATE' ? optional.none() : oldObject.metadata.labels[?l]))"],
-    POD_VOLUME_GUARD: [f"object.spec.volumes.all(v, {' || '.join(f'has(v.{name})' for name in ALLOWED_VOLUMES)})"],
+    POD_VOLUME_GUARD: [
+        f"object.spec.volumes.all(v, {' || '.join(f'has(v.{name})' for name in ALLOWED_VOLUMES)} || {NAME_SOCKET})"],
     **storage_meaning([]),
 }
 RULES = [(vap["metadata"]["name"], validation["expression"], meaning)
@@ -196,6 +197,8 @@ def holes():
         (CAPABILITY_GUARD, "containers", "n == 'NET_BIND_SERVICE'", "n in ['NET_BIND_SERVICE', 'MADE_UP']"),
         (RELABEL_GUARD, None, "['ring', 'epoch']", "['ring']"),
         (POD_VOLUME_GUARD, "volumes", "has(v.secret)", "has(v.secret) || has(v.hostPath)"),
+        (POD_VOLUME_GUARD, "volumes", "== 'csi.spiffe.io'", "in ['csi.spiffe.io', 'made-up']"),
+        (POD_VOLUME_GUARD, "volumes", "&& v.csi.readOnly", "|| v.csi.readOnly"),
         (CLAIM_GUARD, None, "== 'UPDATE'", "in ['UPDATE', 'made-up']"),
         (CLAIM_GUARD, None, "== oldObject.spec.volumeAttributesClassName", "in [oldObject.spec.volumeAttributesClassName, 'made-up']"),
         (VOLUME_GUARD, None, "'ring3-pii', 'ring4-edge'].all", "'ring3-pii'].all"),

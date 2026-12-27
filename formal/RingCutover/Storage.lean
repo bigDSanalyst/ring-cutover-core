@@ -12,12 +12,16 @@ namespace RingCutover
 /-! ## Admission: `ring-pod-volume-guard` -/
 
 /-- The types of volumes that name no storage. A claim is an object of its own, and an `ephemeral` volume is a claim that
-Kubernetes writes for the pod. -/
+Kubernetes writes for the pod. Of the `csi` volumes, only `nameSocket` is one of them. -/
 def allowedVolumes : List String := [
-  "configMap", "downwardAPI", "emptyDir", "ephemeral", "image", "persistentVolumeClaim", "projected", "secret"]
+  "configMap", "csi", "downwardAPI", "emptyDir", "ephemeral", "image", "persistentVolumeClaim", "projected", "secret"]
+
+/-- The driver of the allowed `csi` volume, which has to be read-only. It stores nothing: it shows the pod the socket where
+SPIRE gives it its name. -/
+def nameSocket : Prod String Bool := ("csi.spiffe.io", true)
 
 /-- The guard names the allowed types, not the others, so it also refuses any type that a later Kubernetes adds. -/
-def admitsVolumes (p : Pod) : Bool := p.volumes.all allowedVolumes.contains
+def admitsVolumes (p : Pod) : Bool := p.volumes.all allowedVolumes.contains && p.csiVolumes.all (. == nameSocket)
 
 /-! ## Admission: `ring-claim-guard` -/
 

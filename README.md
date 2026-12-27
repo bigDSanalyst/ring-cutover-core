@@ -23,12 +23,15 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - `ring-capability-guard` rejects new pods and debug containers outside `ring0-identity` unless every container drops `ALL` capabilities and adds at most `NET_BIND_SERVICE`.
   - `ring-image-guard` admits an image only by its digest (`name:tag@sha256:...`), so that a registry cannot serve a changed one later. A pod from before the guard may keep the images it has.
   - `ring-relabel-guard` keeps the labels `ring` and `epoch` of a pod as they were when it was created, whichever way someone writes to it. The network policies go by these labels, so a pod that a flip has cut off could otherwise be moved to the live epoch.
-  - `ring-pod-volume-guard`, `ring-claim-guard` and `ring-volume-guard` keep storage from leading around the network policies. A pod in a ring names no storage itself, only claims. A claim there gets a new, empty volume of a storage class that is listed for this ring. And a `PersistentVolume` for a ring is made only by the account that is listed for its class, stays in this ring and keeps its mount options. As shipped, nothing is listed, so no ring has storage (see "Give a Ring Storage").
+  - `ring-pod-volume-guard`, `ring-claim-guard` and `ring-volume-guard` keep storage from leading around the network policies. A pod in a ring names no storage itself, only claims (and, read-only, the socket of SPIRE). A claim there gets a new, empty volume of a storage class that is listed for this ring. And a `PersistentVolume` for a ring is made only by the account that is listed for its class, stays in this ring and keeps its mount options. As shipped, nothing is listed, so no ring has storage (see "Give a Ring Storage").
+- **Names for the Rings (`spiffe/`, optional):**
+  - A SPIRE of its own gives each ring pod a short-lived certificate with the name of its ring, in R4 only on the live epoch. A service that checks it does not have to trust the network path alone (see [Give the Rings Names](#give-the-rings-names)).
 - **Strict Allowlist Validator (`scripts/validate-cnp.sh`):**
   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirectories, and non-regular files).
   - Strict YAML loader (rejects duplicate mapping keys and content on `---` separator lines), top-level key allowlist (blocks `specs:` plural), pinned `apiVersion` and `metadata` keys per kind, and unique `(kind, namespace, name)` identity.
   - Exact `Namespace` labels (`ring` and `pod-security.kubernetes.io/enforce`: `baseline` for R0, `restricted` for R1-R4), every `ValidatingAdmissionPolicy` of the guard (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and its `ValidatingAdmissionPolicyBinding` (`Deny`, exactly the 5 ring namespaces, by name).
   - Reads from `ring-volume-guard` which storage classes are listed for which ring, derives both rules about storage from that and compares them with those in the file. Each listed class needs its signed `StorageClass` in the file of its ring, belongs to this one ring, and has no `${...}` in its parameters.
+  - Accepts rules for names (`ring-names.yaml`) only as the bundle has them, and only on the epoch of the policies for R4.
   - Strict per-direction CNP rule-key allowlists (blocks `fromNodes`/`toNodes`/CIDRs/etc.), exact `(port, protocol)` allowlists (blocks `endPort` and empty `toPorts`), single-`toPorts` L7 DNS lock (`**.svc.cluster.local`), exact ring-to-ring topology matrix, and single-policy/single-peer `r4-edge` epoch lock.
   - `--require-cluster` fails closed if `kubectl apply --dry-run=server` cannot reach a cluster.
 - **Live Drift Check & Atomic Epoch Flip (`scripts/epoch-flip.sh`):**
@@ -36,13 +39,14 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - It also refuses each `PersistentVolume` of a ring that no listed storage class can have made, such as one from before the guard, or that has other mount options than its class.
   - The same check asks every Cilium agent whether the policies are in force: each running ring pod must be restricted in both directions, each agent must be connected to SPIRE, and none may apply rules from elsewhere, such as those of a `ClusterNetworkPolicy`. `bash scripts/epoch-flip.sh check` runs only the drift check and changes nothing.
   - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure, confirmed by reading the live specs back (a failed `kubectl patch` may still have been applied).
+  - Where the manifests give the rings names, the drift check also compares these rules, and the flip moves the one for R4 once every agent has the new policies. A rollback puts it back first.
   - The exit code says which epoch is live, even if no message can be written because the log disk is full or its reader has gone:
 
-    | flip | gate | R0/R2 epochs |
+    | flip | gate | R0/R2 epochs (and that of the names in R4, if the rings have names) |
     |---|---|---|
     | `0` | `0` | both on the new epoch |
     | `1`-`5` | `21`-`25` | unchanged (never patched, or rolled back and read back) |
-    | `6` | `26` | **indeterminate**: rollback not confirmed, R0 and R2 may differ |
+    | `6` | `26` | **indeterminate**: rollback not confirmed, they may differ |
     | `7` | `27` | both on the new epoch, but the drift check after the flip failed: stderr says what no longer matches or could not be read |
     | killed by signal `N` | `148 + N`, so `157` after `kill -9` | **indeterminate** |
 
@@ -155,6 +159,78 @@ If a claim keeps waiting for its volume, look at the log of the provisioner. If 
 
 The driver runs outside the rings. Whoever can create pods in its namespace can act as the listed account and give the ring any storage, so protect this namespace as well as the rings. And never change a class. For other parameters or mount options, add one with a new name.
 
+## Give the Rings Names
+
+The network policies go by a copy of a pod's labels that Cilium keeps, and whoever controls a node can change this copy (see "Honest Limits"). Names are a second lock on top of them: each ring pod gets a short-lived certificate that says which ring it is in, and a service checks it before it answers. This is optional, and it helps only the services that check. [`docs/spiffe-identity.md`](docs/spiffe-identity.md) says how it works and what it does not stop.
+
+| Pod | Its name |
+|---|---|
+| in R0 to R3 | its namespace: `spiffe://rings.example/ring2-inventory` |
+| in R4, on the live epoch | with the epoch: `spiffe://rings.example/ring4-edge/t` |
+| in R4, on any other epoch | none |
+
+1. Install a SPIRE for the rings: a server on a node of the control plane, and an agent on every node. Put a name of your own in place of `rings.example` first (three settings in `spiffe/spire.yaml`). The comments there say what else depends on your cluster.
+
+   ```bash
+   kubectl apply -f spiffe/crd.yaml -f spiffe/spire.yaml
+   kubectl -n ring-spire rollout status statefulset/spire-server
+   kubectl -n ring-spire rollout status daemonset/spire-agent
+   ```
+
+2. Put the rules for the names into the manifests. The epoch in this file always has to be that of the policies for R4 there. In the cluster, the rules start with the epoch that is live now, here `t`:
+
+   ```bash
+   cp spiffe/ring-names.yaml manifests/
+   sed 's/epoch: .*/epoch: t/' manifests/ring-names.yaml | kubectl apply -f -
+   bash scripts/epoch-flip.sh check
+   ```
+
+   From now on, the rules are signed, checked and flipped together with these policies. The next record needs the new `manifests_sha384`.
+
+3. Let the services check. One that uses a SPIFFE library can do it by itself. For any other, a proxy in its pod can, here [Ghostunnel](https://github.com/ghostunnel/ghostunnel). This is for a service in R2 that listens on `127.0.0.1:8080`. Only pods with a name of R4 get through to it:
+
+   ```yaml
+   volumes: [{ name: names, csi: { driver: csi.spiffe.io, readOnly: true } }]
+   containers:
+     - name: names
+       image: ghostunnel/ghostunnel:v1.12.0-alpine@sha256:c9d3a309429765bf6259ea292049065987ed25d65de7b2fcad31580ce5b5e6dd
+       args:
+         - server
+         - --listen=:8443
+         - --target=127.0.0.1:8080
+         - --allow-uri=spiffe://rings.example/ring4-edge/*
+         - --use-workload-api-addr=unix:///spiffe/agent.sock
+         - --use-workload-api-timeout=0  # wait for a name, however long it takes
+         - --max-conn-lifetime=5m        # nobody looks at a certificate again once a connection is open
+       securityContext:
+         { runAsUser: 65534, runAsNonRoot: true, seccompProfile: { type: RuntimeDefault }, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+       volumeMounts: [{ name: names, mountPath: /spiffe, readOnly: true }]
+   ```
+
+   And this is for the pods in R4. The program there finds the service on its own `127.0.0.1:8080`, and gets through only if a pod with the name of R2 answers:
+
+   ```yaml
+   volumes: [{ name: names, csi: { driver: csi.spiffe.io, readOnly: true } }]
+   containers:
+     - name: names
+       image: ghostunnel/ghostunnel:v1.12.0-alpine@sha256:c9d3a309429765bf6259ea292049065987ed25d65de7b2fcad31580ce5b5e6dd
+       args:
+         - client
+         - --listen=127.0.0.1:8080
+         - --target=inventory.ring2-inventory.svc.cluster.local:8443
+         - --verify-uri=spiffe://rings.example/ring2-inventory
+         - --use-workload-api-addr=unix:///spiffe/agent.sock
+         - --use-workload-api-timeout=0
+         - --max-conn-lifetime=5m
+       securityContext:
+         { runAsUser: 65534, runAsNonRoot: true, seccompProfile: { type: RuntimeDefault }, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+       volumeMounts: [{ name: names, mountPath: /spiffe, readOnly: true }]
+   ```
+
+- **Expect a short gap at each flip.** Pods on the new epoch have no name before it, so they must become `Ready` without one. SPIRE follows about 10 seconds after the flip. The longer a proxy has been waiting for its name, the less often it asks, but at least every 30 seconds.
+- **An old name ends by itself.** A pod that a flip has cut off gets no new certificate and keeps the last one for up to 5 minutes. With `ring4-edge/*`, a service still accepts it, and only the network policies keep the pod away. With `ring4-edge/t`, it does not, but somebody has to change that at each flip.
+- **Watch the server of SPIRE.** There is one, and it keeps its key only in memory. If it is away for more than about 2 minutes, the first certificates run out, and when it is back, it takes another 2 to 3 minutes until every pod has a name again. Each restart brings a new authority. The agents accept it after about a minute, and then, for a few seconds, the pods of two nodes do not trust each other.
+
 ## If R0 and R2 May Differ
 
 After `26` or `148 + N`, nobody has confirmed which epoch R0 and R2 are on. The same goes for a gate that `kill -9` or a crash has ended.
@@ -174,6 +250,13 @@ After `26` or `148 + N`, nobody has confirmed which epoch R0 and R2 are on. The 
      kubectl -n "${p%/*}" patch ciliumnetworkpolicies.cilium.io "${p#*/}-allow-r4-edge" --type=json \
        -p '[{"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": "t"}]'
    done
+   ```
+
+   If you give the rings names, put those back in the same way. If the check says that who gets a name is not as signed and names only `ring4-edge`, they are on another epoch than R0 and R2, and both commands are needed:
+
+   ```bash
+   kubectl patch clusterspiffeids.spire.spiffe.io ring4-edge --type=json \
+     -p '[{"op": "replace", "path": "/spec/podSelector/matchLabels/epoch", "value": "t"}]'
    ```
 
 4. A flip uses up its record. For another one, sign a new record with a higher `cutover_seq`.
@@ -204,6 +287,7 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | `replay_impossible` | once a flip is attempted, that `cutover_seq` and all lower ones are rejected for good |
 | `exit_code_determines_epochs` | the table above, except the signal row, which is not modelled |
 | `run_coherent` | R0 and R2 stay on the same epoch unless some run exited `26` |
+| `run_keeps_names_on_the_live_epoch` | so do the names in R4, and no run gives names to a site that has none |
 
 `formal/verify_lean.sh` scans the source, audits the axioms of everything in the compiled environment, and has the six kernels that come with Lean re-check the theorems (`lake check --paranoid`): Lean's own, a hardened build of it, `lean4lean`, `nanoda`, `con-leche` and its port `con-ron`. It needs `bubblewrap`. Its exit code separates a rejected proof (`1`) from a check that could not run (`2`) or whose kernel was killed (`3`).
 
@@ -295,7 +379,7 @@ bundle-2: complete, and the rules accept its record (number 2, epoch t).
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
 - **Approvers (`tests/test_approve.py`):** The gate accepts signatures that OpenSSL has made, but none with a context, with `HashML-DSA` or over a hash. `scripts/approve.py` refuses other manifests, scripts, artifacts and keys. Two approvers follow the commands under "Sign as an Approver" on Ubuntu 26.04, with their keys in the software token Kryoptic, until the gate accepts the record.
 - **Evidence bundles (`tests/test_bundle.py`):** Three flips through the gate, one of which fails, are packed, signed and checked with the commands under "Keep the Evidence of a Flip". After that, `formal/verify_bundle.py` notices each of about 40 changes to files, list, messages of the gate, order, receipts and record.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026"), pods in ring namespaces without their labels, claims of the cluster's default storage class and `PersistentVolumes` made by hand, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing, because a ring has a volume from before the guard or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in "If R0 and R2 May Differ" find and repair, live replay rejection, a restart of the Cilium agents while policies change, a flip that reports a policy added meanwhile, and storage for R1 from the test driver of Kubernetes: once its class is listed, a pod finds the file that another one has left, every other way to this storage is refused, and so is a flip as long as another class has the same name.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026"), pods in ring namespaces without their labels, claims of the cluster's default storage class and `PersistentVolumes` made by hand, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing, because a ring has a volume from before the guard or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in "If R0 and R2 May Differ" find and repair, live replay rejection, a restart of the Cilium agents while policies change, a flip that reports a policy added meanwhile, and storage for R1 from the test driver of Kubernetes: once its class is listed, a pod finds the file that another one has left, every other way to this storage is refused, and so is a flip as long as another class has the same name. Last come the names, with the commands and the proxies under "Give the Rings Names": each ring pod gets the name of its ring, in R4 only on the live epoch, R4 and R2 prove their names to each other, a wrong name on either side and no name are refused, and a flip refuses to run with a rule for names that nobody has signed, rolls back if the reply to the change of the names is lost, and moves the names with the policies.
 
 ## Upgrade from v12.7.0
 
@@ -311,7 +395,7 @@ v13.0.0 covers storage. The guard refuses new claims in the rings unless their s
 3. Change the workloads whose pods name storage themselves, for example with a `csi` or, in R0, an `nfs` volume. "Check Existing Pods and Secrets" shows how to find them.
 4. `kubectl apply -f manifests/admission-ring-guard.yaml`, and the files of the rings that have a storage class now.
 5. Delete the claims in the rings that still wait for a volume (`kubectl get pvc -A`, status `Pending`), and create them again if they are needed. The guard has not checked them, so the volume might be filled from a snapshot.
-6. The account that runs the flip now also needs the right to list `PersistentVolumes` and to read storage classes. `bash scripts/epoch-flip.sh check` with this account shows whether everything is in place.
+6. The account that runs the flip now also needs the right to list `PersistentVolumes` and to read storage classes, and in a cluster with the API group `spire.spiffe.io` the rights `get` and `list` for `clusterspiffeids`. To give the rings names, which is optional, it needs `patch` for them, too. `bash scripts/epoch-flip.sh check` with this account shows whether everything is in place.
 7. Sign new records, with the `scripts_sha384` of this version.
 
 ## Upgrade from v12.6.0
@@ -421,9 +505,10 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 - The guard takes no volume away from a ring that has it. The drift check finds those that no listed class can have made, but it cannot see who made a volume: one from before the guard that has a listed class and driver looks right to it.
 - A flip cuts off the pods that are there. Whoever may create pods in `ring4-edge` can start new ones with the live epoch.
 - Cilium enforces the network policies. The drift check asks its agents which pods are restricted, but only when it runs, and it cannot tell whether an agent applies each rule correctly.
-- Cilium does not go by the labels of the pod itself, but by a copy of them in its `CiliumIdentity`. Whoever may change that copy can move a pod to the live epoch without touching the pod, and neither the guard nor the drift check notices. Every Cilium agent has this right, so control of any node is enough. There is a [design for a name per ring](docs/spiffe-identity.md) that a service can check instead of trusting this copy, but it is not part of the bundle yet.
+- Cilium does not go by the labels of the pod itself, but by a copy of them in its `CiliumIdentity`. Whoever may change that copy can move a pod to the live epoch without touching the pod, and neither the guard nor the drift check notices. Every Cilium agent has this right, so control of any node is enough. Only a service that checks the names of its callers (see "Give the Rings Names") does not depend on this copy.
+- Names help only the services that check them. Nobody can take a certificate back: a pod that a flip has cut off keeps its last one for up to 5 minutes. Whoever controls a node gets the names of all pods on it. Whoever controls the node of the SPIRE server, or may run commands, create pods or tokens, or change ConfigMaps in `ring-spire`, can get every name. The flip compares the rules for the names with the signed ones, but not SPIRE itself, and does not wait until SPIRE follows.
 - The rules between the rings need Cilium 1.20 for now. Cilium calls the mutual authentication that they demand beta and incomplete, has deprecated it in 1.20 ([documentation](https://github.com/cilium/cilium/blob/v1.20.6/Documentation/network/servicemesh/mutual-authentication/mutual-authentication.rst)) and removes it in 1.21 ([cilium#50299](https://github.com/cilium/cilium/pull/50299)). The preview 1.21.0-pre.5 refuses to create or change such rules. Those already in the cluster still decide who may talk to whom, but nobody has to prove their identity any more. The flip refuses to run there. How long 1.20 will do and what can follow is in [`docs/cilium-1.21.md`](docs/cilium-1.21.md).
-- Only the approvals are signed with a post-quantum algorithm. An ordinary API server has classical certificates, and whether connections to it use a post-quantum key exchange depends on the versions on both sides. Mutual authentication does not encrypt the traffic between the rings; the bundle neither turns encryption on nor checks it.
+- Only the approvals are signed with a post-quantum algorithm. The certificates of an ordinary API server and those with the names of the rings are classical, and whether connections use a post-quantum key exchange depends on the versions on both sides. Mutual authentication does not encrypt the traffic between the rings; the bundle neither turns encryption on nor checks it. Only connections between services that check names are encrypted.
 - The Lean proofs are about the model. For the guard, they also cover the text of its expressions, but then rest on our own definitions of what CEL means and of what Kubernetes objects look like. The tests show that model, definitions and code agree on the inputs tried, not on all inputs. They run the compiled model and so trust Lean's compiler, too; the six kernels check only the proofs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
 - The proofs in `tests/test_cel_proofs.py` trust Google's verifier and Z3 instead. They compare each expression with one line of CEL, not with the Lean model. They cover lists of up to two entries and, for the rules about storage, the shipped expressions and an example with three storage classes, but not what the regular expressions match, nor the errors that the API server reports for missing fields. For these, there are only the Lean proofs and the tests.
 - The API server gives up on an expression that takes too much work, and refuses the write. It does that for a capability name of a million letters, for example. The proofs do not count the work.
