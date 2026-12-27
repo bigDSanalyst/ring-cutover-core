@@ -1,6 +1,6 @@
 # Design: what a third party can check after a flip (evidence bundles)
 
-As of 27 December 2026. Part of the bundle since v13.0.0. The commands are in the README, under "Keep the Evidence of a Flip".
+As of 27 December 2026. Part of the bundle since v13.0.0. The commands are under [Keep the Evidence of a Flip](../OPERATIONS.md#keep-the-evidence-of-a-flip) and [Verify an Evidence Chain](../EVIDENCE.md#verify-an-evidence-chain).
 
 After a flip, the operator holds a signed record and what the gate has printed. Later, an auditor or a second site may want to check, without access to the cluster, that the flip was approved as the rules demand. `formal/check_decision.py` can prove that, if someone hands over the right files with the right time and number. An evidence bundle keeps them together. To avoid a mix-up, the scripts and manifests of this repository are called "the release" here.
 
@@ -104,7 +104,7 @@ The scripts of the release are not in it, and neither is the list of trusted key
 
 The model needs nothing new: `check_decision.py` proves the decision, and the rest is ordinary code. `verify_bundle.py` has no second copy of the rules.
 
-`tests/test_bundle.py` runs in CI. It makes three flips through the gate against an imitation of a cluster, one of which fails, with the commands of the README. Then it changes the bundles. Some of these cases:
+`tests/test_bundle.py` runs in CI. It makes three flips through the gate against an imitation of a cluster, one of which fails, with the documented commands. Then it changes the bundles. Some of these cases:
 
 | Change | `verify_bundle.py` |
 |---|---|

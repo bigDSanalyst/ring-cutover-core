@@ -1,6 +1,6 @@
 # Design: storage for the rings
 
-As of 27 December 2026. Part of the bundle since v13.0.0. How to list a storage class is in the README, under "Give a Ring Storage".
+As of 27 December 2026. Part of the bundle since v13.0.0. How to list a storage class is under [Give a Ring Storage](../OPERATIONS.md#give-a-ring-storage).
 
 The network policies do not cover volumes, and until v12.7.0 a `PersistentVolume` could give a ring pod the files of its node. This page says which storage a ring may have, how the rules enforce that, what they break and what is proven about them.
 

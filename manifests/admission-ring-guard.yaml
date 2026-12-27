@@ -355,7 +355,7 @@ spec:
         - ring3-pii
         - ring4-edge
 ---
-# No storage class is listed, so no ring gets a new claim. The README says how to list one. The volume of a claim starts
+# No storage class is listed, so no ring gets a new claim. OPERATIONS.md says how to list one. The volume of a claim starts
 # empty, because a snapshot could come from another ring.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy

@@ -1,7 +1,7 @@
 {
   "title": "Isolated Rotation of Rings of Confinement: Core Release Bundle",
   "creators": [
-    { "name": "Maino, Nicholas Clifford" }
+    { "name": "Maino, Nicholas Clifford", "orcid": "0009-0007-6650-5879" }
   ],
   "license": "Apache-2.0",
   "description": "<p>Keeps the pods of a Kubernetes cluster in five separate zones (rings) and moves the access of the outermost ring from old pods to new ones, but only with a change that two approvers have signed (ML-DSA-87). Contains the network and admission policies, the gate that checks the signatures, a Lean 4 model of these rules with machine-checked proofs, and tests that compare the model with the real code.</p><p>AI-assisted.</p>",
