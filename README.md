@@ -12,6 +12,8 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - Disjoint post-consumption exit codes (`20 + flip exit`, capped at 255; see the table below) so flip failures after sequence consumption never collide with `0`, `1` (`GATE BLOCKED`) or `2` (`validate-cnp.sh` failed).
   - The gate prints the time and the last sequence number of its decision to stdout. If that fails because the log disk is full or its reader has gone, it stops before anything has changed.
   - Every input file is opened with `O_NOFOLLOW` and must be a regular file. Directory arguments may be symlinks, and so may an artifact that stays inside `--artifacts-dir`: its signed SHA-384 is what counts. The lock and state files are never written through a symlink.
+- **For the Approvers (`scripts/approve.py`):**
+  - `show` compares a record with the approver's own copy of the bundle, prints what else it says and writes the bytes to sign. `add` checks a signature and puts it into the record. In between, only the approver's token holds the key (see [Sign as an Approver](#sign-as-an-approver)).
 - **Admission Guard (`manifests/admission-ring-guard.yaml`):**
   - Its policies find the ring namespaces by their name, which nobody can change, not by a label that someone could take off.
   - `ring-label-integrity-guard` admits a pod only with the labels of its ring. It rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring. Outside `ring0-identity`, it also rejects automounted service account tokens and allows projected volumes only for `Secrets`, `ConfigMaps`, the downward API and trust bundles, so not for tokens or certificates.
@@ -74,13 +76,54 @@ quorum_signatures:                  # at least two approvers
   sig_b64: <base64>
 ```
 
-The approvers sign everything except `quorum_signatures`, as compact JSON with sorted keys, in ASCII (see `canonical_payload_bytes` in `cutover_gate.py`). This prints `manifests_sha384`:
+The approvers sign everything except `quorum_signatures`, as compact JSON with sorted keys, in ASCII ("Sign as an Approver" says how). This prints `manifests_sha384`:
 
 ```bash
 for f in manifests/*.yaml; do printf '%s\0' "${f##*/}"; cat "$f"; printf '\0'; done | sha384sum
 ```
 
 If a later version changes a field or its meaning, it also changes `schemaVersion`. So no gate reads a record in another way than its approvers meant it.
+
+## Sign as an Approver
+
+Each approver keeps their key in a token of their own: a smart card, a USB device or a hardware security module (HSM). The bundle never touches the key or sees a PIN: it writes the bytes to sign into a file and checks the signature that comes back. [`docs/pkcs11-boundary.md`](docs/pkcs11-boundary.md) says why, which tokens can do this and what it does not stop.
+
+This takes `pkcs11-tool` from OpenSC 0.27 or later with OpenSSL 3.5 or later, as in Ubuntu 26.04 (`apt install opensc python3-yaml`). The maker of the token says how to set it up and where its library is.
+
+**Once**, make the key inside the token, while a second person watches. The tool asks for the PIN.
+
+```bash
+MODULE=/path/to/library.so
+pkcs11-tool --module $MODULE --login --keypairgen --key-type ML-DSA-87 --label cutover --id 01 --always-auth
+pkcs11-tool --module $MODULE --login --list-objects --type privkey --id 01
+pkcs11-tool --module $MODULE --read-object --type pubkey --id 01 --output-file alice.der
+tail -c 2592 alice.der > alice.mldsa87.pub  # the key without the 22 bytes that say what kind of key it is
+sha384sum alice.mldsa87.pub
+```
+
+The second command has to print `Access: always authenticate, sensitive, always sensitive, never extractable, local`. Then the key was made in this token, has never been outside of it, and needs the PIN for each signature. The hash goes into `trusted_keys.json`, as in `{"alice": "<96 hex digits>", "bob": ...}`, and the second person compares it there. The file goes into the directory for `--pubkeys-dir`.
+
+**For each record**, use your own computer and your own copy of this bundle. Check it (see "Verify Bundle Integrity"), and then make the changes of your site in its `manifests/`, such as the new epoch. This compares `attestation.yaml` and the artifacts with it:
+
+```bash
+python3 scripts/approve.py --record attestation.yaml show --artifacts-dir artifacts > payload.bin
+```
+
+It stops if the manifests, the scripts or an artifact are not the same as yours. Otherwise it shows all else that the record says. Read that, and the artifacts. If you agree, sign it, and send back only `alice.sig`. The tool asks for the PIN twice, for the token and for this one signature:
+
+```bash
+pkcs11-tool --module $MODULE --login --sign --mechanism ML-DSA --id 01 --input-file payload.bin --output-file alice.sig
+```
+
+Whoever runs the gate puts the signature into the record. A signature with another key or for another record is refused:
+
+```bash
+python3 scripts/approve.py --record attestation.yaml add --approver alice --signature alice.sig --pubkeys-dir pubkeys
+```
+
+- **Nobody has to hurry.** If `expires_at` is the end of the planned window, the approvers can sign hours before. The gate accepts the record only in the last 15 minutes before that time.
+- **Have three approvers or more.** Two signatures are enough, and there is no backup of a key in a token. With only two, a lost token stops every flip until its owner has a new key.
+- **Both PINs of a token belong to its owner.** Whoever knows the one of its security officer can set a new user PIN and then sign.
 
 ## Give a Ring Storage
 
@@ -201,6 +244,7 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
+- **Approvers (`tests/test_approve.py`):** The gate accepts signatures that OpenSSL has made, but none with a context, with `HashML-DSA` or over a hash. `scripts/approve.py` refuses other manifests, scripts, artifacts and keys. Two approvers follow the commands under "Sign as an Approver" on Ubuntu 26.04, with their keys in the software token Kryoptic, until the gate accepts the record.
 - **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026"), pods in ring namespaces without their labels, claims of the cluster's default storage class and `PersistentVolumes` made by hand, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing, because a ring has a volume from before the guard or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in "If R0 and R2 May Differ" find and repair, live replay rejection, a restart of the Cilium agents while policies change, a flip that reports a policy added meanwhile, and storage for R1 from the test driver of Kubernetes: once its class is listed, a pod finds the file that another one has left, every other way to this storage is refused, and so is a flip as long as another class has the same name.
 
 ## Upgrade from v12.7.0
@@ -341,7 +385,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 - Both levels are Kubernetes' own code: the Lean model does not cover them, and their rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
 - The guard and the levels see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule. If they break `ring-label-integrity-guard`, any update to them is refused; if they break their level, a new image or a debug container; if they break `ring-capability-guard`, only a debug container.
 - Attestation signatures bind the manifests, the `[run]` artifacts and the three scripts of a cutover, but the gate cannot vouch for itself: whoever can change `cutover_gate.py` can also remove its checks. Only a check from outside finds that (see "Check a Decision of the Gate" and "Verify Bundle Integrity"). `bash`, Python, PyYAML, `liboqs`, `yq` and `kubectl` are not covered at all. There is a [design for an evidence bundle](docs/evidence-bundles.md) that packages one flip so a third party can check it offline and in order, but it is not part of the bundle yet.
-- The gate checks an approval against a trusted public key. It cannot tell where the matching private key is kept, a file or a hardware token, nor whether an approver has read what they signed, nor whether two approver names are two people or two keys in one place; in a trial, one token holding two keys under two names was accepted as two approvers. There is a [design for keeping the approvers' keys in hardware tokens](docs/pkcs11-boundary.md), but it is not part of the bundle yet.
+- The gate checks an approval against a trusted public key. It cannot tell where the matching private key is kept, a file or a hardware token, nor whether an approver has read what they signed, nor whether two approver names are two people or two keys in one place; in a trial, one token holding two keys under two names was accepted as two approvers. "Sign as an Approver" says how to keep the key in a hardware token, and what a second person has to look at. Its commands have been tried with software tokens, but not with hardware.
 - `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository. What proves its origin is the attestation that GitHub issues for the release.
 - The drift check reads one object after the other, before the flip and again after it. A change that is undone before the second check, or made after it, goes unnoticed. Each JSON-patch is atomic for its own policy only.
 
