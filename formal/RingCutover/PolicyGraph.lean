@@ -57,8 +57,8 @@ structure Container where
   droppedCaps : List String
   image : String
 
-/-- `projected` lists the sources of its projected volumes by kind. Kubernetes allows each source one kind.
-`imageVolumes` lists the images that it mounts as volumes. -/
+/-- `volumes` lists its volumes by type. `projected` lists the sources of its projected volumes by kind. Kubernetes allows
+each volume one type and each source one kind. `imageVolumes` lists the images that it mounts as volumes. -/
 structure Pod where
   ring : Ring
   ringLabel : Option String
@@ -66,6 +66,7 @@ structure Pod where
   automountToken : Option Bool
   projected : List String
   imageVolumes : List String
+  volumes : List String
   hostNetwork : Bool
   hostPID : Bool
   hostIPC : Bool
@@ -276,7 +277,7 @@ def admitsImages (old : Option Pod) (new : Pod) : Bool :=
 
 /-- The pod after an update, which has no effect if the guard refuses it. -/
 def Pod.update (p new : Pod) : Pod :=
-  if admitsImages (some p) new then { new with imageVolumes := p.imageVolumes } else p
+  if admitsImages (some p) new then { new with volumes := p.volumes, imageVolumes := p.imageVolumes } else p
 
 /-- Updates bring only pinned images into a pod. Any others were there from the start. -/
 theorem only_pinned_images_are_new (updates : List Pod) (p : Pod) (image : String)

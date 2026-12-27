@@ -77,23 +77,23 @@ def parseContainers (s : String) : Option (List Container) :=
            addedCaps := parseNames added, droppedCaps := parseNames dropped, image := ":".intercalate image }
 
 def parsePod : List String -> Option Pod
-  | [ring, ringLabel, epochLabel, token, projected, imageVolumes, flags, containers, initContainers,
+  | [ring, ringLabel, epochLabel, token, projected, imageVolumes, volumes, flags, containers, initContainers,
      ephemeralContainers] => do
     let [hostNetwork, hostPID, hostIPC, hostPath] <- parseBits flags | none
     let automountToken <- if token == "-" then some none else (parseBool token).map some
     some {
       ring := (<- parseRing ring), ringLabel := parseLabel ringLabel,
       epochLabel := parseLabel epochLabel, automountToken, projected := parseNames projected,
-      imageVolumes := parseNames imageVolumes, hostNetwork, hostPID, hostIPC, hostPath,
+      imageVolumes := parseNames imageVolumes, volumes := parseNames volumes, hostNetwork, hostPID, hostIPC, hostPath,
       containers := (<- parseContainers containers), initContainers := (<- parseContainers initContainers),
       ephemeralContainers := (<- parseContainers ephemeralContainers) }
   | _ => none
 
 /-- A new pod, or a pod after an update and then the same pod before it. The answer has one word per guard. -/
 def evalAdmit (fields : List String) : Option String := do
-  let pod <- parsePod (fields.take 10)
-  let old <- if fields.length = 10 then some none else (parsePod (fields.drop 10)).map some
-  some s!"{admits pod} {admitsCaps pod} {admitsImages old pod}"
+  let pod <- parsePod (fields.take 11)
+  let old <- if fields.length = 11 then some none else (parsePod (fields.drop 11)).map some
+  some s!"{admits pod} {admitsCaps pod} {admitsImages old pod} {admitsVolumes pod}"
 
 /-- `oldAccount` is absent for a new Secret. -/
 def evalSecret : List String -> Option String
@@ -215,6 +215,35 @@ def evalRun (fields : List String) : Option String := do
       | some (.bool false) => 'F'
       | _ => 'E')))
 
+/-- An entry of a site's list: namespace, storage class, driver and account. -/
+def readEntry (entry : Value) : Option Entry := do
+  let [ns, storageClass, driver, account] <- Cel.list Cel.str entry | none
+  some { ring := (<- parseRing ns), storageClass, driver, account }
+
+/-- The object before a write, `null` if it is new. -/
+def readBefore {A : Type} (read : Value -> Option A) : Value -> Option (Option A)
+  | .null => some none
+  | old => (read old).map some
+
+/-- `[entries, the claim before the write, the claim]` -/
+def evalClaim (fields : List String) : Option String := do
+  let .list [entries, old, new] <- readValue fields | none
+  some s!"{admitsClaim (<- Cel.list readEntry entries) (<- readBefore Cel.readClaim old) (<- Cel.readClaim new)}"
+
+/-- `[entries, who writes, the PersistentVolume before the write, the PersistentVolume]` -/
+def evalVolume (fields : List String) : Option String := do
+  let .list [entries, .str account, old, new] <- readValue fields | none
+  some s!"{admitsVolume (<- Cel.list readEntry entries) account (<- readBefore Cel.readPersistentVolume old)
+    (<- Cel.readPersistentVolume new)}"
+
+/-- `[entries, texts of ring-claim-guard, texts of ring-volume-guard]`: whether these texts mean the expressions that
+the theorems are about. -/
+def evalSite (fields : List String) : Option String := do
+  let .list [entries, claims, volumes] <- readValue fields | none
+  let entries <- Cel.list readEntry entries
+  some s!"{(<- Cel.list Cel.str claims).map Cel.parse = [some (Cel.claimExpr entries), Cel.parse Cel.attributesRule] &&
+    (<- Cel.list Cel.str volumes).map Cel.parse = [some (Cel.volumeExpr entries), Cel.parse Cel.mountOptionsRule]}"
+
 def showBits (bits : List Bool) : String := String.ofList (bits.map fun b => if b then '1' else '0')
 
 def showLabel (label : Option String) : String := label.getD "-"
@@ -227,14 +256,15 @@ def showContainer (c : Container) : String :=
 
 def showContainers (l : List Container) : String := if l.isEmpty then "-" else ",".intercalate (l.map showContainer)
 
-/-- What the model gets to know about an object, as in the queries `ADMIT`, `SECRET` and `RELABEL`. -/
+/-- What the model gets to know about an object, for a pod, a Secret or labels as in the queries `ADMIT`, `SECRET` and
+`RELABEL`. -/
 def evalRead : List String -> Option String
   | "pod" :: fields => do
     let pod <- Cel.readPod (<- readValue fields)
     some ("\t".intercalate [
       pod.ring.ns, showLabel pod.ringLabel, showLabel pod.epochLabel,
       (pod.automountToken.map fun b => showBits [b]).getD "-", showNames pod.projected, showNames pod.imageVolumes,
-      showBits [pod.hostNetwork, pod.hostPID, pod.hostIPC, pod.hostPath], showContainers pod.containers,
+      showNames pod.volumes, showBits [pod.hostNetwork, pod.hostPID, pod.hostIPC, pod.hostPath], showContainers pod.containers,
       showContainers pod.initContainers, showContainers pod.ephemeralContainers])
   | "secret" :: fields => do
     let (ring, secret) <- Cel.readSecret (<- readValue fields)
@@ -242,6 +272,13 @@ def evalRead : List String -> Option String
   | "labels" :: fields => do
     let (ring, epoch) <- Cel.readLabels (<- readValue fields)
     some s!"{showLabel ring}\t{showLabel epoch}"
+  | "claim" :: fields => do
+    let claim <- Cel.readClaim (<- readValue fields)
+    some s!"{claim.ring.ns}\t{showLabel claim.storageClass}\t{showBits [claim.copied]}\t{showLabel claim.attributesClass}"
+  | "volume" :: fields => do
+    let volume <- Cel.readPersistentVolume (<- readValue fields)
+    some ("\t".intercalate [showLabel volume.claimNamespace, showLabel volume.storageClass, showLabel volume.driver,
+      showNames volume.mountOptions])
   | _ => none
 
 def evalLine (line : String) : Option String :=
@@ -251,6 +288,9 @@ def evalLine (line : String) : Option String :=
   | "ADMIT" :: fields => evalAdmit fields
   | "SECRET" :: fields => evalSecret fields
   | "RELABEL" :: fields => evalRelabel fields
+  | "CLAIM" :: fields => evalClaim fields
+  | "VOLUME" :: fields => evalVolume fields
+  | "SITE" :: fields => evalSite fields
   | "ACCEPTS" :: fields => evalAccepts fields
   | "STEP" :: fields => evalStep fields
   | "GUARD" :: fields => evalGuard fields

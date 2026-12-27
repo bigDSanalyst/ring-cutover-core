@@ -39,7 +39,7 @@ drift_check() {
   python3 - "$MANIFESTS_DIR" "$@" <<'PY'
 import sys
 sys.path = [p for p in sys.path if p]  # no imports from the current directory: nobody has signed a yaml.py there
-import copy, json, pathlib, subprocess, yaml
+import copy, json, pathlib, re, subprocess, yaml
 
 class _StrictLoader(yaml.SafeLoader):
     pass
@@ -103,7 +103,7 @@ for key, disk_spec in disk_cnps.items():
         print(f"ERROR: live CNP {key[0]}/{key[1]} drifted from signed manifests!", file=sys.stderr)
         sys.exit(4)
 
-# Live default-deny NetworkPolicy, Namespace label and admission guard checks
+# Live default-deny NetworkPolicy, Namespace label, admission guard and storage checks
 def drift(msg):
     print(f"ERROR: {msg}", file=sys.stderr)
     sys.exit(4)
@@ -114,7 +114,7 @@ def kget(*args):
     except subprocess.CalledProcessError:
         drift(f"kubectl {' '.join(args)} failed")
 
-disk_np, disk_ns, disk_vaps, disk_vapbs = set(), {}, {}, {}
+disk_np, disk_ns, disk_vaps, disk_vapbs, disk_classes = set(), {}, {}, {}, {}
 for p in sorted(mdir.glob("*.yaml")):
     for doc in _strict_load_all(p.read_text(encoding="utf-8")):
         if not isinstance(doc, dict):
@@ -127,8 +127,10 @@ for p in sorted(mdir.glob("*.yaml")):
             disk_vaps[doc["metadata"]["name"]] = doc["spec"]
         elif doc.get("kind") == "ValidatingAdmissionPolicyBinding":
             disk_vapbs[doc["metadata"]["name"]] = doc["spec"]
-if not disk_vaps or not disk_vapbs:
-    drift("signed manifests carry no ValidatingAdmissionPolicy/Binding")
+        elif doc.get("kind") == "StorageClass":
+            disk_classes[doc["metadata"]["name"]] = doc
+if "ring-volume-guard" not in disk_vaps or not disk_vapbs:
+    drift("signed manifests carry no ValidatingAdmissionPolicy/Binding, or none for volumes")
 
 live_np = set()
 for ns in RING_NS:
@@ -160,9 +162,33 @@ for name, disk in disk_vaps.items():
         drift(f"live ValidatingAdmissionPolicy {name} drifted from signed manifests")
 
 for name, disk in disk_vapbs.items():
-    if kget("get", "validatingadmissionpolicybinding", name).get("spec") != {
-            **disk, "matchResources": {**DEFAULTS, **disk["matchResources"]}}:
+    want = {k: {**DEFAULTS, **v} if k == "matchResources" else v for k, v in disk.items()}
+    if kget("get", "validatingadmissionpolicybinding", name).get("spec") != want:
         drift(f"live ValidatingAdmissionPolicyBinding {name} drifted from signed manifests")
+
+# The rules let nobody make another volume for a ring. But one from before could show anything: a folder of the node, or the
+# files of another ring. So each has to be of a storage class and a driver that the signed rule lists for this ring, with the
+# mount options of the class, as if it had been made under the rules. There are no exceptions.
+def settings(storage_class):
+    return {k: v for k, v in storage_class.items() if k not in ("apiVersion", "kind", "metadata") and v not in (None, [], {})}
+
+for name, disk in disk_classes.items():
+    if settings(kget("get", "storageclasses.storage.k8s.io", name)) != {
+            "reclaimPolicy": "Delete", "volumeBindingMode": "Immediate", **settings(disk)}:
+        drift(f"live StorageClass {name} drifted from signed manifests")
+
+entries = re.findall(r"r == '(\S+)' && object\.spec\.storageClassName == '(\S+)' && object\.spec\.csi\.driver == '(\S+)' &&",
+                     " ".join(disk_vaps["ring-volume-guard"]["validations"][0]["expression"].split()))
+strange = []
+for volume in kget("get", "persistentvolumes")["items"]:
+    spec = volume["spec"]
+    claim, name = spec.get("claimRef") or {}, spec.get("storageClassName")
+    if claim.get("namespace") in RING_NS and (
+            (claim["namespace"], name, (spec.get("csi") or {}).get("driver")) not in entries
+            or (spec.get("mountOptions") or []) != (disk_classes[name].get("mountOptions") or [])):
+        strange.append(f"{volume['metadata']['name']} for {claim['namespace']}/{claim.get('name')}")
+if strange:
+    drift(f"the rings have volumes that no storage class listed in ring-volume-guard can have made: {strange}")
 
 # All of this can be right and the rules still not be in force: in audit mode, Cilium only logs; pods that are older than
 # Cilium have no rules; 1.20.2 to 1.20.4 can lose those of a pod for good if an agent restarts while any policy changes

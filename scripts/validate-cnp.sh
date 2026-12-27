@@ -5,6 +5,8 @@
 #   - Top-level key allowlist (blocks specs: plural on CNPs)
 #   - Exact Namespace labels: ring and pod-security.kubernetes.io/enforce (blocks weaker levels, enforce-version, etc.)
 #   - Strict ValidatingAdmissionPolicy & Binding checks (blocks matchConditions, matchLabels)
+#   - Storage: reads the entries from the rule about volumes, writes both rules that depend on them anew and compares; exactly
+#     one entry for each signed StorageClass, and none without
 #   - Strict per-direction CNP rule-key allowlists (blocks fromNodes/toNodes/icmps/etc.)
 #   - Exact (port, protocol) allowlists (blocks endPort & protocol wildcards)
 #   - Strict single-toPorts L7 DNS lock (blocks extra toPorts, matchName, http rules)
@@ -51,6 +53,7 @@ python3 - "$DIR" <<'PY' || fail=1
 import sys
 sys.path = [p for p in sys.path if p]  # no imports from the current directory: nobody has signed a yaml.py there
 import pathlib
+import re
 import stat
 import os
 import yaml
@@ -103,14 +106,18 @@ ALLOWED_KINDS = {
     "CiliumNetworkPolicy",
     "ValidatingAdmissionPolicy",
     "ValidatingAdmissionPolicyBinding",
+    "StorageClass",
 }
 ALLOWED_TOP_KEYS = {"apiVersion", "kind", "metadata", "spec"}
+STORAGE_CLASS_TOP_KEYS = {"apiVersion", "kind", "metadata", "provisioner", "parameters", "reclaimPolicy", "mountOptions",
+                          "allowVolumeExpansion", "volumeBindingMode", "allowedTopologies"}
 API_VERSION_FOR_KIND = {
     "Namespace": "v1",
     "NetworkPolicy": "networking.k8s.io/v1",
     "CiliumNetworkPolicy": "cilium.io/v2",
     "ValidatingAdmissionPolicy": "admissionregistration.k8s.io/v1",
     "ValidatingAdmissionPolicyBinding": "admissionregistration.k8s.io/v1",
+    "StorageClass": "storage.k8s.io/v1",
 }
 META_KEYS_FOR_KIND = {
     "Namespace": {"name", "labels"},
@@ -118,6 +125,7 @@ META_KEYS_FOR_KIND = {
     "CiliumNetworkPolicy": {"name", "namespace"},
     "ValidatingAdmissionPolicy": {"name"},
     "ValidatingAdmissionPolicyBinding": {"name"},
+    "StorageClass": {"name"},
 }
 seen_objects = set()
 ALLOWED_CNP_SPEC_KEYS = {"endpointSelector", "ingress", "egress"}
@@ -187,10 +195,42 @@ RELABEL_GUARD_EXPRS = [
     "['ring', 'epoch'].all(l, request.operation == 'CREATE' ? !has(object.metadata.labels) || !(l in object.metadata.labels) : (has(object.metadata.labels) && l in object.metadata.labels ? object.metadata.labels[l] : '/') == (has(oldObject.metadata.labels) && l in oldObject.metadata.labels ? oldObject.metadata.labels[l] : '/'))",
 ]
 
+POD_VOLUME_GUARD_EXPRS = [
+    "!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.configMap) || has(v.downwardAPI) || has(v.emptyDir) || has(v.ephemeral) || has(v.image) || has(v.persistentVolumeClaim) || has(v.projected) || has(v.secret))",
+]
+
+# An entry says which account makes the volumes of which storage class for which ring, and with which driver. All entries stand
+# in the first rule of ring-volume-guard. No value contains a quote, a backslash or a space, which could change what the rule
+# means without changing what is read here.
+ENTRY = re.compile(r"\(r == '([^'\\\s]+)' && object\.spec\.storageClassName == '([^'\\\s]+)' && "
+                   r"object\.spec\.csi\.driver == '([^'\\\s]+)' && request\.userInfo\.username == '([^'\\\s]+)'\)")
+
+def storage_exprs(entries):
+    """The expressions of the two policies that depend on the entries."""
+    rings = "[" + ", ".join(f"'{ns}'" for ns in RING_FOR_NS) + "]"
+    claim = "request.operation == 'UPDATE'"
+    volume = "request.operation == 'UPDATE' && has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) && oldObject.spec.claimRef.namespace == r"
+    if entries:
+        asked = " || ".join(f"(object.metadata.namespace == '{ns}' && object.spec.storageClassName == '{sc}')" for ns, sc, _, _ in entries)
+        made = " || ".join(f"(r == '{ns}' && object.spec.storageClassName == '{sc}' && object.spec.csi.driver == '{driver}' && request.userInfo.username == '{account}')" for ns, sc, driver, account in entries)
+        claim += f" || (has(object.spec.storageClassName) && ({asked}) && !has(object.spec.dataSource) && !has(object.spec.dataSourceRef))"
+        volume = f"({volume}) || (request.operation == 'CREATE' && has(object.spec.csi) && has(object.spec.storageClassName) && ({made}))"
+    return {
+        "ring-claim-guard": [
+            claim,
+            "!has(object.spec.volumeAttributesClassName) || (request.operation == 'UPDATE' && has(oldObject.spec.volumeAttributesClassName) && object.spec.volumeAttributesClassName == oldObject.spec.volumeAttributesClassName)",
+        ],
+        "ring-volume-guard": [
+            f"{rings}.all(r, (has(object.spec.claimRef) && has(object.spec.claimRef.namespace) && object.spec.claimRef.namespace == r) == ({volume}))",
+            f"request.operation == 'CREATE' || !has(object.spec.claimRef) || !has(object.spec.claimRef.namespace) || !(object.spec.claimRef.namespace in {rings}) || (has(object.spec.mountOptions) == has(oldObject.spec.mountOptions) && (!has(object.spec.mountOptions) || object.spec.mountOptions == oldObject.spec.mountOptions))",
+        ],
+    }
+
 def vap_rule(operations, resources):
     return {"apiGroups": [""], "apiVersions": ["v1"], "operations": operations, "resources": resources}
 
-# ValidatingAdmissionPolicy -> its resourceRules and CEL expressions. The binding of each is called <policy>-binding.
+# ValidatingAdmissionPolicy -> its resourceRules and CEL expressions (None: see storage_exprs). The binding of each is called
+# <policy>-binding.
 EXPECTED_VAPS = {
     "ring-label-integrity-guard": ([vap_rule(["CREATE", "UPDATE"], ["pods", "pods/ephemeralcontainers"])], POD_GUARD_EXPRS),
     "ring-secret-guard": ([vap_rule(["CREATE", "UPDATE"], ["secrets"])], SECRET_GUARD_EXPRS),
@@ -199,10 +239,14 @@ EXPECTED_VAPS = {
     "ring-image-guard": ([vap_rule(["CREATE", "UPDATE"], ["pods", "pods/ephemeralcontainers"])], IMAGE_GUARD_EXPRS),
     "ring-relabel-guard": ([vap_rule(["UPDATE"], ["pods", "pods/*"]), vap_rule(["CREATE"], ["pods/binding", "bindings"])],
                            RELABEL_GUARD_EXPRS),
+    "ring-pod-volume-guard": ([vap_rule(["CREATE"], ["pods"])], POD_VOLUME_GUARD_EXPRS),
+    "ring-claim-guard": ([vap_rule(["CREATE", "UPDATE"], ["persistentvolumeclaims"])], None),
+    "ring-volume-guard": ([vap_rule(["CREATE", "UPDATE"], ["persistentvolumes"])], None),
 }
-# What every binding covers: the ring namespaces, by the label that the API server sets itself.
-GUARDED_NAMESPACES = {"namespaceSelector": {"matchExpressions": [
-    {"key": "kubernetes.io/metadata.name", "operator": "In", "values": list(RING_FOR_NS)}]}}
+# What a binding covers: the ring namespaces, by the label that the API server sets itself. A PersistentVolume has no
+# namespace, so the binding of ring-volume-guard covers them all.
+GUARDED_NAMESPACES = {"matchResources": {"namespaceSelector": {"matchExpressions": [
+    {"key": "kubernetes.io/metadata.name", "operator": "In", "values": list(RING_FOR_NS)}]}}}
 R4_INGRESS_POLICY_FOR_NS = {
     "ring0-identity": "r0-allow-r4-edge",
     "ring2-inventory": "r2-allow-r4-edge",
@@ -232,6 +276,7 @@ found_ns = {}
 found_dd = set()
 r4_ingress_epochs = {}
 found_vaps, found_vapbs = set(), set()
+found_storage_exprs, storage_classes = {}, {}
 
 for p in sorted(DIR.glob("*.yaml")):
     raw_text = _read_text_nofollow(p)
@@ -249,11 +294,11 @@ for p in sorted(DIR.glob("*.yaml")):
         if not isinstance(doc, dict):
             fail_msg(f"{p.name}: non-mapping YAML document")
             continue
-        extra_top = set(doc.keys()) - ALLOWED_TOP_KEYS
+        kind = doc.get("kind")
+        extra_top = set(doc.keys()) - (STORAGE_CLASS_TOP_KEYS if kind == "StorageClass" else ALLOWED_TOP_KEYS)
         if extra_top:
             fail_msg(f"{p.name}: forbidden top-level keys {sorted(extra_top)} (e.g. specs: plural)")
             continue
-        kind = doc.get("kind")
         if kind not in ALLOWED_KINDS:
             fail_msg(f"{p.name}: forbidden Kubernetes kind {kind!r}")
             continue
@@ -316,7 +361,9 @@ for p in sorted(DIR.glob("*.yaml")):
             if not isinstance(mc, dict) or set(mc.keys()) != {"resourceRules"} or mc.get("resourceRules") != want_rules:
                 fail_msg(f"{p.name}: {name} matchConstraints must be exactly {want_rules}")
             got_exprs = [norm(v.get("expression", "")) for v in (spec.get("validations") or []) if isinstance(v, dict)]
-            if got_exprs != want_exprs:
+            if want_exprs is None:
+                found_storage_exprs[name] = got_exprs
+            elif got_exprs != want_exprs:
                 fail_msg(f"{p.name}: {name} CEL expressions do not match required rules")
             found_vaps.add(name)
 
@@ -325,15 +372,22 @@ for p in sorted(DIR.glob("*.yaml")):
             if policy not in EXPECTED_VAPS or name == policy:
                 fail_msg(f"{p.name}: unexpected ValidatingAdmissionPolicyBinding {name!r}")
                 continue
-            if set(spec.keys()) != {"policyName", "validationActions", "matchResources"}:
+            covered = {} if policy == "ring-volume-guard" else GUARDED_NAMESPACES
+            if set(spec.keys()) != {"policyName", "validationActions", *covered}:
                 fail_msg(f"{p.name}: Binding spec keys must be exact (got {sorted(spec.keys())})")
             if spec.get("policyName") != policy:
                 fail_msg(f"{p.name}: Binding must reference {policy}")
             if spec.get("validationActions") != ["Deny"]:
                 fail_msg(f"{p.name}: Binding must use validationActions: [Deny]")
-            if spec.get("matchResources") != GUARDED_NAMESPACES:
-                fail_msg(f"{p.name}: Binding matchResources must be exactly {GUARDED_NAMESPACES}")
+            if spec.get("matchResources") != covered.get("matchResources"):
+                fail_msg(f"{p.name}: Binding must cover exactly {covered or 'everything, without matchResources'}")
             found_vapbs.add(policy)
+
+        elif kind == "StorageClass":
+            # `${pvc.name}` and the like: whoever writes a claim would choose what the driver takes, such as a Secret.
+            if "${" in str(doc.get("parameters")):
+                fail_msg(f"{p.name}: StorageClass {name!r} must not have ${{...}} in its parameters")
+            storage_classes[name] = doc.get("provisioner")
 
         elif kind == "CiliumNetworkPolicy":
             if ns not in RING_FOR_NS:
@@ -453,6 +507,22 @@ if found_dd != set(DEFAULT_DENY_FOR_NS.keys()):
     fail_msg(f"missing standard NetworkPolicy default-deny for: {sorted(set(DEFAULT_DENY_FOR_NS.keys()) - found_dd)}")
 if missing := sorted(set(EXPECTED_VAPS) - (found_vaps & found_vapbs)):
     fail_msg(f"missing ValidatingAdmissionPolicy or Binding: {missing}")
+
+entries = ENTRY.findall(" ".join(found_storage_exprs.get("ring-volume-guard", [])))
+for policy, exprs in storage_exprs(entries).items():
+    if policy in found_storage_exprs and found_storage_exprs[policy] != exprs:
+        fail_msg(f"{policy} CEL expressions do not match required rules. With the {len(entries)} entries found in ring-volume-guard, they are:")
+        for expr in exprs:
+            print(f"    {expr}", file=sys.stderr)
+for ns, storage_class, driver, account in entries:
+    if ns not in RING_FOR_NS:
+        fail_msg(f"storage class {storage_class!r} is listed for {ns!r}, which is no ring namespace")
+    if storage_classes.get(storage_class) != driver:
+        fail_msg(f"storage class {storage_class!r} is listed with the driver {driver!r}, but there is no signed StorageClass with this name and provisioner")
+for storage_class in storage_classes:
+    if (count := sum(entry[1] == storage_class for entry in entries)) != 1:
+        fail_msg(f"StorageClass {storage_class!r} must be listed exactly once in ring-volume-guard, for one ring (found {count})")
+
 if set(r4_ingress_epochs.keys()) != set(R4_INGRESS_POLICY_FOR_NS.keys()):
     fail_msg(f"missing r4-edge ingress policy in: {sorted(set(R4_INGRESS_POLICY_FOR_NS.keys()) - set(r4_ingress_epochs.keys()))}")
 elif len(set(r4_ingress_epochs.values())) != 1:

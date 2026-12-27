@@ -26,14 +26,14 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from random_cel import Expressions, random_object
-from test_cutover_gate import GUARDS, MANIFESTS, RELABEL_GUARD, SECRET_GUARD
+from test_cutover_gate import CLAIM_GUARD, MANIFESTS, RELABEL_GUARD, SECRET_GUARD, VOLUME_GUARD, needs_yq
 from test_formal import (
-    ADMITTED_CAPS, BLOCKED_CAPS, DROPS, EPOCHS, NOT_PINNED, PINNED, POD_GUARDS, RING_OF_NS, admit_query, lean, line,
-    manifest_docs, pod_fields, read_by_lean)
+    ACCOUNTS, ADMITTED_CAPS, BLOCKED_CAPS, CLASSES, DRIVERS, DROPS, EPOCHS, NOT_PINNED, PINNED, POD_GUARDS, RING_OF_NS,
+    admit_query, claim_fields, lean, line, manifest_docs, pod_fields, random_entries, read_by_lean, site_manifests, volume_fields)
 
 # The oldest version in the live test, with a feature that newer ones have switched on, and the newest there is.
 SERVERS = {"v1.34.11": ["--feature-gates=ImageVolume=true"], "v1.38.0": []}
-PODS, SECRETS = 2000, 200
+PODS, SECRETS, CLAIMS, VOLUMES = 2000, 200, 200, 400
 # Ways to write to a pod. Most policies look at the first two, so they come more often.
 WAYS = (*("pods", "pods/ephemeralcontainers") * 2, "pods/status", "pods/resize", "pods/binding", "bindings")
 ACCOUNT, TOKEN_TYPE = "kubernetes.io/service-account.name", "kubernetes.io/service-account-token"
@@ -44,6 +44,12 @@ LABELS = {"ring": (None, None, "", "rogue", *RING_OF_NS.values()), "epoch": (Non
 SOURCES = {"secret": {"name": "s"}, "configMap": {"name": "c"}, "downwardAPI": {}, "futureKind": {},
            "clusterTrustBundle": {"name": "b", "path": "bundle"}, "serviceAccountToken": {"path": "token"},
            "podCertificate": {"signerName": "x.example/y", "keyType": "ED25519", "credentialBundlePath": "certificate"}}
+CLAIM_TEMPLATE = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}
+NFS = {"server": "192.0.2.1", "path": "/"}
+# What a claim's volume may be filled from.
+DATA = ({"dataSource": {"kind": "PersistentVolumeClaim", "name": "x"}},
+        {"dataSource": {"apiGroup": "snapshot.storage.k8s.io", "kind": "VolumeSnapshot", "name": "x"}},
+        {"dataSourceRef": {"apiGroup": "x.example", "kind": "Any", "name": "x"}})
 # For the random expressions: how many policies, expressions in each, and writes to each. Objects of kind `Thing` may have any
 # fields.
 POLICIES, EXPRESSIONS, WRITES = 40, 30, 20
@@ -64,7 +70,8 @@ def wait_until(done, seconds=60):
 
 @pytest.fixture(params=SERVERS)
 def api(request, tmp_path):
-    """Sends a request to a new API server and returns the status, the object in the answer and the warnings.
+    """Sends a request to a new API server, as this user if one is given, and returns the status, the object in the answer and
+    the warnings.
 
     It has the default settings, but does not ask the Pod Security levels: they would refuse most of these pods first.
     """
@@ -88,9 +95,9 @@ def api(request, tmp_path):
         *SERVERS[request.param]]}
     connection = None
 
-    def call(method, path, body=None):
+    def call(method, path, body=None, user=None):
         connection.request(method, path, body and json.dumps(body), {
-            "Authorization": "Bearer token", "Content-Type": "application/json"})
+            "Authorization": "Bearer token", "Content-Type": "application/json"} | ({"Impersonate-User": user} if user else {}))
         with connection.getresponse() as response:
             return response.status, json.load(response), response.headers.get_all("Warning", [])
 
@@ -120,8 +127,8 @@ def api(request, tmp_path):
 
 
 # ---------- Random objects and writes ----------
-# The weights: in every run, each rule of the guard has about ten writes or more that break this rule and no other. If they
-# were few, a fault in the rule could go unnoticed.
+# The weights: in every run, each rule of the guard has about ten writes or more that break this rule and no other, except for
+# `hostPath`, which two rules refuse. If they were few, a fault in the rule could go unnoticed.
 
 def random_namespace(rng):
     """R4 more often than the others: only its pods have an epoch."""
@@ -157,7 +164,8 @@ def random_volume(rng):
     sources = [{source: SOURCES[source]} for source in rng.sample(list(SOURCES), rng.choice((0, 1, 1, 2)))]
     kind, value = rng.choice((
         ("emptyDir", {}), ("hostPath", {"path": "/"}), ("image", {"reference": rng.choice((*PINNED, *NOT_PINNED))}),
-        *[("projected", {"sources": sources})] * 3))
+        ("persistentVolumeClaim", {"claimName": "c"}), ("ephemeral", {"volumeClaimTemplate": {"spec": CLAIM_TEMPLATE}}),
+        ("csi", {"driver": "x.example"}), ("nfs", NFS), *[("projected", {"sources": sources})] * 6))
     return {"name": f"v{rng.randrange(10**9)}", kind: value}
 
 
@@ -213,6 +221,56 @@ def random_write(rng, old, ways=WAYS):
     return "CREATE" if "target" in new else "UPDATE", resource, new
 
 
+def random_claim(rng, entries):
+    """One that the guard admits at a site with these entries, with up to two random changes."""
+    ns, storage_class, _, _ = rng.choice(entries)
+    meta, spec = {"namespace": ns}, CLAIM_TEMPLATE | {"storageClassName": storage_class, "volumeName": "v"}
+    for _ in range(rng.choice((0, 1, 1, 1, 2))):
+        rng.choice((
+            lambda: meta.update(namespace=random_namespace(rng)),
+            lambda: meta.update(annotations={"volume.beta.kubernetes.io/storage-class": rng.choice(CLASSES)}),
+            *[lambda: spec.update(storageClassName=rng.choice((None, "", *CLASSES)))] * 2,
+            lambda: spec.update(volumeAttributesClassName=rng.choice(("", "x"))),
+            lambda: spec.update({"dataSource": None, "dataSourceRef": None} | rng.choice(DATA))))()
+    return {"kind": "PersistentVolumeClaim", "metadata": meta, "spec": spec}
+
+
+def change_persistent_volume(rng, spec):
+    namespace = rng.choice((*RING_OF_NS, "default", None))
+    rng.choice((
+        *[lambda: spec.update(claimRef={"name": "c", "namespace": namespace} if rng.random() < 0.9 else None)] * 2,
+        lambda: spec.update(mountOptions=rng.choice((None, [], ["hard"], ["hard", "ip=192.0.2.1"]))),
+        lambda: spec.update(storageClassName=rng.choice((None, *CLASSES)))))()
+
+
+def random_persistent_volume(rng, entries):
+    """As `random_claim`, and who makes it. One in four is for another namespace than those of the rings."""
+    ns, storage_class, driver, account = rng.choice(entries)
+    source = rng.choice((*[{"csi": {"driver": driver}}] * 4, {"csi": {"driver": rng.choice(DRIVERS)}}, {"nfs": NFS}))
+    spec = CLAIM_TEMPLATE | {"capacity": {"storage": "1Gi"}, "storageClassName": storage_class} | source
+    spec.pop("resources")
+    spec.update(claimRef={"name": "c", "namespace": rng.choice((ns, ns, ns, "default"))}, mountOptions=rng.choice((None, ["hard"])))
+    if "csi" in spec:
+        spec["csi"]["volumeHandle"] = "x"
+    for _ in range(rng.choice((0, 0, 1, 1, 2))):
+        change_persistent_volume(rng, spec)
+    return {"kind": "PersistentVolume", "metadata": {}, "spec": spec}, account if rng.random() < 0.8 else rng.choice(ACCOUNTS)
+
+
+def random_storage_write(rng, old):
+    """A random write to a stored claim or PersistentVolume: the resource and what to send."""
+    new, resource = copy.deepcopy(old), stored_as(old)
+    meta, spec, changes = new["metadata"], new["spec"], [lambda: relabel(rng, new)]
+    if resource == "persistentvolumes":
+        changes += [lambda: change_persistent_volume(rng, spec)] * 4
+    elif new["status"]["phase"] == "Bound":
+        changes += [lambda: spec.update(volumeAttributesClassName=rng.choice("xy"))] * 2
+    elif "storageClassName" not in spec and "annotations" not in meta:  # Kubernetes sets the default class later, too.
+        changes += [lambda: spec.update(storageClassName=rng.choice(CLASSES))]
+    rng.choice(changes)()
+    return f"{resource}/status" if rng.random() < 0.2 else resource, new
+
+
 # ---------- Both sides ----------
 
 def secret_fields(secret):
@@ -256,21 +314,23 @@ def asked(operation, resource):
 
 
 def stored_as(obj):
-    return "secrets" if "type" in obj else "pods"
+    kinds = {"PersistentVolumeClaim": "persistentvolumeclaims", "PersistentVolume": "persistentvolumes"}
+    return kinds.get(obj.get("kind"), "secrets" if "type" in obj else "pods")
 
 
 def path_of(resource, obj, name=""):
     kind, _, part = resource.partition("/")
-    return f"/api/v1/namespaces/{obj['metadata']['namespace']}/{kind}/{name}/{part}".rstrip("/")
+    namespace = f"namespaces/{obj['metadata']['namespace']}/" if "namespace" in obj["metadata"] else ""
+    return f"/api/v1/{namespace}{kind}/{name}/{part}".rstrip("/")
 
 
-def send(api, operation, resource, obj, options=""):
+def send(api, operation, resource, obj, options="", user=None):
     name = obj["metadata"]["name"] if operation == "UPDATE" or resource == "pods/binding" else ""
-    return api("PUT" if operation == "UPDATE" else "POST", path_of(resource, obj, name) + options, obj)
+    return api("PUT" if operation == "UPDATE" else "POST", path_of(resource, obj, name) + options, obj, user)
 
 
 def accepted(answer):
-    assert answer[0] in (200, 201), answer
+    assert answer[0] in (200, 201), answer[1].get("message", answer)
     return answer[1]
 
 
@@ -283,6 +343,38 @@ def refused_by(answer):
     return found[1]
 
 
+def create_namespaces(api):
+    for namespace in manifest_docs("Namespace"):
+        accepted(api("POST", "/api/v1/namespaces", namespace))
+
+
+def stored(api, obj):
+    return api("GET", path_of(stored_as(obj), obj, obj["metadata"]["name"]))
+
+
+def ways_to_write(api, *kinds):
+    """Each operation and resource with which this API server lets someone write an object of these kinds."""
+    return {(operation, r["name"]) for r in accepted(api("GET", "/api/v1"))["resources"] if r["kind"] in kinds
+            for verb, operation in (("create", "CREATE"), ("update", "UPDATE"), ("patch", "UPDATE")) if verb in r["verbs"]}
+
+
+def check_guard(api, man, policies, cases, expected):
+    """Puts the guard of these manifests in place and sends every write. It has to refuse those that the model refuses, and no
+    others. For each of `policies`, there is a write that this one alone refuses."""
+    for doc in yaml.safe_load_all((man / "admission-ring-guard.yaml").read_text(encoding="ascii")):
+        kind = {"ValidatingAdmissionPolicy": "policies", "ValidatingAdmissionPolicyBinding": "policybindings"}[doc["kind"]]
+        accepted(api("POST", f"/apis/admissionregistration.k8s.io/v1/validatingadmission{kind}", doc))
+    for policy in policies:
+        operation, resource, _, obj, _, user = cases[expected.index({policy})]
+        wait_until(lambda: refused_by(send(api, operation, resource, obj, "?dryRun=All", user)) == policy)
+    for case, found in zip(cases, expected, strict=True):
+        operation, resource, _, obj, _, user = case
+        answer = send(api, operation, resource, obj, "", user)
+        assert refused_by(answer) in (found or {None}), (case, found)
+        if found == {VOLUME_GUARD} and operation == "CREATE":
+            assert answer[1]["message"].endswith(f" (this request came from {user})"), (case, answer)
+
+
 def random_numbers():
     seed = int(os.environ.get("SEED") or random.SystemRandom().randrange(10**9))
     print(f"SEED={seed}")
@@ -293,21 +385,16 @@ def test_random_writes_match_model(api):
     """Every object has a twin. Before the guard is there, the twin gets the same write, which shows what Kubernetes itself
     makes of it. That is what the model judges, and what the guard has to judge in the same way afterwards."""
     rng = random_numbers()
-    for namespace in manifest_docs("Namespace"):
-        accepted(api("POST", "/api/v1/namespaces", namespace))
-        # In a cluster, a controller creates this account.
-        account = {"metadata": {"namespace": namespace["metadata"]["name"], "name": "default"}}
-        accepted(send(api, "CREATE", "serviceaccounts", account))
+    create_namespaces(api)
+    for ns in RING_OF_NS:  # In a cluster, a controller creates this account.
+        accepted(send(api, "CREATE", "serviceaccounts", {"metadata": {"namespace": ns, "name": "default"}}))
 
-    def get(obj):
-        return api("GET", path_of(stored_as(obj), obj, obj["metadata"]["name"]))
-
-    cases = []  # (operation, resource, the object before, what to send, what Kubernetes makes of it)
+    cases = []  # (operation, resource, the object before, what to send, what Kubernetes makes of it, the user)
     for i in range(PODS + SECRETS):
         obj = (random_pod if i < PODS else random_secret)(rng, random_namespace(rng))
         named = [obj | {"metadata": obj["metadata"] | {"name": f"{name}-{i}"}} for name in ("twin", "old", "new")]
         twin, old = (accepted(send(api, "CREATE", stored_as(obj), o)) for o in named[:2])
-        cases.append(("CREATE", stored_as(obj), None, named[2], twin))
+        cases.append(("CREATE", stored_as(obj), None, named[2], twin, None))
         if i < PODS / 4:  # Some pods already have a debug container.
             choices = rng.random()
             twin, old = (accepted(send(api, *random_write(random.Random(choices), o, ["pods/ephemeralcontainers"])))
@@ -315,39 +402,73 @@ def test_random_writes_match_model(api):
         choices = rng.random()
         (operation, resource, for_twin), (_, _, for_old) = (random_write(random.Random(choices), o) for o in (twin, old))
         accepted(send(api, operation, resource, for_twin))
-        cases.append((operation, resource, old, for_old, for_twin if "target" in for_twin else accepted(get(twin))))
+        cases.append((operation, resource, old, for_old, for_twin if "target" in for_twin else accepted(stored(api, twin)), None))
     # No way to write a pod or a Secret has been left out.
-    resources = accepted(api("GET", "/api/v1"))["resources"]
-    assert {(operation, resource) for operation, resource, *_ in cases} == {
-        (operation, r["name"]) for r in resources if r["kind"] in ("Pod", "Binding", "Secret")
-        for verb, operation in (("create", "CREATE"), ("update", "UPDATE"), ("patch", "UPDATE")) if verb in r["verbs"]}
+    assert {(operation, resource) for operation, resource, *_ in cases} == ways_to_write(api, "Pod", "Binding", "Secret")
     expected = [asked(operation, resource) & found for (operation, resource, *_), found
-                in zip(cases, objections([(old, seen) for _, _, old, _, seen in cases]), strict=True)]
+                in zip(cases, objections([(old, seen) for _, _, old, _, seen, _ in cases]), strict=True)]
 
-    for doc in yaml.safe_load_all((MANIFESTS / "admission-ring-guard.yaml").read_text(encoding="ascii")):
-        kind = {"ValidatingAdmissionPolicy": "policies", "ValidatingAdmissionPolicyBinding": "policybindings"}[doc["kind"]]
-        accepted(api("POST", f"/apis/admissionregistration.k8s.io/v1/validatingadmission{kind}", doc))
     # In formal/RingCutover/Guard.lean, the theorems about the guard are about what Lean reads from such an object.
-    objects = [obj for _, _, old, _, seen in cases for obj in (old, seen) if obj]
+    objects = [obj for _, _, old, _, seen, _ in cases for obj in (old, seen) if obj]
     for kind, fields, chosen in (("secret", secret_fields, [obj for obj in objects if "type" in obj]),
                                  ("labels", label_fields, [obj for obj in objects if "type" not in obj]),
                                  ("pod", pod_fields, [obj for obj in objects if "spec" in obj])):
         for obj, read in zip(chosen, read_by_lean(kind, chosen), strict=True):
             assert read == fields(obj), obj
-
-    for policy in GUARDS:
-        operation, resource, _, obj, _ = cases[expected.index({policy})]
-        wait_until(lambda: refused_by(send(api, operation, resource, obj, "?dryRun=All")) == policy)
-
-    for case, policies in zip(cases, expected, strict=True):
-        operation, resource, _, obj, _ = case
-        assert refused_by(send(api, operation, resource, obj)) in (policies or {None}), (case, policies)
+    check_guard(api, MANIFESTS, (*POD_GUARDS, SECRET_GUARD, RELABEL_GUARD), cases, expected)
 
     # Whatever got through, by whichever way: the model finds nothing wrong with it that was not there before.
-    results = [(old, now) for _, _, old, obj, _ in cases for status, now, _ in [get(obj)] if status == 200]
+    results = [(old, now) for _, _, old, obj, _, _ in cases for status, now, _ in [stored(api, obj)] if status == 200]
     known = iter(objections([(old, old) for old, _ in results if old]))
     for (old, now), found in zip(results, objections(results), strict=True):
         assert found <= (next(known) if old else set()), (old, now, found)
+
+
+def storage_objections(entries, writes):
+    """As `objections`, for claims and PersistentVolumes at a site with these entries. A write also has its user."""
+    policies = [CLAIM_GUARD if new["kind"] == "PersistentVolumeClaim" else VOLUME_GUARD for _, new, _ in writes]
+    answers = lean([["CLAIM", line([entries, old, new])] if policy == CLAIM_GUARD else ["VOLUME", line([entries, user, old, new])]
+                    for policy, (old, new, user) in zip(policies, writes, strict=True)])
+    return [{"true": set(), "false": {policy}}[answer] for policy, answer in zip(policies, answers, strict=True)]
+
+
+@needs_yq
+@pytest.mark.parametrize("listed", [False, True], ids=["as-shipped", "with-entries"])
+def test_random_storage_writes_match_model(api, tmp_path, listed):
+    """In the same way for claims and PersistentVolumes, which several users write."""
+    rng = random_numbers()
+    known = random_entries(rng, 3)
+    entries = known if listed else []
+    create_namespaces(api)
+    cases = []
+    for i in range(CLAIMS + VOLUMES):
+        obj, user = (random_claim(rng, known), "someone") if i < CLAIMS else random_persistent_volume(rng, known)
+        named = [obj | {"metadata": obj["metadata"] | {"name": f"{name}-{i}"}} for name in ("twin", "old", "new")]
+        twin, old = (accepted(send(api, "CREATE", stored_as(obj), o)) for o in named[:2])
+        cases.append(("CREATE", stored_as(obj), None, named[2], twin, user))
+        if i < CLAIMS / 2:
+            twin, old = (accepted(send(api, "UPDATE", "persistentvolumeclaims/status", o | {"status": {"phase": "Bound"}}))
+                         for o in (twin, old))
+        choices, user = rng.random(), rng.choice(ACCOUNTS)
+        (resource, for_twin), (_, for_old) = (random_storage_write(random.Random(choices), o) for o in (twin, old))
+        accepted(send(api, "UPDATE", resource, for_twin))
+        cases.append(("UPDATE", resource, old, for_old, accepted(stored(api, twin)), user))
+    assert {(operation, resource) for operation, resource, *_ in cases} == ways_to_write(
+        api, "PersistentVolumeClaim", "PersistentVolume")
+    expected = [asked(operation, resource) & found for (operation, resource, *_), found in zip(
+        cases, storage_objections(entries, [(old, seen, user) for _, _, old, _, seen, user in cases]), strict=True)]
+
+    # As above, for the theorems in formal/RingCutover/StorageGuard.lean.
+    objects = [obj for _, _, old, _, seen, _ in cases for obj in (old, seen) if obj]
+    for resource, kind, fields in (("persistentvolumeclaims", "claim", claim_fields), ("persistentvolumes", "volume", volume_fields)):
+        chosen = [obj for obj in objects if stored_as(obj) == resource]
+        for obj, read in zip(chosen, read_by_lean(kind, chosen), strict=True):
+            assert read == fields(obj), obj
+    check_guard(api, site_manifests(tmp_path, entries), (CLAIM_GUARD, VOLUME_GUARD), cases, expected)
+
+    # Nothing got through that the model refuses. A write to the status changes nothing that the guard looks at.
+    results = [(old, now, user) for _, _, old, obj, _, user in cases for status, now, _ in [stored(api, obj)] if status == 200]
+    assert not set().union(*storage_objections(entries, results))
 
 
 def warnings_of(answer):

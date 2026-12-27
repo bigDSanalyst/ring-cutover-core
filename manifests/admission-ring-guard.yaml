@@ -308,3 +308,145 @@ spec:
         - ring2-inventory
         - ring3-pii
         - ring4-edge
+---
+# A pod names no storage itself. The list says what is allowed, so a type that a later Kubernetes adds is refused, too. No
+# update can change the volumes of a pod.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-pod-volume-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      resources:
+      - pods
+  validations:
+  - expression: >-
+      !has(object.spec.volumes) || object.spec.volumes.all(v, has(v.configMap) || has(v.downwardAPI) ||
+      has(v.emptyDir) || has(v.ephemeral) || has(v.image) || has(v.persistentVolumeClaim) || has(v.projected) ||
+      has(v.secret))
+    message: 'ring-pod-volume-guard: a pod in a ring names no storage itself, only claims'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-pod-volume-guard-binding
+spec:
+  policyName: ring-pod-volume-guard
+  validationActions:
+  - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: In
+        values:
+        - ring0-identity
+        - ring1-store-ot
+        - ring2-inventory
+        - ring3-pii
+        - ring4-edge
+---
+# No storage class is listed, so no ring gets a new claim. The README says how to list one. The volume of a claim starts
+# empty, because a snapshot could come from another ring.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-claim-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - persistentvolumeclaims
+  validations:
+  - expression: request.operation == 'UPDATE'
+    message: 'ring-claim-guard: a ring gets only new, empty volumes of a storage class that is listed for it'
+  - expression: >-
+      !has(object.spec.volumeAttributesClassName) || (request.operation == 'UPDATE' &&
+      has(oldObject.spec.volumeAttributesClassName) && object.spec.volumeAttributesClassName ==
+      oldObject.spec.volumeAttributesClassName)
+    message: 'ring-claim-guard: a volume of a ring keeps the attributes of its storage class'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-claim-guard-binding
+spec:
+  policyName: ring-claim-guard
+  validationActions:
+  - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: In
+        values:
+        - ring0-identity
+        - ring1-store-ot
+        - ring2-inventory
+        - ring3-pii
+        - ring4-edge
+---
+# A PersistentVolume belongs to no namespace, but it is for the one in its claimRef. For a ring, only the account that is
+# listed for its storage class can make one, and none can be moved into a ring or out of it. Kubernetes itself keeps what a
+# volume points at, but not its mount options, and these can name another server.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ring-volume-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups:
+      - ''
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - persistentvolumes
+  validations:
+  - expression: >-
+      ['ring0-identity', 'ring1-store-ot', 'ring2-inventory', 'ring3-pii', 'ring4-edge'].all(r,
+      (has(object.spec.claimRef) && has(object.spec.claimRef.namespace) && object.spec.claimRef.namespace == r) ==
+      (request.operation == 'UPDATE' && has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) &&
+      oldObject.spec.claimRef.namespace == r))
+    message: 'ring-volume-guard: a ring gets only volumes that the account listed for their storage class has made for it,
+      and no other namespace gets them'
+    # With the wrong account in the list, a claim waits without giving a reason. So the provisioner's log has to say who asked.
+    messageExpression: >-
+      'ring-volume-guard: a ring gets only volumes that the account listed for their storage class has made for it, and no
+      other namespace gets them (this request came from ' + request.userInfo.username + ')'
+  - expression: >-
+      request.operation == 'CREATE' || !has(object.spec.claimRef) || !has(object.spec.claimRef.namespace) ||
+      !(object.spec.claimRef.namespace in ['ring0-identity', 'ring1-store-ot', 'ring2-inventory', 'ring3-pii',
+      'ring4-edge']) || (has(object.spec.mountOptions) == has(oldObject.spec.mountOptions) &&
+      (!has(object.spec.mountOptions) || object.spec.mountOptions == oldObject.spec.mountOptions))
+    message: 'ring-volume-guard: a volume of a ring keeps its mount options'
+---
+# For all volumes: no selector for namespaces can find those of the rings.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ring-volume-guard-binding
+spec:
+  policyName: ring-volume-guard
+  validationActions:
+  - Deny

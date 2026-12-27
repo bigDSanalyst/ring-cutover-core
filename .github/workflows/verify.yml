@@ -91,10 +91,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install yq, kubectl & liboqs
+        uses: ./.github/actions/tools
+
       - name: Install the pinned CEL verifier & Python deps
         run: |
           set -euo pipefail
-          pip install -q pyyaml pytest pytest-xdist "cel-python==0.5.0" "cryptography>=48" grpcio-tools
+          pip install -q pytest-xdist "cel-python==0.5.0" "cryptography>=48" grpcio-tools
           bash tests/install_cel_verifier.sh >> "$GITHUB_PATH"
 
       - name: Prove what each CEL expression of the guard means

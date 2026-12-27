@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v12.7.0)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v13.0.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -19,14 +19,17 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - `ring-capability-guard` rejects new pods and debug containers outside `ring0-identity` unless every container drops `ALL` capabilities and adds at most `NET_BIND_SERVICE`.
   - `ring-image-guard` admits an image only by its digest (`name:tag@sha256:...`), so that a registry cannot serve a changed one later. A pod from before the guard may keep the images it has.
   - `ring-relabel-guard` keeps the labels `ring` and `epoch` of a pod as they were when it was created, whichever way someone writes to it. The network policies go by these labels, so a pod that a flip has cut off could otherwise be moved to the live epoch.
+  - `ring-pod-volume-guard`, `ring-claim-guard` and `ring-volume-guard` keep storage from leading around the network policies. A pod in a ring names no storage itself, only claims. A claim there gets a new, empty volume of a storage class that is listed for this ring. And a `PersistentVolume` for a ring is made only by the account that is listed for its class, stays in this ring and keeps its mount options. As shipped, nothing is listed, so no ring has storage (see "Give a Ring Storage").
 - **Strict Allowlist Validator (`scripts/validate-cnp.sh`):**
   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirectories, and non-regular files).
   - Strict YAML loader (rejects duplicate mapping keys and content on `---` separator lines), top-level key allowlist (blocks `specs:` plural), pinned `apiVersion` and `metadata` keys per kind, and unique `(kind, namespace, name)` identity.
   - Exact `Namespace` labels (`ring` and `pod-security.kubernetes.io/enforce`: `baseline` for R0, `restricted` for R1-R4), every `ValidatingAdmissionPolicy` of the guard (`matchConstraints`, `failurePolicy: Fail`, CEL expressions, no `matchConditions`), and its `ValidatingAdmissionPolicyBinding` (`Deny`, exactly the 5 ring namespaces, by name).
+  - Reads from `ring-volume-guard` which storage classes are listed for which ring, derives both rules about storage from that and compares them with those in the file. Each listed class needs its signed `StorageClass` in the file of its ring, belongs to this one ring, and has no `${...}` in its parameters.
   - Strict per-direction CNP rule-key allowlists (blocks `fromNodes`/`toNodes`/CIDRs/etc.), exact `(port, protocol)` allowlists (blocks `endPort` and empty `toPorts`), single-`toPorts` L7 DNS lock (`**.svc.cluster.local`), exact ring-to-ring topology matrix, and single-policy/single-peer `r4-edge` epoch lock.
   - `--require-cluster` fails closed if `kubectl apply --dry-run=server` cannot reach a cluster.
 - **Live Drift Check & Atomic Epoch Flip (`scripts/epoch-flip.sh`):**
-  - Full-cluster live-vs-disk drift check across all 5 ring namespaces, before the flip and again after it: every field of each `CiliumNetworkPolicy` but its metadata and status, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, and every `ValidatingAdmissionPolicy` and `Binding` of the guard.
+  - Full-cluster live-vs-disk drift check across all 5 ring namespaces, before the flip and again after it: every field of each `CiliumNetworkPolicy` but its metadata and status, `CiliumClusterwideNetworkPolicy` absence, default-deny `NetworkPolicy` inventory, `ring` and Pod Security labels of each `Namespace`, every `ValidatingAdmissionPolicy` and `Binding` of the guard, and every signed `StorageClass`.
+  - It also refuses each `PersistentVolume` of a ring that no listed storage class can have made, such as one from before the guard, or that has other mount options than its class.
   - The same check asks every Cilium agent whether the policies are in force: each running ring pod must be restricted in both directions, each agent must be connected to SPIRE, and none may apply rules from elsewhere, such as those of a `ClusterNetworkPolicy`. `bash scripts/epoch-flip.sh check` runs only the drift check and changes nothing.
   - Atomic whole-`/spec` JSON-patch (`test` + `replace`) on `r2-allow-r4-edge` and `r0-allow-r4-edge`, per-node `cilium-dbg policy wait` + policy store verification (new epoch present, old epoch absent), and automatic rollback on patch or barrier failure, confirmed by reading the live specs back (a failed `kubectl patch` may still have been applied).
   - The exit code says which epoch is live, even if no message can be written because the log disk is full or its reader has gone:
@@ -79,6 +82,34 @@ for f in manifests/*.yaml; do printf '%s\0' "${f##*/}"; cat "$f"; printf '\0'; d
 
 If a later version changes a field or its meaning, it also changes `schemaVersion`. So no gate reads a record in another way than its approvers meant it.
 
+## Give a Ring Storage
+
+As shipped, the guard refuses every claim in the rings. This lists a storage class for one of them, here for R1 and with the driver for NFS. [`docs/storage-policy.md`](docs/storage-policy.md) says which drivers can be listed, and what the rules do not see.
+
+1. Append the class to the file of the ring, here `manifests/r1-store-ot.yaml`. The share must be for this ring alone: no rule can see whether two classes lead to the same place.
+
+   ```yaml
+   ---
+   apiVersion: storage.k8s.io/v1
+   kind: StorageClass
+   metadata: { name: ring1 }
+   provisioner: nfs.csi.k8s.io
+   parameters: { server: 192.0.2.1, share: /ring1 }
+   ```
+
+2. In `manifests/admission-ring-guard.yaml`, append an entry to the first expression of `ring-volume-guard`: the ring, the class, the driver, and the account with which the driver's provisioner runs.
+
+   ```
+   || (r == 'ring1-store-ot' && object.spec.storageClassName == 'ring1' && object.spec.csi.driver == 'nfs.csi.k8s.io' && request.userInfo.username == 'system:serviceaccount:storage:csi-nfs-controller-sa')
+   ```
+
+3. `bash scripts/validate-cnp.sh`. It fails, and prints what the expressions of `ring-claim-guard` and `ring-volume-guard` have to be with this entry. Replace those in the file with them, and run it again.
+4. `kubectl apply -f manifests/r1-store-ot.yaml -f manifests/admission-ring-guard.yaml`. The next record needs the new `manifests_sha384`.
+
+If a claim keeps waiting for its volume, look at the log of the provisioner. If the entry names the wrong account, the refusal there says which account has asked.
+
+The driver runs outside the rings. Whoever can create pods in its namespace can act as the listed account and give the ring any storage, so protect this namespace as well as the rings. And never change a class. For other parameters or mount options, add one with a new name.
+
 ## If R0 and R2 May Differ
 
 After `26` or `148 + N`, nobody has confirmed which epoch R0 and R2 are on. The same goes for a gate that `kill -9` or a crash has ended.
@@ -114,7 +145,11 @@ A Lean 4.36.0 model of the admission guard, the ring graph, the gate and `epoch-
 | `blocked_caps_unreachable` | no admitted pod gets `ALL`, `SYS_ADMIN`, `NET_ADMIN` or `SYS_PTRACE`, however the name is spelled |
 | `only_net_bind_outside_r0` | outside R0, no container of an admitted pod gets any capability but `NET_BIND_SERVICE`, whatever the runtime grants by default |
 | `pulled_image_has_named_digest` | whatever a registry serves: an image that a node pulls for an admitted pod, also after any updates of the pod, has the digest in the pod's spec |
-| `label_integrity_guard`, `secret_guard`, `capability_guard`, `image_guard`, `relabel_guard_update`, `relabel_guard_bind` | each policy of the guard, with its CEL expressions as they stand in the manifest, lets a write through exactly if the model admits it, whatever names, images and labels there are, however many, and whichever optional fields are missing |
+| `new_claim_is_listed` | a claim that a ring gets is of a storage class listed for this ring, and its volume starts empty |
+| `rings_get_only_listed_volumes` | whatever anyone writes to `PersistentVolumes`, in any order: the account listed for its class has made each new volume of a ring for this ring, and it still has the driver and the mount options that it was made with |
+| `no_entry_no_new_volume` | as long as nothing is listed, no ring gets a new volume |
+| `label_integrity_guard`, `secret_guard`, `capability_guard`, `image_guard`, `relabel_guard_update`, `relabel_guard_bind`, `pod_volume_guard`, `claim_guard`, `volume_guard` | each policy of the guard, with its CEL expressions as they stand in the manifest, lets a write through exactly if the model admits it, whatever names, images and labels there are, however many, and whichever optional fields are missing |
+| `claim_guard_of_site`, `volume_guard_of_site` | the same for the expressions that the validator asks for, whatever a site lists |
 | `edge_iff` | the eight permitted ring-to-ring edges; every other pair is blocked |
 | `r4_r1_airgap` | R4 never reaches R1 directly, whatever epochs are live, so also mid-flip and after a failed rollback |
 | `r2_cuts_r1` | every multi-hop path into R1 goes through R2 |
@@ -131,7 +166,7 @@ For the guard, these proofs rest on two sets of definitions that no proof can ch
 
 `tests/test_formal.py` ties the model to the real system by running both on the same inputs: edge tables against `manifests/*.yaml`, admission against the shipped CEL expressions, acceptance against `verify_attestation` and `check_decision.py` (see below), and transitions against `cutover_gate.py` driving `epoch-flip.sh` into every failure that the model tells apart. It also compares the texts of the CEL expressions in Lean with those in the manifest.
 
-In these tests, `cel-python` stands in for the API server. `tests/test_apiserver.py` asks real ones, Kubernetes 1.34.11 and 1.38.0: every run sends each of them 4400 random writes to pods and `Secrets`, in every way that they offer, and the guard has to let through exactly those that the model admits. `Rules.lean` has to read every object from them as the tests do. Each of them also evaluates 1200 random CEL expressions, each for 20 random objects, and `Cel.lean` has to get the same results.
+In these tests, `cel-python` stands in for the API server. `tests/test_apiserver.py` asks real ones, Kubernetes 1.34.11 and 1.38.0: every run sends each of them 4400 random writes to pods and `Secrets` and 2400 to claims and `PersistentVolumes`, half of these with storage listed, in every way that they offer. The guard has to let through exactly those that the model admits. `Rules.lean` has to read every object from them as the tests do. Each of them also evaluates 1200 random CEL expressions, each for 20 random objects, and `Cel.lean` has to get the same results.
 
 `tests/test_cel_proofs.py` proves the meaning of the expressions a second time, independently of Lean and of our definitions. For each CEL expression of the guard, it states in one line what the expression means, and Google's CEL verifier shows with the solver Z3 that the two agree, whatever labels, images, ports and capabilities an object has. "Honest Limits" says what these proofs leave open.
 
@@ -140,7 +175,7 @@ export PATH="$(bash formal/install_lean.sh)/bin:$(bash tests/install_apiservers.
 bash formal/verify_lean.sh          # --full also re-checks all of Lean's Init
 pip install pyyaml pytest cel-python==0.5.0 'cryptography>=48' grpcio-tools
 pytest tests/test_formal.py tests/test_apiserver.py
-pytest tests/test_cel_proofs.py     # needs Java; about 10 minutes
+pytest tests/test_cel_proofs.py     # needs Java; about 15 minutes
 ```
 
 `notebooks/ring_cutover_formal.ipynb` runs all of this in Colab.
@@ -166,21 +201,40 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
-- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026") and pods in ring namespaces without their labels, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in "If R0 and R2 May Differ" find and repair, live replay rejection, a restart of the Cilium agents while policies change, and a flip that reports a policy added meanwhile.
+- **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026"), pods in ring namespaces without their labels, claims of the cluster's default storage class and `PersistentVolumes` made by hand, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing, because a ring has a volume from before the guard or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in "If R0 and R2 May Differ" find and repair, live replay rejection, a restart of the Cilium agents while policies change, a flip that reports a policy added meanwhile, and storage for R1 from the test driver of Kubernetes: once its class is listed, a pod finds the file that another one has left, every other way to this storage is refused, and so is a flip as long as another class has the same name.
+
+## Upgrade from v12.7.0
+
+v13.0.0 covers storage. The guard refuses new claims in the rings unless their storage class is listed, and pods there that name storage themselves. The flip refuses to run while a ring has a volume that no listed class can have made.
+
+1. Move the data of the rings first, while v12.7.0 is still in place, so that an urgent flip does not have to wait for it. This lists all volumes of the rings. [`docs/storage-policy.md`](docs/storage-policy.md#moving-an-old-volume) says which of them have to go and how to move one.
+
+   ```bash
+   kubectl get pv -o custom-columns='VOLUME:.metadata.name,RING:.spec.claimRef.namespace,CLAIM:.spec.claimRef.name,CLASS:.spec.storageClassName,DRIVER:.spec.csi.driver,OPTIONS:.spec.mountOptions' | grep -E '^VOLUME|ring[0-4]-'
+   ```
+
+2. Put the storage classes that the rings need into the new manifests (see "Give a Ring Storage").
+3. Change the workloads whose pods name storage themselves, for example with a `csi` or, in R0, an `nfs` volume. "Check Existing Pods and Secrets" shows how to find them.
+4. `kubectl apply -f manifests/admission-ring-guard.yaml`, and the files of the rings that have a storage class now.
+5. Delete the claims in the rings that still wait for a volume (`kubectl get pvc -A`, status `Pending`), and create them again if they are needed. The guard has not checked them, so the volume might be filled from a snapshot.
+6. The account that runs the flip now also needs the right to list `PersistentVolumes` and to read storage classes. `bash scripts/epoch-flip.sh check` with this account shows whether everything is in place.
+7. Sign new records, with the `scripts_sha384` of this version.
 
 ## Upgrade from v12.6.0
 
-There is nothing to do. The scripts and manifests are the same, and records signed for v12.6.0 stay valid. New are the proofs about the text of the guard's expressions and the tests for them.
+The same steps. v12.7.0 has the scripts and manifests of v12.6.0, and more proofs and tests.
 
 ## Upgrade from v12.5.0 or v12.5.1
 
-Sign new records, with the `scripts_sha384` of this version: the gate refuses those that were signed for v12.5. The manifests are the same, so nothing in the cluster changes.
+The same steps as from v12.7.0.
 
-v12.6.0 corrects exit codes. If a message could not be written, the gate ended with `120` instead of `1` or `2`, and with `140` or `161` for a flip that had stopped before it changed anything. If it could not delete its own copy of the manifests after a flip, it ended with `1`, as if there had been none. And if the reader of the messages had gone, a flip was rolled back, because `kubectl patch` then reports a failure for a change that it has made.
+v12.6.0 corrected exit codes. If a message could not be written, the gate ended with `120` instead of `1` or `2`, and with `140` or `161` for a flip that had stopped before it changed anything. If it could not delete its own copy of the manifests after a flip, it ended with `1`, as if there had been none. And if the reader of the messages had gone, a flip was rolled back, because `kubectl patch` then reports a failure for a change that it has made.
 
-It also finishes every flip that has begun. Before, R0 and R2 stayed on different epochs if someone closed the terminal, pressed Ctrl-C or used `kill` between the two patches: nothing was rolled back. `bash scripts/epoch-flip.sh check` tells you whether that has happened to you. They can still end up on different epochs if `kill -9` or a crash ends a flip part-way, or if a rollback fails as well. After a failed rollback, the gate says so with `26`.
+Since then, every flip that has begun is also finished. Before, R0 and R2 stayed on different epochs if someone closed the terminal, pressed Ctrl-C or used `kill` between the two patches: nothing was rolled back. `bash scripts/epoch-flip.sh check` tells you whether that has happened to you. They can still end up on different epochs if `kill -9` or a crash ends a flip part-way, or if a rollback fails as well. After a failed rollback, the gate says so with `26`.
 
 ## Upgrade from v12.4.0
+
+Move the data of the rings first (step 1 from v12.7.0), because step 3 here also brings the rules about storage. After these steps, do the others from v12.7.0.
 
 1. Use Cilium 1.20.5 or a later 1.20. In 1.20.2 to 1.20.4, a running pod can lose all its rules for good if a Cilium agent restarts while any policy in the cluster changes ([cilium#49091](https://github.com/cilium/cilium/pull/49091)). Neither Cilium nor the scripts of v12.4.0 report that. Cilium 1.21 refuses the rules of this bundle (see "Honest Limits"). After the update, check which version the agents run, because `helm upgrade --reuse-values` keeps the old one: `kubectl -n kube-system get ds cilium -o jsonpath='{.spec.template.spec.containers[0].image}'`
 2. Give every image of the workloads in the rings by its digest, as in `name:tag@sha256:...`, also for init containers and for images that are mounted as volumes. The new guard refuses new pods with any other image. This prints the images that the containers in the rings run now, with their digests. Check that they are the ones you want before you copy them.
@@ -220,7 +274,7 @@ Do these steps first, then those from v12.4.0.
 
 ## Check Existing Pods and Secrets
 
-The guard and the Pod Security levels do not touch what is already there. The first three commands are dry runs that find the running pods that break the current rules, also those admitted under older ones. If several pods in a namespace break the same rules of a level, Kubernetes names only one of them and counts the others; once that one is gone, it names the next. The third command names every pod that breaks `ring-label-integrity-guard`. `ring-capability-guard` needs none of its own: a Linux pod that breaks it breaks `restricted`, too. The fourth command lists the images without a digest, which `ring-image-guard` lets such pods keep. The last command lists the service account token `Secrets` outside R0 and the day each token was last used. Such a token works until its `Secret` is deleted.
+The guard and the Pod Security levels do not touch what is already there. The first three commands are dry runs that find the running pods that break the current rules, also those admitted under older ones. If several pods in a namespace break the same rules of a level, Kubernetes names only one of them and counts the others; once that one is gone, it names the next. The third command names every pod that breaks `ring-label-integrity-guard`. `ring-capability-guard` needs none of its own: a Linux pod that breaks it breaks `restricted`, too. The fourth command lists the images without a digest, which `ring-image-guard` lets such pods keep. The fifth lists the volumes that `ring-pod-volume-guard` refuses in new pods. The last command lists the service account token `Secrets` outside R0 and the day each token was last used. Such a token works until its `Secret` is deleted.
 
 ```bash
 # the levels, whether or not their labels are on yet (for a version newer than the cluster, its latest rules apply)
@@ -237,6 +291,10 @@ for ns in ring0-identity ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
   kubectl -n "$ns" get pods -o yaml | yq '.items[] | .metadata.name + " " +
     (.spec | (.containers[].image, .initContainers[].image, .volumes[].image.reference) | select(.))'
 done | grep -v @sha256:
+# volumes from before ring-pod-volume-guard
+for ns in ring0-identity ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
+  kubectl -n "$ns" get pods -o yaml | yq '.items[] | .metadata.name + " " + (.spec.volumes[] | keys | .[] | select(. != "name"))'
+done | grep -vE ' (configMap|downwardAPI|emptyDir|ephemeral|image|persistentVolumeClaim|projected|secret)$'
 # token Secrets from before ring-secret-guard
 for ns in ring1-store-ot ring2-inventory ring3-pii ring4-edge; do
   kubectl -n "$ns" get secrets --field-selector type=kubernetes.io/service-account-token \
@@ -254,8 +312,8 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 
 | Threat | Covered | Why |
 |---|---|---|
-| **ARTEX-Harvester** (October and November). With a stolen service account token, the attackers started a privileged pod that had all files of its node. It collected the tokens of the other pods there, and one of them led to cluster admin rights ([Wiz](https://www.wiz.io/blog/agentic-attacks-artex-offensive-ai-frameworks)). | partly | Kubernetes gives pods in R1-R4 no token that could be stolen, and no ring admits such a pod, whoever creates it. The live test tries it. Outside the five ring namespaces, nothing here refuses it. Nor does anything here check where an image comes from. Whoever may create `PersistentVolumes` has another way to the files of a node (see Honest Limits). |
-| **Woolworths** (December). Customer data was stolen ([ABC News](https://www.abc.net.au/news/2026-12-07/woolworths-hack-customer-data-on-dark-web/107468870)). | unknown | It is not public how the attackers got in. Pods in the rings cannot open connections to the internet or look up outside names; the live test tries both. A network volume is a way around that (see Honest Limits). And R4 answers requests from the internet, and whoever controls a pod there can put into the answers what that pod can reach. |
+| **ARTEX-Harvester** (October and November). With a stolen service account token, the attackers started a privileged pod that had all files of its node. It collected the tokens of the other pods there, and one of them led to cluster admin rights ([Wiz](https://www.wiz.io/blog/agentic-attacks-artex-offensive-ai-frameworks)). | partly | Kubernetes gives pods in R1-R4 no token that could be stolen, and no ring admits such a pod, whoever creates it. The live test tries it. Outside the five ring namespaces, nothing here refuses it. Nor does anything here check where an image comes from. A `PersistentVolume` is no way around it: the guard refuses one that leads to the files of a node. |
+| **Woolworths** (December). Customer data was stolen ([ABC News](https://www.abc.net.au/news/2026-12-07/woolworths-hack-customer-data-on-dark-web/107468870)). | unknown | It is not public how the attackers got in. Pods in the rings cannot open connections to the internet or look up outside names; the live test tries both. Nor can they use a volume to reach a server, unless a storage class for it is listed for their ring. But R4 answers requests from the internet, and whoever controls a pod there can put into the answers what that pod can reach. |
 | **CVE-2026-134857** (OpenShift AI). A logged-in user can have the `trustyai-service-operator` start a pod in any namespace, with volumes and containers of their choice, and become cluster admin that way ([CVE record](https://www.cve.org/CVERecord?id=CVE-2026-134857)). | no | This operator is not part of the bundle, and nothing here limits the rights of an operator. The guard also checks the pods that operators start in a ring, but not which `Secrets` they mount. |
 | **CVE-2026-154656** (OpenTelemetry Operator). An annotation on a pod is enough to have the settings of a collector in another namespace copied into it, including any passwords in them ([CVE record](https://www.cve.org/CVERecord?id=CVE-2026-154656)). | no | This operator is not part of the bundle, and the guard does not look at annotations. |
 | **CVE-2026-33726** (Cilium before 1.17.14, 1.18.8 and 1.19.2). Ingress policies do not apply to traffic to L7 services on the same node if per-endpoint routing is on and BPF host routing is off ([advisory](https://github.com/cilium/cilium/security/advisories/GHSA-hxv8-4j4r-cqgv)). | not affected | The live test uses Cilium 1.20.6, which has the fix, and the manifests define no L7 services. But nothing here checks which version of Cilium a cluster runs. The live test could not notice the flaw either: per-endpoint routing is off in its `kind` cluster, as usual in tunnel mode. |
@@ -264,15 +322,16 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 
 - The guard, the Pod Security levels and the network policies cover the five ring namespaces, not the rest of the cluster. A privileged pod in another namespace can read the files of all pods on its node, also those of the rings.
 - Whoever may change or delete the guard, the network policies or the Pod Security labels of the ring namespaces can switch that protection off. Nothing here limits these rights. The next flip refuses to run then, and `epoch-flip.sh check` shows it at any time, but nothing here reports it by itself. There is a [design for a lock](docs/static-admission.md) against such changes, but it is not part of the bundle yet.
-- The guard and the Pod Security levels refuse `hostPath` in a pod, but they do not look behind a claim. Whoever may create `PersistentVolumes` can point one at a directory of a node, and a ring pod that claims it has the files there. That includes files that only root may read, in R0 and, from Kubernetes 1.35 on, also in R1-R4 (`hostUsers: false`). Nothing here limits this right.
-- The network policies do not cover volumes. A network volume such as `nfs` or `iscsi` is mounted by the node, so a pod can use a server that it could not reach itself. In R0, whoever may create pods can name the server in the pod; in R1-R4, that takes a `PersistentVolume`, or a CSI driver that accepts a server from the pod. Rings that may not talk to each other, such as R4 and R1, can also exchange files on volumes that lead to the same storage. Nothing here prevents that. There is a [design for storage rules](docs/storage-policy.md) against this and the previous point, but it is not part of the bundle yet.
+- The network policies do not cover volumes: the node connects to the storage, not the pod. The rules about storage go by the account that makes a volume, by its class and by its driver. They do not see where the data ends up. Two listed classes can lead to the same place, and then two rings share files. A driver can hand on the space of a deleted volume without wiping it. And whoever can act as a listed account can give its ring any storage.
+- Outside the rings, nothing here limits volumes. Whoever may create `PersistentVolumes` can make one there that leads to the storage of a ring. Only the storage system can refuse that, with credentials for each ring. And a claim there that names the class of a ring gets no volume, but takes up space on the storage of the ring. A `ResourceQuota` for the class refuses such claims.
+- The guard takes no volume away from a ring that has it. The drift check finds those that no listed class can have made, but it cannot see who made a volume: one from before the guard that has a listed class and driver looks right to it.
 - A flip cuts off the pods that are there. Whoever may create pods in `ring4-edge` can start new ones with the live epoch.
 - Cilium enforces the network policies. The drift check asks its agents which pods are restricted, but only when it runs, and it cannot tell whether an agent applies each rule correctly.
 - Cilium does not go by the labels of the pod itself, but by a copy of them in its `CiliumIdentity`. Whoever may change that copy can move a pod to the live epoch without touching the pod, and neither the guard nor the drift check notices. Every Cilium agent has this right, so control of any node is enough. There is a [design for a name per ring](docs/spiffe-identity.md) that a service can check instead of trusting this copy, but it is not part of the bundle yet.
 - The rules between the rings need Cilium 1.20 for now. Cilium calls the mutual authentication that they demand beta and incomplete, has deprecated it in 1.20 ([documentation](https://github.com/cilium/cilium/blob/v1.20.6/Documentation/network/servicemesh/mutual-authentication/mutual-authentication.rst)) and removes it in 1.21 ([cilium#50299](https://github.com/cilium/cilium/pull/50299)). The preview 1.21.0-pre.5 refuses to create or change such rules. Those already in the cluster still decide who may talk to whom, but nobody has to prove their identity any more. The flip refuses to run there. How long 1.20 will do and what can follow is in [`docs/cilium-1.21.md`](docs/cilium-1.21.md).
 - Only the approvals are signed with a post-quantum algorithm. An ordinary API server has classical certificates, and whether connections to it use a post-quantum key exchange depends on the versions on both sides. Mutual authentication does not encrypt the traffic between the rings; the bundle neither turns encryption on nor checks it.
 - The Lean proofs are about the model. For the guard, they also cover the text of its expressions, but then rest on our own definitions of what CEL means and of what Kubernetes objects look like. The tests show that model, definitions and code agree on the inputs tried, not on all inputs. They run the compiled model and so trust Lean's compiler, too; the six kernels check only the proofs. ML-DSA-87, SHA-384, Cilium's datapath, a flip killed part-way and a patch that the API server applies only after the rollback's read-back are outside the model. The read-back covers the live policy specs, not each agent's datapath.
-- The proofs in `tests/test_cel_proofs.py` trust Google's verifier and Z3 instead. They compare each expression with one line of CEL, not with the Lean model. They cover lists of up to two entries, but not what the regular expressions match, nor the errors that the API server reports for missing fields. For these, there are only the Lean proofs and the tests.
+- The proofs in `tests/test_cel_proofs.py` trust Google's verifier and Z3 instead. They compare each expression with one line of CEL, not with the Lean model. They cover lists of up to two entries and, for the rules about storage, the shipped expressions and an example with three storage classes, but not what the regular expressions match, nor the errors that the API server reports for missing fields. For these, there are only the Lean proofs and the tests.
 - The API server gives up on an expression that takes too much work, and refuses the write. It does that for a capability name of a million letters, for example. The proofs do not count the work.
 - The proof of a decision covers the step from the facts to the decision, not the facts. `check_decision.py` reads YAML and JSON with the same libraries as the gate, so a fault in one of them can mislead both.
 - R0 is on the Pod Security level `baseline`. It refuses other powerful capabilities (e.g. `SYS_MODULE`, `BPF`), unsafe sysctls and weakened seccomp, AppArmor or SELinux settings, but still allows containers that run as root and 13 added capabilities, among them `DAC_OVERRIDE`, `MKNOD` and `SETUID`.
@@ -291,7 +350,7 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 ```bash
 # Is this the SHA384SUMS that was published with the release? (Use gh 2.93.0 or later: older versions leak your GitHub
 # token, CVE-2026-48501.)
-gh release verify-asset v12.7.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+gh release verify-asset v13.0.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 # Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```

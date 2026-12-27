@@ -30,8 +30,9 @@ import yaml
 from celpy.adapter import json_to_cel
 
 from test_cutover_gate import (  # noqa: F401 (signed and world are fixtures)
-    CAPABILITY_GUARD, IMAGE_GUARD, MANIFESTS, POD_GUARD, R4_KEYS, RELABEL_GUARD, REPO, SCRIPTS, SECRET_GUARD, _cli_args,
-    _fake_cluster, _install_fake_kubectl, _live_epochs, gate, needs_oqs, needs_yq, signed, world)
+    CAPABILITY_GUARD, CLAIM_GUARD, IMAGE_GUARD, MANIFESTS, POD_GUARD, POD_VOLUME_GUARD, R4_KEYS, RELABEL_GUARD, REPO, SCRIPTS,
+    SECRET_GUARD, VOLUME_GUARD, _cli_args, _fake_cluster, _install_fake_kubectl, _list_storage, _live_epochs, gate, needs_oqs,
+    needs_yq, signed, world)
 
 _spec = importlib.util.spec_from_file_location("check_decision", REPO / "formal/check_decision.py")
 checker = importlib.util.module_from_spec(_spec)
@@ -85,7 +86,8 @@ def line(value):
 
 
 def read_by_lean(kind, objects):
-    """What Lean reads from each `pod` or `secret`, or as the `labels` of an object, in the form that the model gets."""
+    """What Lean reads from each `pod`, `secret`, `claim` or `volume`, or as the `labels` of an object, in the form that the
+    model gets."""
     return [answer.split("\t") for answer in lean([["READ", kind, line(obj)] for obj in objects])]
 
 
@@ -105,8 +107,8 @@ def bits(*flags):
     return "".join("1" if f else "0" for f in flags)
 
 
-def manifest_docs(kind):
-    for path in sorted(MANIFESTS.glob("*.yaml")):
+def manifest_docs(kind, man=MANIFESTS):
+    for path in sorted(man.glob("*.yaml")):
         for doc in yaml.safe_load_all(path.read_text(encoding="ascii")):
             if doc["kind"] == kind:
                 yield doc
@@ -137,7 +139,7 @@ def test_edge_tables_match_manifests(direction, peers):
 
 # ---------- Admission ----------
 
-POD_GUARDS = POD_GUARD, CAPABILITY_GUARD, IMAGE_GUARD
+POD_GUARDS = POD_GUARD, CAPABILITY_GUARD, IMAGE_GUARD, POD_VOLUME_GUARD
 GROUPS = ("containers", "initContainers", "ephemeralContainers")
 # Everything the guard looks for in the spec of a pod. The last two projected sources: a kind that no Kubernetes has yet,
 # and none, which Kubernetes also makes of a kind that is switched off.
@@ -151,9 +153,13 @@ PINNED = tuple(f"{name}@sha256:{HEX}" for name in ("busybox", "busybox:1.36", "r
 NOT_PINNED = ("busybox", "busybox:1.36", f"busybox@sha256:{HEX}:1.36", f"busybox:sha256:{HEX}", f"sha256:{HEX}",
               f"busybox@SHA256:{HEX}", f"busybox@sha512:{HEX}", f"busybox@sha256:{HEX[1:]}", f"busybox@sha256:{HEX}0",
               *(f"busybox@sha256:{HEX[1:]}{c}" for c in "/:`gAF\uff10\u0661"))
-# Harmless to the pod guard. The image guard refuses the last one.
+# Harmless to the pod guard. The image guard refuses the last image, and the pod volume guard the last three volumes.
 HARMLESS_VOLUMES = ({"emptyDir": {}}, {"projected": {}}, *({"projected": {"sources": [s]}} for s in HARMLESS_SOURCES),
-                    {"image": {"reference": PINNED[0]}}, {"image": {"reference": NOT_PINNED[0]}})
+                    {"image": {"reference": PINNED[0]}}, {"image": {"reference": NOT_PINNED[0]}},
+                    {"persistentVolumeClaim": {"claimName": "c"}}, {"csi": {"driver": "x"}}, {"futureType": {}}, {})
+# The types that the pod volume guard allows, then some that it refuses: one that no Kubernetes has yet, and none.
+ALLOWED_VOLUMES = ("configMap", "downwardAPI", "emptyDir", "ephemeral", "image", "persistentVolumeClaim", "projected", "secret")
+OTHER_VOLUMES = ("csi", "hostPath", "nfs", "futureType", "")
 HARMLESS_PORTS = ({"containerPort": 80}, {"containerPort": 80, "hostPort": 0})
 # Every other Linux capability, then near-misses of the blocked ones.
 ADMITTED_CAPS = (*"""CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP LINUX_IMMUTABLE
@@ -201,10 +207,10 @@ def pod_object(rng, ns, ring, epoch, token=False, faults=(), cap=None):
     for name in ("hostNetwork", "hostPID", "hostIPC"):
         if name in faults or rng.random() < 0.5:
             spec[name] = name in faults
-    groups = {"volumes": mix(
+    groups = {"volumes": [{"name": f"v{i}"} | volume for i, volume in enumerate(mix(
         rng, HARMLESS_VOLUMES, *[{"hostPath": {"path": "/"}}] * ("hostPath" in faults),
         *[{"projected": {"sources": mix(rng, HARMLESS_SOURCES, {f[1]: {}} if f[1] else {})}}
-          for f in faults if f[0] == "projected"])}
+          for f in faults if f[0] == "projected"]))]}
     for group in GROUPS:
         kinds = [None] * rng.randint(group == "containers", 2) + [f[1] for f in faults if f[0] == group]
         rng.shuffle(kinds)
@@ -220,6 +226,7 @@ def pod_fields(pod):
     """What the model gets to know about a pod. Absent is written as "-"; no label or name in a list here has that value."""
     spec, labels = pod["spec"], pod["metadata"].get("labels", {})
     volumes = spec.get("volumes", [])
+    types = [name for v in volumes for name in v.keys() - {"name"} or [""]]
     projected = [kind for v in volumes for source in v.get("projected", {}).get("sources") or [] for kind in source or [""]]
 
     def row(container):
@@ -232,7 +239,7 @@ def pod_fields(pod):
     return [pod["metadata"]["namespace"], labels.get("ring", "-"), labels.get("epoch", "-"),
             {None: "-", True: "1", False: "0"}[spec.get("automountServiceAccountToken")],
             "+".join(projected) if projected else "-",
-            "+".join(v["image"]["reference"] for v in volumes if "image" in v) or "-",
+            "+".join(v["image"]["reference"] for v in volumes if "image" in v) or "-", "+".join(types) if types else "-",
             bits(*(spec.get(name, False) for name in ("hostNetwork", "hostPID", "hostIPC")),
                  any("hostPath" in v for v in volumes)),
             *(",".join(map(row, spec.get(group, []))) or "-" for group in GROUPS)]
@@ -265,23 +272,27 @@ def test_has_needs_the_parent():
         program.evaluate({"object": json_to_cel({})})
 
 
-@pytest.fixture(scope="module")
-def cel_admits():
-    """Evaluates the CEL shipped in the manifest, per policy. An evaluation error denies (failurePolicy: Fail)."""
+def cel_of(man):
+    """Evaluates the CEL in these manifests, per policy. An evaluation error denies (failurePolicy: Fail)."""
     env, programs = celpy.Environment(), {}
-    for vap in manifest_docs("ValidatingAdmissionPolicy"):
+    for vap in manifest_docs("ValidatingAdmissionPolicy", man):
         assert vap["spec"]["failurePolicy"] == "Fail"
         programs[vap["metadata"]["name"]] = [
             env.program(env.compile(v["expression"])) for v in vap["spec"]["validations"]]
 
-    def admits(policy, new, old=None):
-        activation = {"object": json_to_cel(new), "oldObject": json_to_cel(old),
-                      "request": json_to_cel({"operation": "UPDATE" if old else "CREATE"})}
+    def admits(policy, new, old=None, account="someone"):
+        activation = {"object": json_to_cel(new), "oldObject": json_to_cel(old), "request": json_to_cel(
+            {"operation": "UPDATE" if old else "CREATE", "userInfo": {"username": account}})}
         try:
             return all(bool(p.evaluate(activation)) for p in programs[policy])
         except celpy.CELEvalError:
             return False
     return admits
+
+
+@pytest.fixture(scope="module")
+def cel_admits():
+    return cel_of(MANIFESTS)
 
 
 def valid_epoch(ring):
@@ -408,6 +419,124 @@ def test_secret_model_matches_real_cel(cel_admits):
         assert (verdict == "true") == cel_admits(SECRET_GUARD, secret_object(ns, kind, account), before), (ns, kind, account, old)
     # Refused: in each of the four rings, two new token Secrets and two that change their account.
     assert model.count("false") == 4 * (2 + 2)
+
+
+def test_pod_volume_guard_model_matches_real_cel(cel_admits):
+    """Every type of volume, alone and beside each type."""
+    types = (*ALLOWED_VOLUMES, *OTHER_VOLUMES)
+    pods = [{"metadata": {"name": "x", "namespace": ns}, "spec": {"containers": [], "volumes": [
+        {"name": f"v{i}"} | ({name: {"reference": PINNED[0]} if name == "image" else {}} if name else {})
+        for i, name in enumerate(names)]}} for ns in RING_OF_NS for n in range(3) for names in itertools.product(types, repeat=n)]
+    model = [verdicts.split()[3] for verdicts in lean([admit_query(pod) for pod in pods])]
+    for pod, verdict in zip(pods, model, strict=True):
+        assert (verdict == "true") == cel_admits(POD_VOLUME_GUARD, pod), pod
+    assert model.count("true") == len(RING_OF_NS) * sum(len(ALLOWED_VOLUMES) ** n for n in range(3))
+
+
+# ---------- Storage ----------
+
+# They look alike, so that a mix-up would show. One account is as odd as the validator lets it be.
+CLASSES, DRIVERS = ("a", "a.b", "b"), ("a", "a.b")
+ACCOUNTS = ("system:serviceaccount:a:b", "system:serviceaccount:a:a", "CN=\"a\",O=(b)||r==&&#")
+OPTIONS = (None, ["hard"], ["hard", "ip=192.0.2.1"])
+
+
+def random_entries(rng, count):
+    """What a site may list. The validator demands that each class stands there only once."""
+    return [[rng.choice(list(RING_OF_NS)), storage_class, rng.choice(DRIVERS), rng.choice(ACCOUNTS)]
+            for storage_class in rng.sample(CLASSES, count)]
+
+
+SITES = [random_entries(random.Random(i), count) for i, count in enumerate((0, 1, 1, 2, 2, 3, 3, 3))]
+sites = pytest.mark.parametrize("entries", SITES, ids=[f"{i}-{len(entries)}-listed" for i, entries in enumerate(SITES)])
+
+
+def site_manifests(tmp_path, entries):
+    man = shutil.copytree(MANIFESTS, tmp_path / "manifests")
+    if entries:
+        _list_storage(man, entries)
+    return man
+
+
+def present(**fields):
+    return {name: value for name, value in fields.items() if value is not None}
+
+
+def claim_object(ns, storage_class, sources, attributes):
+    return {"metadata": {"name": "x", "namespace": ns}, "spec": present(
+        storageClassName=storage_class, volumeAttributesClassName=attributes, **{source: {"name": "y"} for source in sources})}
+
+
+def claim_fields(claim):
+    spec = claim["spec"]
+    return [claim["metadata"]["namespace"], spec.get("storageClassName", "-"),
+            bits("dataSource" in spec or "dataSourceRef" in spec), spec.get("volumeAttributesClassName", "-")]
+
+
+def volume_object(ns, storage_class, driver, options):
+    """`ns`: False if there is no claimRef, None if that has no namespace. `driver`: None if it is a folder of a node."""
+    return {"metadata": {"name": "x"}, "spec": present(
+        claimRef=None if ns is False else {"name": "y"} | present(namespace=ns), storageClassName=storage_class,
+        mountOptions=options, **({"csi": {"driver": driver}} if driver else {"hostPath": {"path": "/"}}))}
+
+
+def volume_fields(volume):
+    spec = volume["spec"]
+    return [spec.get("claimRef", {}).get("namespace", "-"), spec.get("storageClassName", "-"),
+            spec.get("csi", {}).get("driver", "-"), "+".join(spec.get("mountOptions", [])) or "-"]
+
+
+@needs_yq
+@sites
+def test_lean_has_the_expressions_of_a_site(tmp_path, entries):
+    """The theorems are about any list of entries. This is what the validator makes a site write for its own."""
+    policies = {vap["metadata"]["name"]: [rule["expression"] for rule in vap["spec"]["validations"]]
+                for vap in manifest_docs("ValidatingAdmissionPolicy", site_manifests(tmp_path, entries))}
+    texts = [policies[CLAIM_GUARD], policies[VOLUME_GUARD]]
+    others = [other for other in SITES if other != entries]
+    assert lean([["SITE", line([listed, *texts])] for listed in (entries, *others)]) == ["true"] + ["false"] * len(others)
+
+
+@needs_yq
+@sites
+def test_claim_model_matches_real_cel(tmp_path, entries):
+    """Every new claim and every update."""
+    admits = cel_of(site_manifests(tmp_path, entries))
+    claims = [claim_object(*case) for case in itertools.product(
+        RING_OF_NS, (None, "", *CLASSES), ((), ("dataSource",), ("dataSourceRef",), ("dataSource", "dataSourceRef")), (None, "", "x"))]
+    assert read_by_lean("claim", claims) == [claim_fields(claim) for claim in claims]
+    writes = [(old, new) for new in claims for old in (
+        None, *(claim_object(new["metadata"]["namespace"], None, (), attributes) for attributes in (None, "", "x")))]
+    model = lean([["CLAIM", line([entries, old, new])] for old, new in writes])
+    for (old, new), verdict in zip(writes, model, strict=True):
+        assert (verdict == "true") == admits(CLAIM_GUARD, new, old), (old, new)
+    # Admitted: for each entry one new claim, and an update if it takes the attributes class away, keeps it or had none.
+    assert model.count("true") == len(entries) + len(claims) // 3 * (3 + 1 + 1)
+
+
+@needs_yq
+@sites
+def test_volume_model_matches_real_cel(tmp_path, entries):
+    """Every new volume by everyone, and every update that changes for whom it is or its mount options."""
+    admits, rng = cel_of(site_manifests(tmp_path, entries)), random.Random(20261227)
+    outside = (False, None, "default")
+    namespaces, classes, drivers, accounts = (*outside, *RING_OF_NS), (None, *CLASSES), (None, *DRIVERS), (*ACCOUNTS, "someone")
+    new_ones = [(account, None, volume_object(ns, storage_class, driver, rng.choice(OPTIONS)))
+                for ns, storage_class, driver, account in itertools.product(namespaces, classes, drivers, accounts)]
+    updates = [(rng.choice(accounts), *(volume_object(ns, storage_class, driver, options) for ns, options in (old, new)))
+               for old, new in itertools.product(itertools.product(namespaces, OPTIONS), repeat=2)
+               for storage_class, driver in [(rng.choice(classes), rng.choice(drivers))]]
+    volumes = [volume for _, *both in (*new_ones, *updates) for volume in both if volume]
+    assert read_by_lean("volume", volumes) == [volume_fields(volume) for volume in volumes]
+    for writes, admitted in (
+            # For each entry one volume for its ring. Outside, everything else than such volumes.
+            (new_ones, len(entries) + len(outside) * (len(classes) * len(drivers) * len(accounts) - len(entries))),
+            # Those that stay in their ring and keep their mount options, and everything that stays outside.
+            (updates, len(RING_OF_NS) * len(OPTIONS) + (len(outside) * len(OPTIONS)) ** 2)):
+        model = lean([["VOLUME", line([entries, *write])] for write in writes])
+        for (account, old, new), verdict in zip(writes, model, strict=True):
+            assert (verdict == "true") == admits(VOLUME_GUARD, new, old, account), (account, old, new)
+        assert model.count("true") == admitted
 
 
 # ---------- Gate acceptance ----------

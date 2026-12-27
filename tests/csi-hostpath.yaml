@@ -1,0 +1,68 @@
+# For scripts/live-kind-test.sh: the CSI driver with which Kubernetes tests storage. It keeps each volume as a folder on the
+# one node where it runs, so it is not for real use. Shortened from csi-driver-host-path v1.19.0 and external-provisioner
+# v6.4.1. The provisioner makes the volumes, with the account that the entry for the ring names.
+apiVersion: v1
+kind: Namespace
+metadata: { name: storage }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: csi-provisioner, namespace: storage }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: csi-provisioner }
+rules:
+- { apiGroups: [""], resources: [persistentvolumes], verbs: [get, list, watch, create, patch, delete] }
+- { apiGroups: [""], resources: [persistentvolumeclaims], verbs: [get, list, watch, update] }
+- { apiGroups: [""], resources: [events], verbs: [list, watch, create, update, patch] }
+- { apiGroups: [""], resources: [nodes], verbs: [get, list, watch] }
+- { apiGroups: [storage.k8s.io], resources: [storageclasses, csinodes, volumeattachments], verbs: [get, list, watch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: csi-provisioner }
+subjects: [{ kind: ServiceAccount, name: csi-provisioner, namespace: storage }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: csi-provisioner }
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata: { name: hostpath.csi.k8s.io }
+spec: { attachRequired: false, podInfoOnMount: true, volumeLifecycleModes: [Persistent], fsGroupPolicy: File }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: csi-hostpath, namespace: storage }
+spec:
+  serviceName: csi-hostpath
+  replicas: 1
+  selector: { matchLabels: { app: csi-hostpath } }
+  template:
+    metadata: { labels: { app: csi-hostpath } }
+    spec:
+      serviceAccountName: csi-provisioner
+      containers:
+      - name: driver
+        image: registry.k8s.io/sig-storage/hostpathplugin:v1.19.0@sha256:3af7d1b51d7af6e1858fcb0f08d87c89b4cc64cc709adfa9d75320da8f2f175c
+        args: [--drivername=hostpath.csi.k8s.io, --endpoint=unix:///csi/csi.sock, --nodeid=$(NODE)]
+        env: [{ name: NODE, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }]
+        securityContext: { privileged: true }
+        volumeMounts:
+        - { name: socket, mountPath: /csi }
+        - { name: data, mountPath: /csi-data-dir }
+        - { name: pods, mountPath: /var/lib/kubelet/pods, mountPropagation: Bidirectional }
+        - { name: plugins, mountPath: /var/lib/kubelet/plugins, mountPropagation: Bidirectional }
+      - name: registrar
+        image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:f847fb218cdf1d0f0fa79772ca6f46e11d25635eb49c06efb5dccd00b5245ef5
+        args: [--csi-address=/csi/csi.sock, --kubelet-registration-path=/var/lib/kubelet/plugins/csi-hostpath/csi.sock]
+        volumeMounts: [{ name: socket, mountPath: /csi }, { name: registration, mountPath: /registration }]
+      - name: provisioner
+        image: registry.k8s.io/sig-storage/csi-provisioner:v6.4.1@sha256:9e76a2c599ffd7a66f08feeb62ddec61e3545eaa442f8f8f6a495569c0b06829
+        args: [--csi-address=/csi/csi.sock, --feature-gates=Topology=true]
+        volumeMounts: [{ name: socket, mountPath: /csi }]
+      volumes:
+      - { name: socket, hostPath: { path: /var/lib/kubelet/plugins/csi-hostpath, type: DirectoryOrCreate } }
+      - { name: data, hostPath: { path: /var/lib/csi-hostpath-data, type: DirectoryOrCreate } }
+      - { name: pods, hostPath: { path: /var/lib/kubelet/pods, type: Directory } }
+      - { name: plugins, hostPath: { path: /var/lib/kubelet/plugins, type: Directory } }
+      - { name: registration, hostPath: { path: /var/lib/kubelet/plugins_registry, type: Directory } }

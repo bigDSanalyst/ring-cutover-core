@@ -4,12 +4,13 @@
 # Flips the remaining [LOOK] items to [run]:
 #   1. kubectl apply --dry-run=server against real Cilium CRDs
 #   2. Pod Security levels baseline (R0) and restricted (R1-R4) and, each on its own, the policies of the admission
-#      guard (spoofing, relabelling, tokens, certificates, node access, hostPort, capabilities, images, token Secrets) in
-#      all 5 rings
+#      guard (spoofing, relabelling, tokens, certificates, node access, hostPort, capabilities, images, token Secrets,
+#      volumes) in all 5 rings
 #   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed and authenticated, OLD_EPOCH / R4->R1 / unlabeled / external DNS /
 #      internet dropped)
 #   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion + refusal while Cilium does not enforce
-#      the rules of a ring pod, also after a restart of the agents during policy changes
+#      the rules of a ring pod, also after a restart of the agents during policy changes, or while a ring has an old volume
+#   5. Storage for one ring from a real CSI driver, once its storage class is listed, and a flip with it
 set -euo pipefail
 
 wait_tcp_allow() {
@@ -29,7 +30,7 @@ CLUSTER="${CLUSTER:-ring-confinement-test}"
 BUSYBOX=busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
 trap 'kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
 
-echo "[1/7] Creating kind cluster ($CLUSTER) without default CNI..."
+echo "[1/8] Creating kind cluster ($CLUSTER) without default CNI..."
 kind create cluster --name "$CLUSTER" ${NODE_IMAGE:+--image "$NODE_IMAGE"} --config - <<'EOF'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -41,7 +42,7 @@ nodes:
 EOF
 kubectl version
 
-echo "[2/7] Installing Cilium with SPIRE mutual authentication..."
+echo "[2/8] Installing Cilium with SPIRE mutual authentication..."
 if ! cilium install --version 1.20.6 \
   --set authentication.enabled=true \
   --set authentication.mutual.spire.enabled=true \
@@ -56,13 +57,14 @@ if ! cilium install --version 1.20.6 \
   exit 1
 fi
 
-echo "[3/7] Creating ring namespaces & running validate-cnp.sh with live server dry-run..."
+echo "[3/8] Creating ring namespaces & running validate-cnp.sh with live server dry-run..."
 kubectl apply -f manifests/namespaces.yaml
 bash scripts/validate-cnp.sh --require-cluster manifests
 
-echo "[4/7] Applying namespaces, ValidatingAdmissionPolicies, and ring policies..."
+echo "[4/8] Applying namespaces, ValidatingAdmissionPolicies, and ring policies..."
 kubectl apply -f manifests/namespaces.yaml
-# A token Secret and a pod from before the guard: step 5 checks what can still be done with them.
+# A token Secret, a pod and a volume from before the guard: step 5 checks what can still be done with them. The volume is a
+# folder of a node.
 kubectl -n ring3-pii wait --for=create serviceaccount/default --timeout=60s
 kubectl create -f - <<'EOF'
 apiVersion: v1
@@ -81,12 +83,27 @@ spec:
       image: busybox:1.36
       command: ["sleep", "3600"]
       securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: old-volume }
+spec:
+  capacity: { storage: 1Mi }
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  hostPath: { path: /etc }
+  claimRef: { namespace: ring3-pii, name: old-claim }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: old-claim, namespace: ring3-pii }
+spec: { accessModes: [ReadWriteOnce], storageClassName: "", volumeName: old-volume, resources: { requests: { storage: 1Mi } } }
 EOF
 kubectl apply -f manifests/admission-ring-guard.yaml
 kubectl apply -f manifests/r0-identity.yaml -f manifests/r1-store-ot.yaml \
               -f manifests/r2-inventory.yaml -f manifests/r3-pii.yaml -f manifests/r4-edge.yaml
 
-echo "[5/7] Verifying the Pod Security levels and the ValidatingAdmissionPolicy guard..."
+echo "[5/8] Verifying the Pod Security levels and the ValidatingAdmissionPolicy guard..."
 # Server-side dry run of a pod that passes every check, after the caller's changes to it: <ring> [yq expression]
 pod() {
   local ring="$1" epoch="" safe="securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }"
@@ -112,6 +129,29 @@ apiVersion: v1
 kind: Secret
 metadata: { name: probe, namespace: ring${1#r}, annotations: { kubernetes.io/service-account.name: default } }
 type: $2
+EOF
+}
+# Server-side dry run of a new claim: <namespace> [yq expression]
+claim() {
+  yq "${2:-.}" <<EOF | kubectl create --dry-run=server -f - 2>&1
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: probe, namespace: $1 }
+spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Mi } } }
+EOF
+}
+# Server-side dry run of a volume that someone makes by hand for a claim: <namespace> [yq expression]
+volume() {
+  yq "${2:-.}" <<EOF | kubectl create --dry-run=server -f - 2>&1
+apiVersion: v1
+kind: PersistentVolume
+metadata: { name: probe }
+spec:
+  capacity: { storage: 1Mi }
+  accessModes: [ReadWriteOnce]
+  storageClassName: ring1
+  csi: { driver: hostpath.csi.k8s.io, volumeHandle: any }
+  claimRef: { namespace: $1, name: probe }
 EOF
 }
 # A new Binding for a pod that does not exist: <ring> <label>
@@ -159,6 +199,8 @@ wait_refused ring-label-integrity-guard pod r4-edge "$AUTOMOUNT"
 wait_refused ring-secret-guard secret r4-edge "$TOKEN_SECRET"
 wait_refused ring-image-guard pod r4-edge "$TAG"
 wait_refused ring-relabel-guard binding r4-edge epoch
+wait_refused ring-claim-guard claim ring4-edge
+wait_refused ring-volume-guard volume ring4-edge
 
 # Everything is on, as the manifests set it. Kubernetes asks the Pod Security level before the guard.
 for ring in $RINGS; do
@@ -184,12 +226,13 @@ expect_admitted pod r0-identity "$PROJECT"
 echo "  OK: Pod Security levels denied SYS_MODULE and BPF in all 5 rings and loose settings in R1-R4; R0 keeps its token."
 
 # If several checks refuse a pod, Kubernetes names only one of them. So that every policy has to refuse by itself, the
-# levels are off from here to the flip, and the capability guard until its own turn. Without both, SYS_MODULE passes.
+# levels are off from here to the flip, and the guards for capabilities and for a pod's volumes until their own turn. Without
+# the levels and the first of the two, SYS_MODULE passes.
 # The namespaces also lose their label `ring`, but not their name: Kubernetes puts that label back at once. So the guard
 # has to find them by it.
 kubectl label ns -l ring ring- kubernetes.io/metadata.name- pod-security.kubernetes.io/enforce-
 [ -z "$(kubectl get ns -l ring -o name)" ] || { echo "FAIL: namespaces kept their label ring!" >&2; exit 1; }
-kubectl delete validatingadmissionpolicybinding ring-capability-guard-binding
+kubectl delete validatingadmissionpolicybinding ring-capability-guard-binding ring-pod-volume-guard-binding
 for ring in $RINGS; do
   for _ in $(seq 1 15); do
     if pod "$ring" "$(adds SYS_MODULE)" >/dev/null; then break; fi
@@ -304,7 +347,8 @@ echo "  OK: ValidatingAdmissionPolicy denied pod missing ring label."
 
 # The API server accepts a rule that reads a misspelt field, and that rule then never refuses anything. Kubernetes
 # type-checks the policy in the background and reports it here.
-for policy in ring-label-integrity-guard ring-secret-guard ring-capability-guard ring-image-guard ring-relabel-guard; do
+for policy in ring-label-integrity-guard ring-secret-guard ring-capability-guard ring-image-guard ring-relabel-guard \
+    ring-pod-volume-guard ring-claim-guard ring-volume-guard; do
   kubectl wait --for=jsonpath='{.status.typeChecking}' "validatingadmissionpolicy/$policy" --timeout=60s >/dev/null
   WARNINGS=$(kubectl get validatingadmissionpolicy "$policy" -o jsonpath='{.status.typeChecking.expressionWarnings}')
   [ -z "$WARNINGS" ] || { echo "FAIL: type errors in $policy: $WARNINGS" >&2; exit 1; }
@@ -378,9 +422,32 @@ expect_refused ring-secret-guard \
 expect_refused "field is immutable" kubectl -n ring3-pii patch secret old-token -p '{"type": "Opaque"}'
 expect_admitted kubectl -n ring3-pii delete secret old-token
 echo "  OK: ValidatingAdmissionPolicy denied new service account token Secrets outside ring0-identity."
+
+# As long as no storage class is listed, no ring gets any storage: not from the default class of `kind` and not by hand.
+# Other namespaces do.
+[ "$(kubectl get storageclass standard -o jsonpath='{.metadata.annotations.storageclass\.kubernetes\.io/is-default-class}')" = true ] || {
+  echo "FAIL: the cluster has no default storage class, so the test of a claim without a class would say nothing!" >&2; exit 1
+}
+for ring in $RINGS; do
+  for change in . '.spec.storageClassName = "standard"' '.spec.storageClassName = ""' '.spec.volumeName = "any"'; do
+    expect_refused ring-claim-guard claim "ring${ring#r}" "$change"
+  done
+  for change in . 'del(.spec.csi) | .spec.hostPath.path = "/"' 'del(.spec.csi) | .spec.nfs = {"server": "192.0.2.1", "path": "/"}'; do
+    expect_refused ring-volume-guard volume "ring${ring#r}" "$change"
+  done
+done
+expect_admitted claim default
+expect_admitted volume default 'del(.spec.csi) | .spec.hostPath.path = "/"'
+# The volume from before the guard can be managed, but it stays where it is.
+expect_admitted kubectl -n ring3-pii label pvc old-claim checked=yes
+expect_admitted kubectl label pv old-volume checked=yes
+for namespace in default ring4-edge; do
+  expect_refused ring-volume-guard kubectl patch pv old-volume -p '{"spec": {"claimRef": {"namespace": "'$namespace'"}}}'
+done
+echo "  OK: ValidatingAdmissionPolicy denied claims and PersistentVolumes for all 5 rings while no storage class is listed."
 echo "  OK: the guard found the ring namespaces by name, without their label ring."
 
-echo "[6/7] Deploying canary pods & verifying pre-flip datapath + L7 DNS lock..."
+echo "[6/8] Deploying canary pods & verifying pre-flip datapath + L7 DNS lock..."
 kubectl apply -f - <<EOF
 apiVersion: v1
 kind: Pod
@@ -431,7 +498,7 @@ spec:
   containers:
     - name: c
       image: $BUSYBOX
-      command: ["sleep", "600"]
+      command: ["sleep", "3600"]
       securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
 ---
 apiVersion: v1
@@ -443,7 +510,7 @@ spec:
   containers:
     - name: c
       image: $BUSYBOX
-      command: ["sleep", "600"]
+      command: ["sleep", "3600"]
       securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
 EOF
 
@@ -478,7 +545,7 @@ done
 echo "  OK: R4 and R2 proved their identities to each other."
 
 # Nor do the rings reach an address on the internet. A pod outside them does, so the address answers.
-kubectl run outside --image=busybox:1.36 --restart=Never -- sleep 600
+kubectl run outside --image=busybox:1.36 --restart=Never -- sleep 3600
 kubectl wait --for=condition=Ready pod/outside --timeout=90s
 wait_tcp_allow default outside 1.1.1.1 443
 for source in "ring1-store-ot r1-ot" "ring2-inventory r2-svc" "ring4-edge r4-new"; do
@@ -545,7 +612,23 @@ expect_refused ring-capability-guard debug_r1 baseline
 expect_admitted debug_r1 restricted
 echo "  OK: ValidatingAdmissionPolicy denied containers outside ring0-identity that keep or add capabilities."
 
-echo "[7/7] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
+# The turn of the guard for a pod's volumes. The pod names a claim, never the storage itself.
+with_volume() { echo ".spec.volumes += [{\"name\": \"more\", $1}]"; }
+wait_refused ring-pod-volume-guard pod r4-edge "$(with_volume '"csi": {"driver": "hostpath.csi.k8s.io"}')"
+for ring in $RINGS; do
+  for volume in '"csi": {"driver": "hostpath.csi.k8s.io"}' '"nfs": {"server": "192.0.2.1", "path": "/"}' \
+      '"iscsi": {"targetPortal": "192.0.2.1", "iqn": "iqn.2001-04.com.example:any", "lun": 0}'; do
+    expect_refused ring-pod-volume-guard pod "$ring" "$(with_volume "$volume")"
+  done
+  for volume in '"persistentVolumeClaim": {"claimName": "any"}' '"configMap": {"name": "any"}' '"secret": {"secretName": "any"}' \
+      '"downwardAPI": {}' \
+      '"ephemeral": {"volumeClaimTemplate": {"spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Mi"}}}}}'; do
+    expect_admitted pod "$ring" "$(with_volume "$volume")"
+  done
+done
+echo "  OK: ValidatingAdmissionPolicy denied pods that name their storage themselves in all 5 rings."
+
+echo "[7/8] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
 GATE_TMP=$(mktemp -d)
 trap 'rm -rf "$GATE_TMP"; kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
 
@@ -556,6 +639,13 @@ fi
 grep -q "labels drifted" /tmp/flip-labels.out || { echo "FAIL: flip stopped, but not at the missing label:" >&2; cat /tmp/flip-labels.out >&2; exit 1; }
 kubectl apply -f manifests/namespaces.yaml
 echo "  OK: epoch-flip.sh refused to run without the Pod Security labels."
+
+# Nor may it start while a ring has a volume that nobody has listed.
+expect_refused "no storage class listed in ring-volume-guard can have made: ['old-volume for ring3-pii/old-claim']" \
+  bash scripts/epoch-flip.sh t manifests
+kubectl -n ring3-pii delete pvc old-claim
+kubectl delete pv old-volume
+echo "  OK: epoch-flip.sh refused to run while a ring had a volume from before the guard."
 
 # Nor may it start while Cilium only logs what breaks the rules of a ring pod.
 R2_NODE=$(kubectl -n ring2-inventory get pod r2-svc -o jsonpath='{.spec.nodeName}')
@@ -731,4 +821,92 @@ if [ "$RC" -ne 7 ] || ! grep -q "extra=\[('ring1-store-ot', 'late')\]" /tmp/flip
 fi
 echo "  OK: the ring pods kept their rules when the agents restarted during policy changes."
 echo "  OK: epoch-flip.sh reported a policy that appeared during the flip."
-echo "PASS: live cluster CRD dry-run, admission guard, datapath/DNS canary, and epoch-flip barrier verified."
+kubectl -n ring1-store-ot delete ciliumnetworkpolicies.cilium.io late
+
+echo "[8/8] Listing a storage class for ring1-store-ot, using its storage and flipping to t with it..."
+kubectl apply -f tests/csi-hostpath.yaml
+kubectl -n storage rollout status statefulset/csi-hostpath --timeout=180s
+# In the way that the README describes: the class goes into the file of the ring and the entry into the guard. The validator
+# then says what the expressions have to be.
+SITE="$GATE_TMP/site"
+cp -r manifests "$SITE"
+python3 - "$SITE" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "tests")
+from test_cutover_gate import _list_storage
+_list_storage(Path(sys.argv[1]), [("ring1-store-ot", "ring1", "hostpath.csi.k8s.io", "system:serviceaccount:storage:csi-provisioner")])
+PY
+kubectl apply -f "$SITE/r1-store-ot.yaml" -f "$SITE/admission-ring-guard.yaml"
+bash scripts/validate-cnp.sh --require-cluster "$SITE"
+RING1='.spec.storageClassName = "ring1"'
+for _ in $(seq 1 15); do
+  if claim ring1-store-ot "$RING1" >/dev/null; then break; fi
+  sleep 1
+done
+for namespace in default ring1-store-ot; do
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: data, namespace: $namespace }
+spec: { accessModes: [ReadWriteOnce], storageClassName: ring1, resources: { requests: { storage: 1Mi } } }
+EOF
+done
+kubectl -n ring1-store-ot wait --for=jsonpath='{.status.phase}'=Bound pvc/data --timeout=90s
+with_data() { # <name of a new pod> <what it does with /data>
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: { name: $1, namespace: ring1-store-ot, labels: { ring: r1-store-ot } }
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, fsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: c
+      image: $BUSYBOX
+      command: ["sh", "-c", "$2"]
+      volumeMounts: [{ name: data, mountPath: /data }]
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+  volumes: [{ name: data, persistentVolumeClaim: { claimName: data } }]
+EOF
+  kubectl -n ring1-store-ot wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$1" --timeout=90s
+}
+with_data writer 'echo kept > /data/file'
+with_data reader 'cat /data/file'
+[ "$(kubectl -n ring1-store-ot logs reader)" = kept ] || { echo "FAIL: the second pod did not find what the first one wrote!" >&2; exit 1; }
+echo "  OK: ring1-store-ot has storage from the listed class, which a second pod finds as the first one left it."
+
+# This class is for no other ring and only for empty volumes. Nobody but the listed account makes them, not even an
+# administrator, and nobody changes where they belong or how they are mounted.
+for ring in r0-identity r2-inventory r3-pii r4-edge; do
+  expect_refused ring-claim-guard claim "ring${ring#r}" "$RING1"
+done
+expect_refused ring-claim-guard claim ring1-store-ot "$RING1 | .spec.dataSource = {\"kind\": \"PersistentVolumeClaim\", \"name\": \"data\"}"
+expect_refused ring-claim-guard claim ring1-store-ot "$RING1 | .spec.volumeAttributesClassName = \"any\""
+expect_refused "(this request came from kubernetes-admin)" volume ring1-store-ot
+VOLUME=$(kubectl -n ring1-store-ot get pvc data -o jsonpath='{.spec.volumeName}')
+expect_refused ring-volume-guard kubectl patch pv "$VOLUME" -p '{"spec": {"mountOptions": ["ip=192.0.2.1"]}}'
+expect_refused ring-volume-guard kubectl patch pv "$VOLUME" -p '{"spec": {"claimRef": {"namespace": "ring4-edge"}}}'
+# The claim outside the rings gets no volume, and the log of the provisioner says why and which account has asked.
+[ "$(kubectl -n default get pvc data -o jsonpath='{.status.phase}')" = Pending ] || {
+  echo "FAIL: a claim outside the rings got a volume of the class for ring1-store-ot!" >&2; exit 1
+}
+kubectl -n storage logs csi-hostpath-0 -c provisioner > /tmp/provisioner.out
+grep -q "ring-volume-guard: .* (this request came from system:serviceaccount:storage:csi-provisioner)" /tmp/provisioner.out || {
+  echo "FAIL: the provisioner does not report that the guard has refused its volume for the namespace default:" >&2
+  tail -20 /tmp/provisioner.out >&2; exit 1
+}
+kubectl -n default delete pvc data
+echo "  OK: ValidatingAdmissionPolicy denied every other way to storage of the listed class."
+
+# Kubernetes does not let anyone change a class, but one can replace it. Then the flip must not start.
+kubectl delete storageclass ring1
+yq 'select(.kind == "StorageClass") | .mountOptions = ["ip=192.0.2.1"]' "$SITE/r1-store-ot.yaml" | kubectl create -f -
+expect_refused "live StorageClass ring1 drifted" bash scripts/epoch-flip.sh t "$SITE"
+kubectl delete storageclass ring1
+kubectl apply -f "$SITE/r1-store-ot.yaml"
+bash scripts/epoch-flip.sh t "$SITE"
+wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443
+echo "  OK: epoch-flip.sh refused to run with another class of the same name, and flipped with the storage in place."
+echo "PASS: live cluster CRD dry-run, admission guard, datapath/DNS canary, epoch-flip barrier, and storage verified."

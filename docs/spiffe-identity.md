@@ -87,7 +87,7 @@ The update to 1.21 does not have to wait for this design, and this design not fo
 
 ## What breaks
 
-- **The socket is a volume in the pod.** The guard today allows it: a `csi.spiffe.io` volume is a `csi` volume, which the Pod Security level `restricted` permits, and it carries no token. But the storage rules of [docs/storage-policy.md](storage-policy.md) would refuse a pod that names storage itself. That rule therefore names `csi.spiffe.io` as its one exception (already in that brief, tried). Without the storage rules, nothing changes.
+- **The socket is a volume in the pod.** A `csi.spiffe.io` volume is a `csi` volume, which the Pod Security level `restricted` permits, and it carries no token. But since the [storage rules](storage-policy.md), the guard refuses pods that name storage themselves (`ring-pod-volume-guard`). This rule therefore has to name `csi.spiffe.io` as its one exception (tried).
 - **Every ring pod needs the socket and a workload that uses it.** A pod that ignores its certificate gains nothing. This is work in each service, not a setting.
 - **The flip gets one more thing to change:** the rule for R4, after the policies, and back again if it has to roll back. The drift check has to compare both rules with the signed ones. That is a change to a signed script, so it belongs in v13.0.0 and not in a smaller release.
 
