@@ -103,6 +103,29 @@ jobs:
       - name: Prove what each CEL expression of the guard means
         run: pytest -v -n 4 tests/test_cel_proofs.py
 
+  approvers:
+    name: Approvers' keys in software tokens (PKCS#11)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install yq, kubectl & liboqs
+        uses: ./.github/actions/tools
+
+      # pkcs11-tool can use ML-DSA since OpenSC 0.27, and the token needs OpenSSL 3.5. Ubuntu 26.04 has both.
+      - name: Install pkcs11-tool, the pinned software token & Python deps
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq opensc >/dev/null
+          pip install -q "cryptography>=48" pexpect
+          module="$(bash tests/install_kryoptic.sh)"
+          echo "PKCS11_MODULE=$module" >> "$GITHUB_ENV"
+
+      - name: Sign a record as the README says, up to the gate
+        run: pytest -v tests/test_approve.py
+
   live-kind-cilium-canary:
     name: Live kind + Cilium, Kubernetes ${{ matrix.version }} (CRD dry-run, Admission, Datapath/DNS Canary & Epoch Flip)
     runs-on: ubuntu-latest
