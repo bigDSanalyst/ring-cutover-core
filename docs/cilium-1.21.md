@@ -41,7 +41,7 @@ The Cilium agents of two nodes show each other a certificate from SPIRE for each
 | **WireGuard, strict mode** ([documentation](https://github.com/cilium/cilium/blob/v1.20.6/Documentation/security/network/encryption.rst)) | keep working | each node, not each pod | between nodes | part of 1.20 and of the preview of 1.21 |
 | **ztunnel**, which Cilium suggests ([documentation](https://github.com/cilium/cilium/blob/v1.21.0-pre.5/Documentation/security/network/encryption-ztunnel.rst)) | rules on ports do not work: Cilium sees only port 15008 and [sends ztunnel no rules](https://github.com/cilium/cilium/blob/v1.21.0-pre.5/pkg/ztunnel/xds/stream_processor.go) | each pod, by its service account; `ring` and `epoch` are not part of it | only TCP | beta; its built-in CA is only for tests |
 | **Istio** ([documentation](https://github.com/cilium/cilium/blob/v1.21.0-pre.5/Documentation/network/servicemesh/istio.rst)) | without sidecars as with ztunnel, so Istio would have to enforce them; with sidecars, every pod needs a service account token, which the guard refuses in R1-R4 | each pod, by its service account | yes | a second system to run and to check |
-| **Certificates in the applications**, issued by SPIRE | keep working | each pod, for every connection | yes | every application has to do it, and nothing here could check it |
+| **Certificates in the applications**, issued by SPIRE ([design](spiffe-identity.md)) | keep working | each pod, for every connection | yes | tried with the preview of 1.21; every application has to do it, and nothing here could check it |
 
 In strict mode, a node drops traffic from other nodes' pods that did not come through the tunnel. Its limits: each node publishes its key in its `CiliumNode` object, so whoever may change these objects can add a key; strict mode covers only network interfaces that Cilium manages and, for outgoing traffic, only IPv4. WireGuard's key exchange is not post-quantum.
 
@@ -49,7 +49,7 @@ In strict mode, a node drops traffic from other nodes' pods that did not come th
 
 1. **On 1.20:** turn on WireGuard with strict mode next to the authentication. Then nothing is given up while it is being tested. The flip asks every agent whether it is on, as it does with SPIRE today.
 2. **After that:** a release that drops `authentication` and supports 1.21. What gets lost is SPIRE's certificate for each identity. What is gained is encryption, and node keys that count for every packet.
-3. Whoever needs proof for each pod adds certificates in the applications. That does not depend on the version of Cilium.
+3. Whoever needs proof for each pod adds [certificates in the applications](spiffe-identity.md). That does not depend on the version of Cilium: the same set-up worked with 1.20.6 and with 1.21.0-pre.5.
 
 Not tried yet: step 1. The machine that the rest was tried on has no WireGuard in its kernel. A live test has to show that all rules between the rings still work with strict mode, and that the flip notices when it is off.
 
