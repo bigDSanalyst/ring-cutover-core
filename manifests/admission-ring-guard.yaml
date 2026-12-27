@@ -310,7 +310,8 @@ spec:
         - ring4-edge
 ---
 # A pod names no storage itself. The list says what is allowed, so a type that a later Kubernetes adds is refused, too. No
-# update can change the volumes of a pod.
+# update can change the volumes of a pod. Of the CSI drivers, a pod may name only csi.spiffe.io, which stores nothing: it
+# shows the pod the socket where SPIRE gives it its name. All pods of a node share that directory, so it has to be read-only.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -331,7 +332,7 @@ spec:
   - expression: >-
       !has(object.spec.volumes) || object.spec.volumes.all(v, has(v.configMap) || has(v.downwardAPI) ||
       has(v.emptyDir) || has(v.ephemeral) || has(v.image) || has(v.persistentVolumeClaim) || has(v.projected) ||
-      has(v.secret))
+      has(v.secret) || (has(v.csi) && v.csi.driver == 'csi.spiffe.io' && has(v.csi.readOnly) && v.csi.readOnly))
     message: 'ring-pod-volume-guard: a pod in a ring names no storage itself, only claims'
 ---
 apiVersion: admissionregistration.k8s.io/v1

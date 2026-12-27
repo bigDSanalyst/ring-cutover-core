@@ -74,6 +74,9 @@ def flips(tmp_path_factory):
     for number, epoch in epochs.items():
         for name in ("r0-identity.yaml", "r2-inventory.yaml"):
             edit(tmp / "manifests" / name, f'epoch: "{"t-plus-1" if number == 1 else old}"', f'epoch: "{epoch}"')
+        if number > 1:  # From the second flip on, the site gives the rings names.
+            rules = (REPO / "spiffe/ring-names.yaml").read_text()
+            (tmp / "manifests/ring-names.yaml").write_text(rules.replace("epoch: t-plus-1", f"epoch: {epoch}"))
         record = {**base_record(tmp / "manifests"), "target_epoch": epoch, "cutover_seq": number}
         record["checks"] = [
             {"id": name, "tag": "[run]", "status": "PASS", "artifact_file": name, "artifact_sha384": sha384_text("PASS")}

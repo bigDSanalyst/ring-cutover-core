@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Full-cluster live-vs-disk drift check, also of what the Cilium agents enforce + atomic full-/spec JSON-patch epoch flip +
 # confirmed rollback on patch or barrier failure + per-node cilium-dbg barrier + the same drift check once more.
+# If the manifests give the rings names (SPIRE), the rule for those of R4 follows the policies, right after the barrier.
 # With `check` instead of an epoch, it only runs the drift check, for the epoch that is live. That changes nothing.
 # Exit codes (cutover_gate.py adds 20):
 #   0    flipped, all agents converged, everything else still as signed
 #   1-5  epochs unchanged: preflight failed or was stopped, or the flip was rolled back and the old specs read back
-#   6    rollback not confirmed: r0 and r2 may be on different epochs
+#   6    rollback not confirmed: r0, r2 and the names may be on different epochs
 #   7    flipped, but the drift check afterwards failed: stderr says what no longer matches or could not be read
 set -euo pipefail
 
@@ -33,7 +34,7 @@ esac
 # Always the full name: with cnp or ccnp, kubectl may pick another resource that someone has given the same name.
 CNP=ciliumnetworkpolicies.cilium.io
 
-# Compare everything live with the signed manifests, both R4-edge policies being on epoch $1.
+# Compare everything live with the signed manifests, both R4-edge policies and the names of R4 being on epoch $1.
 # With $2 and $3, also write the patches to epoch $2 and back into directory $3.
 drift_check() {
   python3 - "$MANIFESTS_DIR" "$@" <<'PY'
@@ -108,13 +109,13 @@ def drift(msg):
     print(f"ERROR: {msg}", file=sys.stderr)
     sys.exit(4)
 
-def kget(*args):
+def kget(*args, output=("-o", "json")):
     try:
-        return json.loads(subprocess.check_output(["kubectl", *args, "-o", "json"], text=True))
+        return json.loads(subprocess.check_output(["kubectl", *args, *output], text=True))
     except subprocess.CalledProcessError:
         drift(f"kubectl {' '.join(args)} failed")
 
-disk_np, disk_ns, disk_vaps, disk_vapbs, disk_classes = set(), {}, {}, {}, {}
+disk_np, disk_ns, disk_vaps, disk_vapbs, disk_classes, disk_names = set(), {}, {}, {}, {}, {}
 for p in sorted(mdir.glob("*.yaml")):
     for doc in _strict_load_all(p.read_text(encoding="utf-8")):
         if not isinstance(doc, dict):
@@ -129,6 +130,8 @@ for p in sorted(mdir.glob("*.yaml")):
             disk_vapbs[doc["metadata"]["name"]] = doc["spec"]
         elif doc.get("kind") == "StorageClass":
             disk_classes[doc["metadata"]["name"]] = doc
+        elif doc.get("kind") == "ClusterSPIFFEID":
+            disk_names[doc["metadata"]["name"]] = doc["spec"]
 if "ring-volume-guard" not in disk_vaps or not disk_vapbs:
     drift("signed manifests carry no ValidatingAdmissionPolicy/Binding, or none for volumes")
 
@@ -190,6 +193,17 @@ for volume in kget("get", "persistentvolumes")["items"]:
 if strange:
     drift(f"the rings have volumes that no storage class listed in ring-volume-guard can have made: {strange}")
 
+# SPIRE gives a name to whoever a live object of the class `rings` selects, whether someone has signed it or not.
+if disk_names:
+    disk_names["ring4-edge"]["podSelector"]["matchLabels"]["epoch"] = live_ep
+live_names = {}
+if any(group["name"] == "spire.spiffe.io" for group in kget("get", "--raw", "/apis", output=())["groups"]):
+    live_names = {item["metadata"]["name"]: item["spec"] for item in kget("get", "clusterspiffeids.spire.spiffe.io")["items"]
+                  if item["spec"].get("className") == "rings"}
+if live_names != disk_names:
+    drift("who gets a name from SPIRE is not as signed: "
+          f"{sorted(k for k in {**live_names, **disk_names} if live_names.get(k) != disk_names.get(k))}")
+
 # All of this can be right and the rules still not be in force: in audit mode, Cilium only logs; pods that are older than
 # Cilium have no rules; 1.20.2 to 1.20.4 can lose those of a pod for good if an agent restarts while any policy changes
 # (cilium/cilium#49091); and 1.21 no longer authenticates anyone. Rules from elsewhere can overrule them, too: from a
@@ -234,20 +248,22 @@ if len(sys.argv) == 3:
 
 # Write atomic whole-/spec test+replace JSON patches (forward and rollback)
 new_ep, out_dir = sys.argv[3], pathlib.Path(sys.argv[4])
-for ns, name in sorted(R4_POLS):
-    pre_spec = disk_cnps[(ns, name)]
+
+def write_patches(name, pre_spec, *path):
     post_spec = copy.deepcopy(pre_spec)
-    post_spec["ingress"][0]["fromEndpoints"][0]["matchLabels"]["epoch"] = new_ep
-    fwd = [
-        {"op": "test", "path": "/spec", "value": pre_spec},
-        {"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": new_ep},
-    ]
-    rev = [
-        {"op": "test", "path": "/spec", "value": post_spec},
-        {"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": live_ep},
-    ]
-    (out_dir / f"{name}.fwd.json").write_text(json.dumps(fwd), encoding="ascii")
-    (out_dir / f"{name}.rev.json").write_text(json.dumps(rev), encoding="ascii")
+    labels = post_spec
+    for key in path:
+        labels = labels[key]
+    labels["epoch"] = new_ep
+    where = "/".join(["/spec", *map(str, path), "epoch"])
+    for direction, spec, epoch in (("fwd", pre_spec, new_ep), ("rev", post_spec, live_ep)):
+        patch = [{"op": "test", "path": "/spec", "value": spec}, {"op": "replace", "path": where, "value": epoch}]
+        (out_dir / f"{name}.{direction}.json").write_text(json.dumps(patch), encoding="ascii")
+
+for ns, name in sorted(R4_POLS):
+    write_patches(name, disk_cnps[(ns, name)], "ingress", 0, "fromEndpoints", 0, "matchLabels")
+if disk_names:
+    write_patches("ring4-edge", disk_names["ring4-edge"], "podSelector", "matchLabels")
 PY
 }
 
@@ -285,17 +301,23 @@ for pod in "${CILIUM_PODS[@]}"; do
   PRE_REV["$pod"]="$rev"
 done
 
-apply_patch_file() {
-  local ns="$1" name="$2" pfile="$3"
-  kubectl -n "$ns" patch $CNP "$name" --type=json --patch-file "$pfile"
+# What says which epoch is live: kind, namespace and name. The last one has no namespace, and kubectl ignores the one here.
+R2=("$CNP" ring2-inventory r2-allow-r4-edge)
+R0=("$CNP" ring0-identity r0-allow-r4-edge)
+NAMES=(clusterspiffeids.spire.spiffe.io ring4-edge ring4-edge)
+with_names() { [ -e "$PATCH_TMP/ring4-edge.fwd.json" ]; }
+
+move() {
+  local kind="$1" ns="$2" name="$3" direction="$4"
+  kubectl -n "$ns" patch "$kind" "$name" --type=json --patch-file "$PATCH_TMP/$name.$direction.json"
 }
 
-# Restore one policy. A failed kubectl patch may still have been applied (the reply was lost), so its
-# exit status is ignored, forward and back: only the live spec, read back, says where the policy is.
+# Restore one of them. A failed kubectl patch may still have been applied (the reply was lost), so its
+# exit status is ignored, forward and back: only the live spec, read back, says where it is.
 undo() {
-  local ns="$1" name="$2"
-  apply_patch_file "$ns" "$name" "$PATCH_TMP/$name.rev.json" || true
-  kubectl -n "$ns" get $CNP "$name" -o json | python3 -I -c '
+  local kind="$1" ns="$2" name="$3"
+  move "$@" rev || true
+  kubectl -n "$ns" get "$kind" "$name" -o json | python3 -I -c '
 import json, sys
 old_spec = json.load(open(sys.argv[1]))[0]["value"]
 sys.exit(json.load(sys.stdin)["spec"] != old_spec)' "$PATCH_TMP/$name.fwd.json"
@@ -303,9 +325,10 @@ sys.exit(json.load(sys.stdin)["spec"] != old_spec)' "$PATCH_TMP/$name.fwd.json"
 
 rollback_and_exit() {
   local code="$1" confirmed=1
-  echo "ROLLBACK: reverting r0-allow-r4-edge and r2-allow-r4-edge to $OLD_EPOCH..." >&2
-  relay undo ring0-identity  r0-allow-r4-edge || confirmed=0
-  relay undo ring2-inventory r2-allow-r4-edge || confirmed=0
+  echo "ROLLBACK: reverting r0-allow-r4-edge, r2-allow-r4-edge and the names, if there are any, to $OLD_EPOCH..." >&2
+  ! with_names || relay undo "${NAMES[@]}" || confirmed=0
+  relay undo "${R0[@]}" || confirmed=0
+  relay undo "${R2[@]}" || confirmed=0
   if [ "$confirmed" = 0 ]; then
     echo "CRITICAL: rollback not confirmed -- R4-edge epoch state is indeterminate" >&2
     exit 6
@@ -318,8 +341,7 @@ rollback_and_exit() {
 set +e
 trap '' HUP INT QUIT TERM TSTP
 
-if ! { relay apply_patch_file ring2-inventory r2-allow-r4-edge "$PATCH_TMP/r2-allow-r4-edge.fwd.json" &&
-       relay apply_patch_file ring0-identity  r0-allow-r4-edge "$PATCH_TMP/r0-allow-r4-edge.fwd.json"; }; then
+if ! { relay move "${R2[@]}" fwd && relay move "${R0[@]}" fwd; }; then
   echo "ERROR: atomic /spec patch failed" >&2
   rollback_and_exit 4
 fi
@@ -342,6 +364,15 @@ for pod in "${CILIUM_PODS[@]}"; do
     rollback_and_exit 5
   fi
 done
+# The names follow only now that the old epoch has no path any more. Until then, it kept its name, and the new one had none. So
+# at no time does a pod get in without both.
+if with_names; then
+  if ! relay move "${NAMES[@]}" fwd; then
+    echo "ERROR: atomic /spec patch of the names failed" >&2
+    rollback_and_exit 4
+  fi
+  echo "PATCHED: epoch $OLD_EPOCH -> $NEW_EPOCH in the names for R4 (SPIRE follows within seconds)"
+fi
 # Anything may have changed while the agents converged, so compare everything again.
 if ! relay drift_check "$NEW_EPOCH"; then
   echo "ERROR: flipped, but the drift check afterwards failed (see above); epoch=$NEW_EPOCH is live, manual inspection required!" >&2

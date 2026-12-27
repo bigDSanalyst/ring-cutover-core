@@ -30,26 +30,66 @@ theorem has_type {fields : Fields} {type name : String} (h : readType fields = s
   case h_1 h => rw [h]; revert hn; revert name; decide
   case h_2 h => rw [h, List.lookup_cons]; cases name == type <;> rfl
 
+/-- `csi` is empty for every volume of another type. -/
+theorem type_csi {volume : Volume} (hv : readVolume v = some volume) : volume.csi.isSome = ("csi" == volume.type) := by
+  steps hv with _ _ htype _ _ hcsi
+  rw [<- has_type htype (by decide)]
+  unfold optional at hcsi
+  split at hcsi <;> rename_i h <;> rw [h]
+  . steps hcsi with _ _ _
+    rfl
+  . rw [<- Option.some.inj hcsi]
+    rfl
+
+theorem name_socket {volume : Volume} (hv : readVolume v = some volume) : Says (("v", v) :: vars)
+    (cel "has(v.csi) && v.csi.driver == 'csi.spiffe.io' && has(v.csi.readOnly) && v.csi.readOnly")
+    (volume.csi == some nameSocket) := by
+  steps hv with hv _ _ _ _ hcsi
+  refine says_if_has (.here hv) hcsi (by missing) fun h => ?_
+  have .intro _ (.intro he h) := h.exists_value
+  steps h with ho hdriver hreadOnly
+  refine (says_and (says_eq ((Finds.mk he ho).field hdriver) rfl) fun _ =>
+    says_if_has (Finds.mk he ho) hreadOnly (by missing) fun h => h.bool).trans ?_
+  show _ = some (Value.bool (_ == _ && _ == true))
+  rw [beq_true]
+
 theorem allowed_volume {volume : Volume} (hv : readVolume v = some volume) : Says (("v", v) :: vars)
     (cel "has(v.configMap) || has(v.downwardAPI) || has(v.emptyDir) || has(v.ephemeral) || has(v.image) || \
-      has(v.persistentVolumeClaim) || has(v.projected) || has(v.secret)") (allowedVolumes.contains volume.type) := by
+      has(v.persistentVolumeClaim) || has(v.projected) || has(v.secret) || (has(v.csi) && \
+      v.csi.driver == 'csi.spiffe.io' && has(v.csi.readOnly) && v.csi.readOnly)")
+    (allowedVolumes.contains volume.type && volume.csi.all (. == nameSocket)) := by
   have (name : String) (hn : Membership.mem allowedVolumes name) :
       Says (("v", v) :: vars) (.has (.var "v") name) (name == volume.type) := by
-    steps hv with hv _ htype _ _
+    steps hv with hv _ htype _ _ _
     exact (says_has (.here hv)).trans (by rw [has_type htype hn])
   refine (says_or (this _ (by decide)) fun _ => says_or (this _ (by decide)) fun _ =>
     says_or (this _ (by decide)) fun _ => says_or (this _ (by decide)) fun _ => says_or (this _ (by decide)) fun _ =>
-    says_or (this _ (by decide)) fun _ => says_or (this _ (by decide)) fun _ => this _ (by decide)).trans ?_
-  simp only [allowedVolumes, List.contains_cons, List.contains_nil, Bool.or_false, Bool.beq_comm (b := volume.type)]
+    says_or (this _ (by decide)) fun _ => says_or (this _ (by decide)) fun _ => says_or (this _ (by decide)) fun _ =>
+    name_socket hv).trans ?_
+  have hcsi := type_csi hv
+  rw [Bool.beq_comm] at hcsi
+  simp only [allowedVolumes, List.contains_cons, List.contains_nil, Bool.or_false, Bool.beq_comm (b := volume.type), <- hcsi]
+  cases h : volume.csi with
+  | none => simp
+  | some csi => rw [h] at hcsi; rw [eq_of_beq hcsi.symm]; simp
+
+theorem each_volume (volumes : List Volume) :
+    (volumes.all fun v => allowedVolumes.contains v.type && v.csi.all (. == nameSocket)) =
+    ((volumes.map Volume.type).all allowedVolumes.contains && (volumes.filterMap Volume.csi).all (. == nameSocket)) := by
+  induction volumes with
+  | nil => rfl
+  | cons v rest ih =>
+    rw [List.all_cons, ih, List.map_cons, List.all_cons, List.filterMap_cons]
+    cases v.csi <;> simp [Bool.and_assoc, Bool.and_left_comm]
 
 /-- `ring-pod-volume-guard` -/
 theorem pod_volume_guard {p : Pod} (h : Request vars old new) (hp : readPod new = some p) :
     passes "ring-pod-volume-guard" vars = admitsVolumes p := by
   steps hp with _ ho _ hs hv _ _ _ _ _ _ _ _
-  simp only [admitsVolumes, List.all_map]
   refine passes_one (text := podVolumeRule) (by simp [guards, List.lookup]) ?_
   rw [run, podVolumeRule.parsed, Option.bind_some]
-  exact says_every ((Finds.var h.object ho).field hs) hv fun _ _ => allowed_volume
+  refine (says_every ((Finds.var h.object ho).field hs) hv fun _ _ => allowed_volume).trans ?_
+  rw [each_volume, admitsVolumes]
 
 /-! ## Names and lists -/
 

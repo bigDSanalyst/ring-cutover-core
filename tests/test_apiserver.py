@@ -165,7 +165,9 @@ def random_volume(rng):
     kind, value = rng.choice((
         ("emptyDir", {}), ("hostPath", {"path": "/"}), ("image", {"reference": rng.choice((*PINNED, *NOT_PINNED))}),
         ("persistentVolumeClaim", {"claimName": "c"}), ("ephemeral", {"volumeClaimTemplate": {"spec": CLAIM_TEMPLATE}}),
-        ("csi", {"driver": "x.example"}), ("nfs", NFS), *[("projected", {"sources": sources})] * 6))
+        ("nfs", NFS), *[("projected", {"sources": sources})] * 6, *[("csi", {
+            "driver": rng.choice(("csi.spiffe.io", "csi.spiffe.io", "x.example")),
+            **rng.choice(({"readOnly": True}, {"readOnly": True}, {"readOnly": False}, {}))})] * 2))
     return {"name": f"v{rng.randrange(10**9)}", kind: value}
 
 

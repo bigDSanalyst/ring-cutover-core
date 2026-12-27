@@ -58,7 +58,8 @@ structure Container where
   image : String
 
 /-- `volumes` lists its volumes by type. `projected` lists the sources of its projected volumes by kind. Kubernetes allows
-each volume one type and each source one kind. `imageVolumes` lists the images that it mounts as volumes. -/
+each volume one type and each source one kind. `imageVolumes` lists the images that it mounts as volumes, and `csiVolumes`
+the driver of each `csi` volume and whether the volume is read-only. -/
 structure Pod where
   ring : Ring
   ringLabel : Option String
@@ -67,6 +68,7 @@ structure Pod where
   projected : List String
   imageVolumes : List String
   volumes : List String
+  csiVolumes : List (Prod String Bool)
   hostNetwork : Bool
   hostPID : Bool
   hostIPC : Bool
@@ -277,7 +279,7 @@ def admitsImages (old : Option Pod) (new : Pod) : Bool :=
 
 /-- The pod after an update, which has no effect if the guard refuses it. -/
 def Pod.update (p new : Pod) : Pod :=
-  if admitsImages (some p) new then { new with volumes := p.volumes, imageVolumes := p.imageVolumes } else p
+  if admitsImages (some p) new then { new with volumes := p.volumes, imageVolumes := p.imageVolumes, csiVolumes := p.csiVolumes } else p
 
 /-- Updates bring only pinned images into a pod. Any others were there from the start. -/
 theorem only_pinned_images_are_new (updates : List Pod) (p : Pod) (image : String)
@@ -365,11 +367,12 @@ def egress : List Edge := [
 /-- The receiving side carries the same edges and binds R4 peers to the live epoch. -/
 def ingress : List Edge := egress.map fun e => { e with epochBound := e.src = .r4 }
 
-/-- Epoch pinned by `r0-allow-r4-edge` and `r2-allow-r4-edge`.
-They are patched one after the other, so they can differ while a flip is in progress. -/
+/-- Epoch pinned by `r0-allow-r4-edge` and `r2-allow-r4-edge`, and the one whose R4 pods get a name from SPIRE, if the site
+gives the rings names. They are patched one after the other, so they can differ while a flip is in progress. -/
 structure Live where
   r0 : Epoch
   r2 : Epoch
+  names : Option Epoch := none
   deriving DecidableEq, Repr
 
 def Live.at (l : Live) (dst : Ring) : Epoch := if dst = .r2 then l.r2 else l.r0
@@ -502,7 +505,10 @@ theorem every_edge_is_usable (l : Live) :
       flow l (e.src.canonical (if e.src = .r4 then some (l.at e.dst) else none))
         e.dst.canonical e.port true) = true := by
   cases l with
-  | mk a b => cases a <;> cases b <;> decide
+  | mk a b names =>
+    cases names with
+    | none => cases a <;> cases b <;> decide
+    | some e => cases a <;> cases b <;> cases e <;> decide
 
 theorem r4_reaches_r1_through_r2 : Walk .r4 .r1 [.r4, .r2, .r1] :=
   .hop (by decide) (.hop (by decide) (.stop _))

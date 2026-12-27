@@ -76,23 +76,30 @@ def parseContainers (s : String) : Option (List Container) :=
     some { privileged := (<- parseBool privileged), hostPort := (<- parseBool hostPort),
            addedCaps := parseNames added, droppedCaps := parseNames dropped, image := ":".intercalate image }
 
+/-- `readOnly:driver`. A driver could contain colons. -/
+def parseCsi (s : String) : Option (List (Prod String Bool)) :=
+  (parseNames s).mapM fun row => do
+    let readOnly :: driver := row.splitOn ":" | none
+    some (":".intercalate driver, <- parseBool readOnly)
+
 def parsePod : List String -> Option Pod
-  | [ring, ringLabel, epochLabel, token, projected, imageVolumes, volumes, flags, containers, initContainers,
+  | [ring, ringLabel, epochLabel, token, projected, imageVolumes, volumes, csiVolumes, flags, containers, initContainers,
      ephemeralContainers] => do
     let [hostNetwork, hostPID, hostIPC, hostPath] <- parseBits flags | none
     let automountToken <- if token == "-" then some none else (parseBool token).map some
     some {
       ring := (<- parseRing ring), ringLabel := parseLabel ringLabel,
       epochLabel := parseLabel epochLabel, automountToken, projected := parseNames projected,
-      imageVolumes := parseNames imageVolumes, volumes := parseNames volumes, hostNetwork, hostPID, hostIPC, hostPath,
+      imageVolumes := parseNames imageVolumes, volumes := parseNames volumes, csiVolumes := (<- parseCsi csiVolumes),
+      hostNetwork, hostPID, hostIPC, hostPath,
       containers := (<- parseContainers containers), initContainers := (<- parseContainers initContainers),
       ephemeralContainers := (<- parseContainers ephemeralContainers) }
   | _ => none
 
 /-- A new pod, or a pod after an update and then the same pod before it. The answer has one word per guard. -/
 def evalAdmit (fields : List String) : Option String := do
-  let pod <- parsePod (fields.take 11)
-  let old <- if fields.length = 11 then some none else (parsePod (fields.drop 11)).map some
+  let pod <- parsePod (fields.take 12)
+  let old <- if fields.length = 12 then some none else (parsePod (fields.drop 12)).map some
   some s!"{admits pod} {admitsCaps pod} {admitsImages old pod} {admitsVolumes pod}"
 
 /-- `oldAccount` is absent for a new Secret. -/
@@ -137,16 +144,17 @@ def evalAccepts (fields : List String) : Option String := do
 
 def evalStep (fields : List String) : Option String := do
   let (env, lastSeq, record) <- parseAttempt (fields.take 17)
-  let [liveR0, liveR2, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 17
+  let [liveR0, liveR2, liveNames, validatorOk, execute, conditions, patches, preflightExit] := fields.drop 17
     | none
   let [preflight, barrier, readBack, noPostDrift] <- parseBits conditions | none
-  let [patchR2, patchR0, undoR0, undoR2] <- patches.toList.mapM parsePatch | none
-  let state : State := { lastSeq, live := { r0 := (<- parseEpoch liveR0), r2 := (<- parseEpoch liveR2) } }
+  let [patchR2, patchR0, patchNames, undoNames, undoR0, undoR2] <- patches.toList.mapM parsePatch | none
+  let names <- if liveNames == "-" then some none else (parseEpoch liveNames).map some
+  let state : State := { lastSeq, live := { r0 := (<- parseEpoch liveR0), r2 := (<- parseEpoch liveR2), names } }
   let (next, code) := step state {
     env, record, validatorOk := (<- parseBool validatorOk), execute := (<- parseBool execute),
     faults := { preflight, preflightExit := (<- preflightExit.toNat?), patchR2, patchR0, barrier,
-                undoR0, undoR2, readBack, noPostDrift } }
-  some s!"{next.lastSeq}\t{next.live.r0.label}\t{next.live.r2.label}\t{code}"
+                patchNames, undoNames, undoR0, undoR2, readBack, noPostDrift } }
+  some s!"{next.lastSeq}\t{next.live.r0.label}\t{next.live.r2.label}\t{(next.live.names.map Epoch.label).getD "-"}\t{code}"
 
 /-! ## The texts of the guard
 
@@ -264,8 +272,9 @@ def evalRead : List String -> Option String
     some ("\t".intercalate [
       pod.ring.ns, showLabel pod.ringLabel, showLabel pod.epochLabel,
       (pod.automountToken.map fun b => showBits [b]).getD "-", showNames pod.projected, showNames pod.imageVolumes,
-      showNames pod.volumes, showBits [pod.hostNetwork, pod.hostPID, pod.hostIPC, pod.hostPath], showContainers pod.containers,
-      showContainers pod.initContainers, showContainers pod.ephemeralContainers])
+      showNames pod.volumes, showNames (pod.csiVolumes.map fun (driver, readOnly) => s!"{showBits [readOnly]}:{driver}"),
+      showBits [pod.hostNetwork, pod.hostPID, pod.hostIPC, pod.hostPath], showContainers pod.containers, showContainers pod.initContainers,
+      showContainers pod.ephemeralContainers])
   | "secret" :: fields => do
     let (ring, secret) <- Cel.readSecret (<- readValue fields)
     some s!"{ring.ns}\t{secret.type}\t{secret.account}"

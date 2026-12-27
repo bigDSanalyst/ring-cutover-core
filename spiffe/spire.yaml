@@ -1,0 +1,288 @@
+# A SPIRE for the rings and nothing else: it gives each ring pod a short-lived certificate with the name of its ring, by the
+# rules in ring-names.yaml. The README says how to use it, under "Give the Rings Names".
+#
+# For a site to change: the trust domain `rings.example` (three times), how the agent checks the kubelet, and where the server
+# runs. The server keeps the key of its CA in memory only. So nobody finds it on a disk, but whoever controls the server's node,
+# or may run commands, create pods or tokens, or change ConfigMaps in this namespace, can get every name.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ring-spire
+  labels:
+    # The agents work on the nodes themselves: they look up which pod is asking, and put their socket into the pods.
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: spire-server, namespace: ring-spire }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: spire-agent, namespace: ring-spire }
+---
+# The server checks the token of an agent and looks up its node. Its controller finds the ring pods and follows the rules.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: ring-spire-server }
+rules:
+  - { apiGroups: [authentication.k8s.io], resources: [tokenreviews], verbs: [create] }
+  - { apiGroups: [""], resources: [nodes, namespaces], verbs: [get, list, watch] }
+  - { apiGroups: [spire.spiffe.io], resources: [clusterspiffeids], verbs: [get, list, watch] }
+  - { apiGroups: [spire.spiffe.io], resources: [clusterspiffeids/status], verbs: [update] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: ring-spire-server }
+subjects: [{ kind: ServiceAccount, name: spire-server, namespace: ring-spire }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ring-spire-server }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: spire-server, namespace: ring-spire }
+rules:
+  - { apiGroups: [""], resources: [pods], verbs: [get] }
+  - { apiGroups: [""], resources: [configmaps], resourceNames: [spire-bundle], verbs: [get, patch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: spire-server, namespace: ring-spire }
+subjects: [{ kind: ServiceAccount, name: spire-server, namespace: ring-spire }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: spire-server }
+---
+# It sees no pods but those of the rings, so no rule can name any other.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: ring-spire-pods }
+rules:
+  - { apiGroups: [""], resources: [pods, endpoints], verbs: [get, list, watch] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: ring-spire-pods, namespace: ring0-identity }
+subjects: [{ kind: ServiceAccount, name: spire-server, namespace: ring-spire }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ring-spire-pods }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: ring-spire-pods, namespace: ring1-store-ot }
+subjects: [{ kind: ServiceAccount, name: spire-server, namespace: ring-spire }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ring-spire-pods }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: ring-spire-pods, namespace: ring2-inventory }
+subjects: [{ kind: ServiceAccount, name: spire-server, namespace: ring-spire }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ring-spire-pods }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: ring-spire-pods, namespace: ring3-pii }
+subjects: [{ kind: ServiceAccount, name: spire-server, namespace: ring-spire }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ring-spire-pods }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: ring-spire-pods, namespace: ring4-edge }
+subjects: [{ kind: ServiceAccount, name: spire-server, namespace: ring-spire }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ring-spire-pods }
+---
+# An agent asks the kubelet for the list of its pods. Before Kubernetes 1.33, this right is not enough. The one that is,
+# nodes/proxy, also lets it run commands in every pod.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: ring-spire-agent }
+rules:
+  - { apiGroups: [""], resources: [nodes/pods], verbs: [get] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: ring-spire-agent }
+subjects: [{ kind: ServiceAccount, name: spire-agent, namespace: ring-spire }]
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ring-spire-agent }
+---
+# The server writes the certificate of its CA here. The agents know the server by it.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: spire-bundle, namespace: ring-spire }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: spire-server, namespace: ring-spire }
+data:
+  server.conf: |
+    server {
+      bind_address = "0.0.0.0"
+      bind_port = "8081"
+      socket_path = "/tmp/spire-server/private/api.sock"
+      trust_domain = "rings.example"
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      ca_key_type = "ec-p384"
+      ca_ttl = "24h"
+      # Certificates only: a token works for whoever gets hold of it.
+      disable_jwt_svids = true
+      experimental { require_pq_kem = true }
+    }
+    plugins {
+      DataStore "sql" { plugin_data { database_type = "sqlite3" connection_string = "/run/spire/data/db.sqlite3" } }
+      KeyManager "memory" { plugin_data {} }
+      NodeAttestor "k8s_psat" { plugin_data { clusters = { "rings" = { service_account_allow_list = ["ring-spire:spire-agent"] } } } }
+      Notifier "k8sbundle" { plugin_data { namespace = "ring-spire" config_map = "spire-bundle" } }
+    }
+  # Only rules of the class `rings` count, and only those of the one kind that is in the signed manifests: nobody can give a pod
+  # a fixed name (ClusterStaticEntry) or let in the names of another SPIRE (ClusterFederatedTrustDomain). An entry that someone
+  # makes on the server by hand is gone within seconds.
+  controller.yaml: |
+    apiVersion: spire.spiffe.io/v1alpha1
+    kind: ControllerManagerConfig
+    className: rings
+    reconcile: { clusterSPIFFEIDs: true }
+    cacheNamespaces: { ring0-identity: {}, ring1-store-ot: {}, ring2-inventory: {}, ring3-pii: {}, ring4-edge: {} }
+    clusterName: rings
+    clusterDomain: cluster.local
+    trustDomain: rings.example
+    spireServerSocketPath: /tmp/spire-server/private/api.sock
+    leaderElection: { leaderElect: false }
+    metrics: { bindAddress: "0" }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: spire-server, namespace: ring-spire }
+spec:
+  selector: { app: spire-server }
+  ports: [{ port: 8081 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: spire-server, namespace: ring-spire }
+spec:
+  serviceName: spire-server
+  selector: { matchLabels: { app: spire-server } }
+  template:
+    metadata: { labels: { app: spire-server } }
+    spec:
+      serviceAccountName: spire-server
+      # Away from the ring pods: who takes over the node of one must not get the CA with it. Where the control plane is not yours
+      # to use, this has to be a node of its own.
+      nodeSelector: { node-role.kubernetes.io/control-plane: "" }
+      tolerations: [{ key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule }]
+      priorityClassName: system-cluster-critical
+      securityContext:
+        { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: spire-server
+          image: ghcr.io/spiffe/spire-server:1.15.3@sha256:4082f30d3e0ddc4000a171392c4ea174345ee44d161ee917c70b97b2ecfba141
+          args: [-config, /config/server.conf]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          readinessProbe:
+            exec: { command: [/opt/spire/bin/spire-server, healthcheck, -socketPath, /tmp/spire-server/private/api.sock] }
+            periodSeconds: 5
+          volumeMounts:
+            - { name: config, mountPath: /config }
+            - { name: data, mountPath: /run/spire/data }
+            - { name: socket, mountPath: /tmp/spire-server/private }
+        - name: controller
+          image: ghcr.io/spiffe/spire-controller-manager:0.8.1@sha256:4d2e7d0f46535190a0fb6b276db44b8b3fd9376b9f42e58c643ba407a3e5e15e
+          args: [-config, /config/controller.yaml]
+          env: [{ name: ENABLE_WEBHOOKS, value: "false" }]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts:
+            - { name: config, mountPath: /config }
+            - { name: socket, mountPath: /tmp/spire-server/private }
+      volumes:
+        - { name: config, configMap: { name: spire-server } }
+        - { name: data, emptyDir: {} }
+        - { name: socket, emptyDir: {} }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: spire-agent, namespace: ring-spire }
+data:
+  # The agent asks the kubelet over 127.0.0.1, as long as no name of a node is set. So the connection does not leave the node, but
+  # the agent does not check whether it really is the kubelet that answers. Where the kubelets have certificates of the cluster's
+  # CA, take out skip_kubelet_verification. After a restart, the server has a new CA. The agents take it from spire-bundle once
+  # they have not been able to trust the server for a minute.
+  agent.conf: |
+    agent {
+      data_dir = "/run/spire/data"
+      log_level = "INFO"
+      server_address = "spire-server"
+      server_port = "8081"
+      socket_path = "/run/spire/sockets/agent.sock"
+      trust_bundle_path = "/run/spire/bundle/bundle.crt"
+      trust_domain = "rings.example"
+      rebootstrap_mode = "always"
+      rebootstrap_delay = "1m"
+      experimental { require_pq_kem = true }
+    }
+    plugins {
+      KeyManager "memory" { plugin_data {} }
+      NodeAttestor "k8s_psat" { plugin_data { cluster = "rings" } }
+      WorkloadAttestor "k8s" { plugin_data { skip_kubelet_verification = true } }
+    }
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: spire-agent, namespace: ring-spire }
+spec:
+  selector: { matchLabels: { app: spire-agent } }
+  template:
+    metadata: { labels: { app: spire-agent } }
+    spec:
+      serviceAccountName: spire-agent
+      hostNetwork: true
+      hostPID: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations: [{ operator: Exists }]
+      priorityClassName: system-node-critical
+      containers:
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.15.3@sha256:41b0dcd8b258a69db9e2768292a060766fb76fd866e4bc925849981ea1b825ff
+          args: [-config, /config/agent.conf]
+          securityContext:
+            { runAsUser: 0, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] },
+              seccompProfile: { type: RuntimeDefault } }
+          readinessProbe:
+            exec: { command: [/opt/spire/bin/spire-agent, healthcheck, -socketPath, /run/spire/sockets/agent.sock] }
+            periodSeconds: 5
+          volumeMounts:
+            - { name: config, mountPath: /config }
+            - { name: bundle, mountPath: /run/spire/bundle }
+            - { name: token, mountPath: /var/run/secrets/tokens }
+            - { name: data, mountPath: /run/spire/data }
+            - { name: sockets, mountPath: /run/spire/sockets }
+        # Puts the folder with the agent's socket into each pod that asks for it with a volume of csi.spiffe.io.
+        - name: spiffe-csi-driver
+          image: ghcr.io/spiffe/spiffe-csi-driver:0.4.0@sha256:c8852e1fd48421aae805847abb083abf50e709bce373476ef1bb86e6039f73a4
+          args: [-workload-api-socket-dir, /sockets, -csi-socket-path, /csi/csi.sock]
+          env: [{ name: MY_NODE_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }]
+          securityContext: { privileged: true, readOnlyRootFilesystem: true }
+          volumeMounts:
+            - { name: sockets, mountPath: /sockets, readOnly: true }
+            - { name: csi, mountPath: /csi }
+            - { name: pods, mountPath: /var/lib/kubelet/pods, mountPropagation: Bidirectional }
+        - name: registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.18.1@sha256:f847fb218cdf1d0f0fa79772ca6f46e11d25635eb49c06efb5dccd00b5245ef5
+          args: [-csi-address, /csi/csi.sock, -kubelet-registration-path, /var/lib/kubelet/plugins/csi.spiffe.io/csi.sock]
+          securityContext:
+            { runAsUser: 0, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] },
+              seccompProfile: { type: RuntimeDefault } }
+          volumeMounts:
+            - { name: csi, mountPath: /csi }
+            - { name: registration, mountPath: /registration }
+      volumes:
+        - { name: config, configMap: { name: spire-agent } }
+        # With `items`, the pod waits until the server has written the key.
+        - { name: bundle, configMap: { name: spire-bundle, items: [{ key: bundle.crt, path: bundle.crt }] } }
+        - name: token
+          projected: { sources: [{ serviceAccountToken: { path: spire-agent, expirationSeconds: 7200, audience: spire-server } }] }
+        - { name: data, emptyDir: {} }
+        - { name: sockets, hostPath: { path: /run/spire/ring-sockets, type: DirectoryOrCreate } }
+        - { name: csi, hostPath: { path: /var/lib/kubelet/plugins/csi.spiffe.io, type: DirectoryOrCreate } }
+        - { name: pods, hostPath: { path: /var/lib/kubelet/pods, type: Directory } }
+        - { name: registration, hostPath: { path: /var/lib/kubelet/plugins_registry, type: Directory } }
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata: { name: csi.spiffe.io }
+spec: { attachRequired: false, podInfoOnMount: true, fsGroupPolicy: None, volumeLifecycleModes: [Ephemeral] }

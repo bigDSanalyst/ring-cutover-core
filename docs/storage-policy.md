@@ -43,7 +43,7 @@ An entry has four parts: ring, storage class, driver, and the account of the dri
 | `nfs.csi.k8s.io`, `smb.csi.k8s.io` | can be listed in that way, but never in a pod, which would name the server |
 | `iscsi.csi.k8s.io` | out: it makes no volumes itself (from its source code), so all of them would be made by hand |
 | `hostpath.csi.k8s.io` | a [demo driver for tests](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.19.0/README.md). It gave no other files of the node (tried with the handle `../etc`), so it is not the gap that its name suggests. The trials here list it, a real cluster should not. |
-| `csi.spiffe.io` | exists only in pods and takes nothing from them. If a ring needs it, the rule for pods can name it (tried). |
+| `csi.spiffe.io` | exists only in pods and takes nothing from them. The rule for pods lets it in, read-only, for the [names of the rings](spiffe-identity.md). |
 | `secrets-store.csi.k8s.io` | out for now: the pod names a `SecretProviderClass` of its namespace, and that can name a server (`vaultAddress`, for example) |
 | `rancher.io/local-path`, the default of `kind` and [K3s](https://docs.k3s.io/add-ons/storage) | out, even if its class were listed: it makes `hostPath` volumes |
 
