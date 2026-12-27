@@ -69,6 +69,26 @@ def lean(queries):
     return answers
 
 
+def line(value):
+    """A Kubernetes object on one line, with a field per token, as `readValue` in formal/Main.lean reads it."""
+    if value is None or isinstance(value, bool):
+        return json.dumps(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return "'" + value.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+    if isinstance(value, list):
+        return "\t".join([f"[{len(value)}", *map(line, value)])
+    if isinstance(value, dict):
+        return "\t".join([f"{{{len(value)}", *(line(part) for field in value.items() for part in field)])
+    raise TypeError(f"no way to write {value!r}")
+
+
+def read_by_lean(kind, objects):
+    """What Lean reads from each `pod` or `secret`, or as the `labels` of an object, in the form that the model gets."""
+    return [answer.split("\t") for answer in lean([["READ", kind, line(obj)] for obj in objects])]
+
+
 def evaluate(tmp_path, terms, facts=None):
     """The values of Lean terms, which may use the model and the facts of the same number. None if Lean refuses them."""
     file, lines = tmp_path / "Terms.lean", ["import RingCutover", "open RingCutover"]
@@ -268,14 +288,33 @@ def valid_epoch(ring):
     return "t" if ring == "r4-edge" else None
 
 
-def test_admission_model_matches_real_cel(cel_admits):
-    rng = random.Random(20261224)
+def random_pods(rng):
+    """Every label/token combination, then no, one or two faults on an otherwise valid pod of every ring."""
     rings = (None, *RING_OF_NS.values(), "rogue", "")
     epochs = (None, *EPOCHS, "t-plus-2", "")
-    # Every label/token combination, then no, one or two faults on an otherwise valid pod of every ring.
-    pods = [pod_object(rng, *case) for case in itertools.product(RING_OF_NS, rings, epochs, (None, True, False))]
-    pods += [pod_object(rng, ns, ring, valid_epoch(ring), faults=faults) for ns, ring in RING_OF_NS.items()
-             for n in range(3) for faults in itertools.combinations(FAULTS, n)]
+    return [pod_object(rng, *case) for case in itertools.product(RING_OF_NS, rings, epochs, (None, True, False))] + [
+        pod_object(rng, ns, ring, valid_epoch(ring), faults=faults) for ns, ring in RING_OF_NS.items()
+        for n in range(3) for faults in itertools.combinations(FAULTS, n)]
+
+
+def test_lean_has_the_expressions_of_the_guard():
+    """The theorems in Guard.lean are about these texts. Nothing else in a policy may decide about a write."""
+    policies = {vap["metadata"]["name"]: vap["spec"] for vap in manifest_docs("ValidatingAdmissionPolicy")}
+    assert lean([["GUARD"]]) == ["\t".join(policies)]
+    for spec, texts in zip(policies.values(), lean([["GUARD", name] for name in policies]), strict=True):
+        assert [rule["expression"] for rule in spec["validations"]] == texts.split("\t")
+        assert set(spec) == {"failurePolicy", "matchConstraints", "validations"} and spec["failurePolicy"] == "Fail"
+
+
+def test_lean_reads_pods_like_these_tests():
+    """test_apiserver.py does the same with whatever real API servers make of pods."""
+    pods = random_pods(random.Random(20261226))
+    assert read_by_lean("pod", pods) == [pod_fields(pod) for pod in pods]
+
+
+def test_admission_model_matches_real_cel(cel_admits):
+    rng = random.Random(20261224)
+    pods = random_pods(rng)
     before = [rng.choice((None, rng.choice(pods))) for _ in pods]
     model = lean([admit_query(*update) for update in zip(pods, before, strict=True)])
     for pod, old, verdicts in zip(pods, before, model, strict=True):

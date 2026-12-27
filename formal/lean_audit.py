@@ -11,7 +11,7 @@ from pathlib import Path
 
 FORBIDDEN = re.compile(
     r"\b(?:sorry|admit|native_decide|axiom|opaque|unsafe|partial|extern|implemented_by|csimp"
-    r"|skipKernelTC|ofReduceBool|trustCompiler)\b"
+    r"|skipKernelTC|ofReduceBool|trustCompiler|_unsafe_rec)\b"
 )
 # Leftmost match wins, so `--` inside a string and `"` inside a comment are both handled.
 IN_CODE = re.compile(r"""r"[^"]*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|--[^\n]*|/-""", re.S)
