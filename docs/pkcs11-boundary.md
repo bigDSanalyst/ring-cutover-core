@@ -7,7 +7,7 @@ The gate accepts a cutover only with the signatures of two approvers. The README
 **In short:** the key of an approver stays in a token of their own, and nothing in the bundle touches it. A token is a smart card, a USB device or a hardware security module (HSM), and PKCS#11 is the interface through which programs use one. There are three rules:
 
 1. **Key:** each approver makes their key inside their own token. Two people look at what the token says about it before the gate trusts it.
-2. **Signing:** each approver compares the record with their own copy of the bundle, on their own computer. Only then does the token sign.
+2. **Signing:** each approver compares the record with their own copy of the bundle, on their own computer. Only then does the token sign. The gate cannot enforce this. It sees two valid signatures, not whether anyone has read the record.
 3. **Boundary:** nothing in the bundle loads a PKCS#11 library or sees a PIN. It writes the bytes to sign into a file and checks the signature that comes back.
 
 The gate and the record stay as they are. A signature from a token looks like any other, so the proofs and `check_decision.py` stay the same, too. By itself, this would not need a new major version.
@@ -41,7 +41,7 @@ Tried with the software token [Kryoptic](https://github.com/latchset/kryoptic) 1
 | `CKM_HASH_ML_DSA` or `CKM_HASH_ML_DSA_SHA384` | refused |
 | over the SHA-384 of the bytes instead of the bytes | refused |
 
-A context would tie a signature to this one purpose. The gate does not ask for one, because all records would then need new signatures, and because the released versions of `pkcs11-tool` cannot set one yet. Instead, an approver uses this key for nothing else.
+A context would tie a signature to this one purpose. The gate does not ask for one, because all records would then need new signatures, and because the released versions of `pkcs11-tool` cannot set one yet. Instead, an approver uses this key only for records and for the receipts of [evidence bundles](evidence-bundles.md). The bytes of a record start with `{`, those of a receipt with `I have checked`, so neither signature can pass for the other (tried).
 
 ## How an approver works
 
@@ -80,6 +80,15 @@ pkcs11-tool --module $MODULE --login --sign --mechanism ML-DSA --id 01 --input-f
 ```bash
 python3 scripts/approve.py --record attestation.yaml add --approver alice --signature alice.sig --pubkeys-dir pubkeys
 ```
+
+The approvers do not have to compare anything with each other. The gate checks each signature against the bytes of the one record that it gets, so signatures for two versions of a record never add up to a quorum. All of these were tried:
+
+| What does not fit | `approve.py add` | Gate |
+|---|---|---|
+| Bob has signed another version of the record than Alice. | `this signature does not fit the record and the key of bob` | `Invalid ML-DSA-87 signature for bob` |
+| The signature stands under Bob's name but comes from another key. | the same | the same |
+| Bob's public key is not the one in `trusted_keys.json`. | does not look at the list | `pubkey SHA-384 mismatch for bob` |
+| The name is not in `trusted_keys.json`. | does not look at the list | `Approver carol not in pinned trusted_keys` |
 
 Nobody has to hurry. If `expires_at` is the end of the planned window, the approvers can sign hours before. The gate accepts the record only in the last 15 minutes before that time (tried).
 
@@ -124,7 +133,7 @@ The one small token near this, a [YubiKey with ML-DSA](https://www.yubico.com/pq
 
 ## What has to be proven
 
-Nothing new in the model. `accepts_quorum` says that acceptance needs two valid, pinned signatures by distinct approvers with distinct keys, whoever has made them. To the model, two names are two approvers. That they are two people is up to those who write the list.
+Nothing new in the model. `accepts_quorum` says that acceptance needs two valid, pinned signatures by distinct approvers with distinct keys, whoever has made them. To the model, two names are two approvers. That they are two people is up to those who write the list, and that both have read the record is up to them.
 
 New are tests: the gate accepts signatures that OpenSSL has made, and refuses those with a context, `HashML-DSA` and those over a hash. `approve.py` refuses other manifests, scripts and artifacts, another key and a changed record. And one complete round with a software token.
 
