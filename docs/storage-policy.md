@@ -4,7 +4,13 @@ As of 27 December 2026. This is a proposal for v13.0.0 and not part of the bundl
 
 The README says under Honest Limits that the network policies do not cover volumes, and that a `PersistentVolume` can give a ring pod the files of its node. This page says which storage a ring may have, how rules can enforce that, what they break and what has to be proven about them.
 
-**In short:** a ring gets only volumes that were made for it: new and empty, of a storage class that is listed for this ring in the signed files, and written by the account of its CSI driver. The rules refuse storage that a pod names itself, volumes made by hand and copies of other volumes. The bundle itself needs no persistent storage, so as long as nothing is listed, no ring gets any.
+**In short:** a ring gets only volumes that were made for it, by the account of its CSI driver. There are three rules, one for each kind of object:
+
+1. **Pods:** a pod in a ring names no storage itself, only claims.
+2. **Claims:** a claim in a ring gets a new, empty volume of a storage class that the signed files list for this ring, or nothing.
+3. **Volumes:** a volume for a ring is made only by the account that is listed for its class, stays in this ring and keeps its mount options.
+
+The bundle itself needs no persistent storage. As long as nothing is listed, no ring gets any.
 
 ## What is open today
 
@@ -62,8 +68,57 @@ Two things can still change, so each has a rule of its own:
 - The rules cut nothing off. Pods keep their volumes, and new pods on the same claims still start (tried).
 - So the drift check has to look: it lists each volume of a ring that fits no entry or has other mount options than its class, and the flip refuses to run until there is none. A trial script found all of them on the test clusters.
 - It cannot see who made a volume, because the object does not say so. One that was made by hand with a listed class and driver looks right. So whoever brings in the rules has to go through the volumes of the rings once.
-- The way out for the data: a new claim of a listed class, and a pod in the ring that copies from the old volume to the new one (tried).
-- The rule for pods could refuse old volumes, too, since Kubernetes can hand it all `PersistentVolumes` as parameters. With 1005 volumes that took 257 ms per pod on 1.34.11 and 35 ms on 1.38.0. If the flip refuses, it is not needed.
+- The rule for pods could refuse old volumes, too. It cannot follow a name from the pod to the claim and on to the volume. But its binding can hand it every `PersistentVolume` as a parameter (`paramKind`, and a `paramRef` with an empty `selector`), and Kubernetes then [evaluates the rule once for each](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#parameter-selector). The rule compares the volume's `claimRef` with the claims of the pod (tried). With 1005 volumes that took 257 ms per pod on 1.34.11 and 35 ms on 1.38.0. If the flip refuses, it is not needed.
+
+## Moving an old volume
+
+Tried on both clusters with a Deployment on a `hostPath` volume made by hand and a StatefulSet on the default class of `kind`. Both kept their data. The first one moved before the rules came, the second one after.
+
+**Move everything before v13.0.0 is installed.** From then on, the flip refuses until the last old volume is gone, so an urgent flip would have to wait.
+
+1. **Find the old volumes.** This lists all volumes of the rings:
+
+   ```bash
+   kubectl get pv --show-managed-fields -o custom-columns='VOLUME:.metadata.name,RING:.spec.claimRef.namespace,CLAIM:.spec.claimRef.name,CLASS:.spec.storageClassName,DRIVER:.spec.csi.driver,OPTIONS:.spec.mountOptions,WRITTEN WITH:.metadata.managedFields[*].manager' | grep -E '^VOLUME|ring[0-4]-'
+   ```
+
+   An old one has a class that will not be listed, or no driver. If neither is the case, it can still be made by hand. A hint is `kubectl-create` or the like instead of `csi-provisioner` in the last column. It is only a hint, because whoever makes a volume can write any name there (tried). Only the audit log of the API server names the account.
+2. **Create the storage class and the new claim**, at least as large as the old one. The new volume has to be there before the old one goes. Otherwise the data needs a stop outside the ring.
+3. **Stop the pods that use the old volume** (`kubectl scale --replicas=0`), so that nothing changes during the copy.
+4. **Copy inside the ring** with the pod below. It has to run as the user of the workload, and if the old volume is a directory of a node, on that node.
+5. **Point the workload at the new claim** and start it. A StatefulSet cannot change its `volumeClaimTemplates`. Delete it and create it again with another name in the template: with `data2`, the StatefulSet `db` takes the claim `data2-db-0`.
+6. **Check the data. Then delete the old claim and the old volume.** With the policy `Delete`, the data goes with the claim. With `Retain`, it stays on the storage and has to be wiped there (tried: the files were still on the node).
+7. **Flip.** `epoch-flip.sh check` will show whether an old volume is left.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: move-web-data
+  namespace: ring1-store-ot
+  labels: {ring: r1-store-ot}
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:  # the user and group of the workload
+    runAsNonRoot: true
+    runAsUser: 65534
+    fsGroup: 2000
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+  - name: copy
+    image: docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
+    command: [sh, -c, 'find /old -mindepth 1 -maxdepth 1 -exec cp -a {} /new/ \; && diff -r /old /new && echo same']
+    volumeMounts:
+    - {name: old, mountPath: /old, readOnly: true}
+    - {name: new, mountPath: /new}
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities: {drop: [ALL]}
+  volumes:
+  - {name: old, persistentVolumeClaim: {claimName: web-data}}
+  - {name: new, persistentVolumeClaim: {claimName: web-data-2}}
+```
 
 ## What breaks
 
@@ -71,7 +126,7 @@ Two things can still change, so each has a rule of its own:
 - **Volumes made by hand** ("static provisioning"), for example for a share that has been there for years, are refused for administrators, too.
 - **Restoring a snapshot and copying a claim** do not work in a ring. A backup has to go into an empty volume. Taking snapshots works.
 - **Classes with an old name** such as `kubernetes.io/aws-ebs` do not work, because the provisioner then writes a volume of the old type (from its source code). The class has to name the CSI driver.
-- **A wrong account in an entry** is hard to notice: the driver makes the storage, but nobody can save the volume, and the claim waits without giving a reason. The refusal is only in the log of the provisioner. So it should name the account that asked (tried with a `messageExpression`). With the right account in the entry, the volume came within seconds.
+- **A wrong account in an entry** is hard to notice: the driver makes the storage, but nobody can save the volume, and the claim waits without giving a reason. The refusal is only in the log of the provisioner. So it should name the account that asked (tried with a `messageExpression`: it showed at once that a provisioner ran as the administrator). With the right account in the entry, the volume came within seconds.
 - **A volume that was kept** (`Retain`) goes back only to its own ring, and only if `uid` and `resourceVersion` alone are taken out of its `claimRef`.
 - **A volume that belongs to nobody but has the class of a ring** holds up new claims of this ring until someone deletes it. Anyone who may create `PersistentVolumes` can do that.
 
@@ -90,7 +145,7 @@ Tried and still working: volumes made at once or when the pod comes, `ephemeral`
 
 1. **Go by who made the volume**, with the rules below. v13.0.0 lists nothing. A site that needs storage adds its classes and entries and signs them.
 2. **The storage classes** become signed files, and the drift check compares them like the network policies. Kubernetes keeps the parameters of a class, but not its mount options, and whoever may delete a class can make another one under the same name. So a class never changes: a site that needs other parameters or options adds a class with a new name.
-3. **No exceptions for single old volumes.** They would need a list of their own in the signed files, the drift check and the proofs. Without them, a site has to move its data before the first flip with v13. This is the question to decide before the work starts.
+3. **No exceptions for single old volumes** (decided on 27 December 2026). A volume on a list of exceptions would be trusted because someone wrote its name down, not because of who made it. The list would also need its own place in the signed files, the drift check and the proofs. A site has to move its data before the first flip with v13 instead.
 
 ## What has to be proven
 
