@@ -1,4 +1,4 @@
-name: Verify 5-Ring Control Plane (v12)
+name: Verify 5-Ring Control Plane
 
 on:
   push:
@@ -126,7 +126,7 @@ jobs:
           module="$(bash tests/install_kryoptic.sh)"
           echo "PKCS11_MODULE=$module" >> "$GITHUB_ENV"
 
-      - name: Sign a record as the README says, up to the gate
+      - name: Sign a record as OPERATIONS.md says, up to the gate
         run: pytest -v tests/test_approve.py
 
   live-kind-cilium-canary:

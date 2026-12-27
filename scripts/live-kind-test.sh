@@ -188,7 +188,7 @@ CERTIFICATE='.spec.volumes += [{"name": "cert", "projected": {"sources": [{"podC
 TOKEN_SECRET=kubernetes.io/service-account-token
 PRIVILEGED='.spec.containers[1].securityContext = {"privileged": true}'
 NODE_FILES='.spec.volumes += [{"name": "node", "hostPath": {"path": "/"}}]'
-# Like the pod with which ARTEX-Harvester took over a node (see the README), and with a token of its own.
+# Like the pod with which ARTEX-Harvester took over a node (see docs/threats-2026.md), and with a token of its own.
 ARTEX="$PRIVILEGED | $NODE_FILES | $AUTOMOUNT"
 # A pod as many are written: fields left out or empty, and a harmless capability.
 PLAIN='del(.spec.securityContext) | .spec.containers[0].securityContext.capabilities.add = ["CHOWN"]
@@ -565,7 +565,7 @@ for expected in "ring1-store-ot r1-ot 0000000000000000" "ring2-inventory r2-svc 
 done
 echo "  OK: canary pods run without capabilities, except for the one that r2-svc asks for."
 
-# The dry run from the README. It must not name the canary pods, only later the one that gets a loose debug container.
+# The dry run from OPERATIONS.md. It must not name the canary pods, only later the one that gets a loose debug container.
 violations() {
   { kubectl label --dry-run=server --overwrite ns ring1-store-ot ring2-inventory ring3-pii ring4-edge \
     pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/enforce-version=v1.99 >/dev/null; } 2>&1
@@ -772,13 +772,13 @@ for subresource in "" status; do
 done
 echo "  OK: the pod that the flip cut off cannot be moved to the live epoch."
 
-# As if someone had killed a flip to t-plus-1 between its two patches. The commands in the README show that and repair it.
-readme() { # <heading> <number of the code block under it>
-  awk -v title="## $1" -v n="$2" '/^## / { on = $0 == title } on && /```/ { k++; next } on && k == 2 * n - 1' README.md
+# As if someone had killed a flip to t-plus-1 between its two patches. The commands in OPERATIONS.md show that and repair it.
+documented() { # <heading> <number of the code block under it>
+  awk -v title="## $1" -v n="$2" '/^## / { on = $0 == title } on && /```/ { k++; next } on && k == 2 * n - 1' OPERATIONS.md
 }
 wait_admitted() { # <the epochs that all agents together admit>
   for _ in $(seq 1 30); do
-    if [ "$(bash -c "$(readme "If R0 and R2 May Differ" 1)" | grep -o '"t[^"]*"' | xargs)" = "$1" ]; then return; fi
+    if [ "$(bash -c "$(documented "If R0 and R2 May Differ" 1)" | grep -o '"t[^"]*"' | xargs)" = "$1" ]; then return; fi
     sleep 1
   done
   echo "FAIL: the agents do not admit just '$1' within 30s!" >&2; exit 1
@@ -787,10 +787,10 @@ kubectl -n ring2-inventory patch ciliumnetworkpolicies.cilium.io r2-allow-r4-edg
   -p '[{"op": "replace", "path": "/spec/ingress/0/fromEndpoints/0/matchLabels/epoch", "value": "t-plus-1"}]'
 wait_admitted "t t-plus-1"
 expect_refused "r0-allow-r4-edge drifted" bash scripts/epoch-flip.sh check
-bash -c "$(readme "If R0 and R2 May Differ" 2)"
+bash -c "$(documented "If R0 and R2 May Differ" 2)"
 wait_admitted t
 bash scripts/epoch-flip.sh check | grep "on epoch=t,"
-echo "  OK: the commands in the README find split epochs and repair them."
+echo "  OK: the commands in OPERATIONS.md find split epochs and repair them."
 
 # The agents restart while a policy that has nothing to do with the rings keeps changing. If a ring pod does not get its
 # rules back, the next flip refuses. This happens with Cilium 1.20.2 to 1.20.4 (cilium/cilium#49091).
@@ -830,7 +830,7 @@ kubectl -n ring1-store-ot delete ciliumnetworkpolicies.cilium.io late
 echo "[8/9] Listing a storage class for ring1-store-ot, using its storage and flipping to t with it..."
 kubectl apply -f tests/csi-hostpath.yaml
 kubectl -n storage rollout status statefulset/csi-hostpath --timeout=180s
-# In the way that the README describes: the class goes into the file of the ring and the entry into the guard. The validator
+# In the way that OPERATIONS.md describes: the class goes into the file of the ring and the entry into the guard. The validator
 # then says what the expressions have to be.
 SITE="$GATE_TMP/site"
 cp -r manifests "$SITE"
@@ -915,20 +915,20 @@ wait_tcp_allow ring4-edge r4-old r2-svc.ring2-inventory.svc.cluster.local 8443
 echo "  OK: epoch-flip.sh refused to run with another class of the same name, and flipped with the storage in place."
 
 echo "[9/9] Giving the ring pods names from a SPIRE of their own and flipping to t-plus-1 with them..."
-# With the commands and the proxy of the README, in a copy of this repository that has the manifests of step 8.
+# With the commands and the proxies of OPERATIONS.md, in a copy of this repository that has the manifests of step 8.
 mkdir "$GATE_TMP/copy"
-ln -s "$PWD/README.md" "$PWD/scripts" "$PWD/spiffe" "$GATE_TMP/copy"
+ln -s "$PWD/OPERATIONS.md" "$PWD/scripts" "$PWD/spiffe" "$GATE_TMP/copy"
 ln -s "$SITE" "$GATE_TMP/copy/manifests"
 (
   cd "$GATE_TMP/copy"
-  timeout 300 bash -ec "$(readme "Give the Rings Names" 1)"
-  bash -ec "$(readme "Give the Rings Names" 2)" | grep "on epoch=t,"
+  timeout 300 bash -ec "$(documented "Give the Rings Names" 1)"
+  bash -ec "$(documented "Give the Rings Names" 2)" | grep "on epoch=t,"
 )
 bash scripts/validate-cnp.sh --require-cluster "$SITE"
 AGENT=$(yq 'select(.kind == "DaemonSet") | .spec.template.spec.containers[0].image' spiffe/spire.yaml)
-PROXY=$(readme "Give the Rings Names" 4 | yq -o json -I 0 '.containers[0]')
-# A pod with a proxy from the README, a program next to it, and SPIRE's own program, which asks for the names of the pod:
-# <ring> <name> <number of the code block in the README> <what the program does> [yq expression]
+PROXY=$(documented "Give the Rings Names" 4 | yq -o json -I 0 '.containers[0]')
+# A pod with a proxy from OPERATIONS.md, a program next to it, and SPIRE's own program, which asks for the names of the pod:
+# <ring> <name> <number of the code block there> <what the program does> [yq expression]
 with_names() {
   yq "${5:-.}" <<EOF | kubectl apply -f -
 apiVersion: v1
@@ -937,7 +937,7 @@ metadata: { name: $2, namespace: ring${1#r}, labels: { ring: $1, app: $2 } }
 spec:
   automountServiceAccountToken: false
   securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
-$(readme "Give the Rings Names" "$3" | sed 's/^ //')
+$(documented "Give the Rings Names" "$3" | sed 's/^ //')
     - name: program
       image: $BUSYBOX
       command: [sh, -c, "$4"]
@@ -1039,10 +1039,10 @@ wait_name ring4-edge edge-t-plus-1 spiffe://rings.example/ring4-edge/t-plus-1
 wait_name ring4-edge edge-t "no identity issued"
 wait_answer edge-t-plus-1
 no_answer ring4-edge edge-t 8080
-# As if a flip had put back the policies, but not the names. The README has the command for that, too.
-bash -c "$(readme "If R0 and R2 May Differ" 2)"
+# As if a flip had put back the policies, but not the names. OPERATIONS.md has the command for that, too.
+bash -c "$(documented "If R0 and R2 May Differ" 2)"
 expect_refused "who gets a name from SPIRE is not as signed: ['ring4-edge']" bash scripts/epoch-flip.sh check "$SITE"
-bash -c "$(readme "If R0 and R2 May Differ" 3)"
+bash -c "$(documented "If R0 and R2 May Differ" 3)"
 bash scripts/epoch-flip.sh check "$SITE" | grep "on epoch=t,"
-echo "  OK: a flip moves the names in R4 with the policies, and the commands in the README repair names that differ from them."
+echo "  OK: a flip moves the names in R4 with the policies, and the commands in OPERATIONS.md repair names that differ from them."
 echo "PASS: live cluster CRD dry-run, admission guard, datapath/DNS canary, epoch-flip barrier, storage, and names verified."

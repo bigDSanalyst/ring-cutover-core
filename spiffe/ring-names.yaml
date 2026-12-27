@@ -1,5 +1,5 @@
 # The names that the SPIRE of the rings gives out (spire.yaml). A site that uses them copies this file into its manifests, where
-# it is checked and signed with the rest. The README says how, under "Give the Rings Names".
+# it is checked and signed with the rest. OPERATIONS.md says how, under "Give the Rings Names".
 #
 # R0 to R3: the name is the namespace of the pod, which nobody can change.
 apiVersion: spire.spiffe.io/v1alpha1

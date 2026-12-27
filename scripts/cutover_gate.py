@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cutover_gate.py -- v12.6 fail-closed DFIR ring cutover gate.
+cutover_gate.py -- fail-closed DFIR ring cutover gate.
 ASD ISM (post-2030) & NSA CNSA 2.0 aligned: ML-DSA-87 + SHA-384.
 Holds exclusive flock across private snapshot (manifests, scripts) -> verify -> validate -> seq-consume -> epoch-flip.
 """
@@ -452,7 +452,7 @@ def _post_consume_exit(flip_returncode: int) -> int:
 
 
 def run_cli(argv=None, _scripts_dir: Path = None, _require_cluster: bool = None) -> int:
-    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (v12.6, ML-DSA-87 + SHA-384).")
+    ap = argparse.ArgumentParser(description="Fail-closed DFIR ring cutover gate (ML-DSA-87 + SHA-384).")
     ap.add_argument("--record", required=True, type=Path)
     ap.add_argument("--artifacts-dir", required=True, type=Path)
     ap.add_argument("--pubkeys-dir", required=True, type=Path)

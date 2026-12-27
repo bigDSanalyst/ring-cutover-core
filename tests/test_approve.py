@@ -1,5 +1,5 @@
-"""The approvers' side of a record: scripts/approve.py, signatures made by OpenSSL instead of liboqs, and the commands of the
-README, step by step, with the keys in software tokens.
+"""The approvers' side of a record: scripts/approve.py, signatures made by OpenSSL instead of liboqs, and the documented
+commands, step by step, with the keys in software tokens.
 
 Needs liboqs and the Python package cryptography, 48 or later. Without a token, the last two tests are skipped. With one, they
 also need yq, pkcs11-tool from OpenSC 0.27 or later and the Python package pexpect:
@@ -21,10 +21,10 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 from test_cutover_gate import (  # noqa: F401 (world is a fixture)
-    REPO, _copy_scripts, base_record, gate, run, sha384_text, world, write_record)
+    REPO, _copy_scripts, base_record, commands, documented, gate, run, sha384_text, world, write_record)
 
 APPROVERS = ("alice", "bob")
-README = (REPO / "README.md").read_text(encoding="utf-8").split("\n## Sign as an Approver\n")[1].split("\n## ")[0]
+HERE = ("OPERATIONS.md", "Sign as an Approver")
 
 
 def approve(tmp, *arguments):
@@ -209,7 +209,7 @@ def test_add_after_a_change(asked):
     assert run((tmp, tmp / "manifests"), record_in(tmp)) == ("t-plus-1", 2)
 
 
-# ---------- The README, with a token ----------
+# ---------- The documented commands, with a token ----------
 
 PIN, OFFICER_PIN = "123456", "87654321"
 needs_token = pytest.mark.skipif("PKCS11_MODULE" not in os.environ, reason="no token: see tests/install_kryoptic.sh")
@@ -240,10 +240,11 @@ def access_of_last_key(output):
 
 
 @needs_token
-def test_readme_with_software_tokens(world):  # noqa: F811
+def test_documented_commands_with_software_tokens(world):  # noqa: F811
     tmp, manifests = world
-    make_key, show_record, sign, add_signature = re.findall(r"^```bash\n(.*?)^```", README, re.M | re.S)
-    access = re.search(r"The second command has to print `Access: ([^`]*)`", README)[1]
+    make_key, show_record, sign, add_signature = commands(*HERE)
+    [run_gate] = commands("OPERATIONS.md", "Run a Flip")
+    access = re.search(r"The second command has to print `Access: ([^`]*)`", documented(*HERE))[1]
     assert make_key.startswith("MODULE=/path/to/library.so\n")
     make_key = make_key.split("\n", 1)[1]
     write_record(tmp, base_record(manifests))
@@ -268,23 +269,19 @@ def test_readme_with_software_tokens(world):  # noqa: F811
         shutil.copytree(tmp / "artifacts", own / "artifacts")
         shutil.copy(tmp / "attestation.yaml", own)
         tokens[who].run(show_record)
-        assert tokens[who].run(sign.replace("alice", who)).count("PIN:") == 2  # as the README says
+        assert tokens[who].run(sign.replace("alice", who)).count("PIN:") == 2  # as OPERATIONS.md says
         shutil.copy(own / f"{who}.sig", tmp)
         subprocess.run(["bash", "-ec", add_signature.replace("scripts/", f"{REPO}/scripts/").replace("alice", who)],
                        cwd=tmp, check=True)
 
-    r = subprocess.run([sys.executable, REPO / "scripts/cutover_gate.py", *(
-        f"--{name}={tmp / file}" for name, file in {
-            "record": "attestation.yaml", "artifacts-dir": "artifacts", "pubkeys-dir": "pubkeys",
-            "trusted-keys": "trusted_keys.json", "state-file": "state.json", "manifests-dir": "manifests"}.items())],
-        capture_output=True, text=True)
+    r = subprocess.run(["bash", "-ec", run_gate.replace("scripts/", f"{REPO}/scripts/")], cwd=tmp, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "ATTESTATION VERIFIED: epoch=t-plus-1 seq=1" in r.stdout and "DRY-RUN COMPLETE" in r.stdout
 
 
 @needs_token
 def test_key_from_a_file_looks_different(tmp_path):
-    """The second command of the README shows whether a key was made in the token."""
+    """The second of the documented commands shows whether a key was made in the token."""
     token = Token(tmp_path, "alice")
     (tmp_path / "key.der").write_bytes(MLDSA87PrivateKey.generate().private_bytes(
         serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))

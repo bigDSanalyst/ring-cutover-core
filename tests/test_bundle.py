@@ -1,4 +1,4 @@
-"""Evidence bundles: flips through the real gate, packed, signed and checked with the commands of the README, and then all
+"""Evidence bundles: flips through the real gate, packed, signed and checked with the documented commands, and then all
 that someone could change afterwards.
 
 Only the cluster is an imitation (see test_cutover_gate.py). Needs what formal/check_decision.py needs, liboqs and yq.
@@ -18,13 +18,13 @@ import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
-from test_cutover_gate import MANIFESTS, REPO, _fake_cluster, _run_with_cluster, base_record, gate, sha384_text, write_record
+from test_cutover_gate import (
+    MANIFESTS, REPO, _fake_cluster, _run_with_cluster, base_record, commands, documented, gate, sha384_text, write_record)
 from test_formal import needs_sandbox
 
 RECEIPT = "I have checked the evidence bundle {}. Its time and number are right by my own clock and notes.\n"
-_README = (REPO / "README.md").read_text(encoding="utf-8")
-PACK, TO_SIGN, SIGN, VERIFY = re.findall(
-    r"^```bash\n(.*?)^```", _README.split("\n## Keep the Evidence of a Flip\n")[1].split("\n## ")[0], re.M | re.S)
+PACK, TO_SIGN, SIGN = commands("OPERATIONS.md", "Keep the Evidence of a Flip")
+[VERIFY] = commands("EVIDENCE.md", "Verify an Evidence Chain")
 
 
 def sha384(data):
@@ -53,7 +53,7 @@ def sign_receipt(keys, bundle, *approvers):
 
 @pytest.fixture(scope="module")
 def flips(tmp_path_factory):
-    """Three flips, the last of which fails, each packed as the README says and with the receipts of two approvers."""
+    """Three flips, the last of which fails, each packed as OPERATIONS.md says and with the receipts of two approvers."""
     tmp = tmp_path_factory.mktemp("site")
     shutil.copytree(REPO / "scripts", tmp / "scripts")
     shutil.copytree(MANIFESTS, tmp / "manifests")
@@ -96,7 +96,7 @@ def flips(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def own(tmp_path_factory):
-    """An auditor's copy of this repository. Only the kernels are left out, because they take long. test_readme runs them."""
+    """An auditor's copy of this repository. Only the kernels are left out, because they take long. test_documents runs them."""
     own = tmp_path_factory.mktemp("own")
     shutil.copytree(REPO / "scripts", own / "scripts")
     shutil.copytree(REPO / "formal", own / "formal", ignore=shutil.ignore_patterns(".lake", "__pycache__"))
@@ -128,18 +128,18 @@ def verdict(own, tmp, *arguments):
 # ---------- What is right ----------
 
 @needs_sandbox
-def test_readme(flips):
-    """Each step with the commands of the README, from the repository itself, with all kernels. Only the token is missing."""
+def test_documents(flips):
+    """Each step with the documented commands, from the repository itself, with all kernels. Only the token is missing."""
     tmp = flips.tmp
     (tmp / "formal").symlink_to(REPO / "formal")
-    sign_record_command = re.findall(r"^pkcs11-tool .*--sign.*$", _README, re.M)[0]
+    [sign_record_command] = re.findall(r"^pkcs11-tool .*--sign.*$", documented("OPERATIONS.md", "Sign as an Approver"), re.M)
     assert SIGN.strip() == sign_record_command.replace("payload.bin", "receipt.bin")
     subprocess.run(["bash", "-ec", TO_SIGN], cwd=tmp, check=True)
     assert (tmp / "receipt.bin").read_text() == RECEIPT.format(sha384((tmp / "bundle-2/bundle.json").read_bytes()))
 
     r = subprocess.run(["bash", "-ec", VERIFY], cwd=tmp, capture_output=True, text=True)
     assert r.returncode == 0 and r.stderr.count("kernel accepts the solution") == 2 * 6, r.stderr
-    example = re.search(r"^```text\n(.*?)^```", _README.split("\n## Keep the Evidence of a Flip\n")[1], re.M | re.S)[1]
+    example = re.search(r"^```text\n(.*?)^```", documented("EVIDENCE.md", "Verify an Evidence Chain"), re.M | re.S)[1]
     pattern = re.escape(example).replace("alice", "bob").replace("bob,\\ bob", "bob,\\ carol")
     pattern = re.sub(r"[0-9a-f]{96}", "[0-9a-f]{96}", pattern)
     pattern = re.sub(r"decided.*ago", r"decided at \\S+ \\S+\\+00:00, 0:0\\d:\\d\\d ago", pattern)

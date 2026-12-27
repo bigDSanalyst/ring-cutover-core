@@ -1,5 +1,5 @@
 # A SPIRE for the rings and nothing else: it gives each ring pod a short-lived certificate with the name of its ring, by the
-# rules in ring-names.yaml. The README says how to use it, under "Give the Rings Names".
+# rules in ring-names.yaml. OPERATIONS.md says how to use it, under "Give the Rings Names".
 #
 # For a site to change: the trust domain `rings.example` (three times), how the agent checks the kubelet, and where the server
 # runs. The server keeps the key of its CA in memory only. So nobody finds it on a disk, but whoever controls the server's node,

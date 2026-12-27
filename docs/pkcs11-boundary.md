@@ -1,6 +1,6 @@
 # Design: the approvers' keys (PKCS#11)
 
-As of 27 December 2026. Part of the bundle since v13.0.0. The commands are in the README, under "Sign as an Approver".
+As of 27 December 2026. Part of the bundle since v13.0.0. The commands are under [Sign as an Approver](../OPERATIONS.md#sign-as-an-approver).
 
 The gate accepts a cutover only with the signatures of two approvers. This page says where their keys belong, what may pass between them and the gate, what that means for the approvers and what has been tried.
 
@@ -45,7 +45,7 @@ A context would tie a signature to this one purpose. The gate does not ask for o
 
 ## How an approver works
 
-The README has the commands. What a token says about a key, and what it means:
+[Sign as an Approver](../OPERATIONS.md#sign-as-an-approver) has the commands. What a token says about a key, and what it means:
 
 | | |
 |---|---|
@@ -119,6 +119,6 @@ The one small token near this, a [YubiKey with ML-DSA](https://www.yubico.com/pq
 ## What has been proven and tried
 
 - The model needs nothing new. `accepts_quorum` says that acceptance needs two valid, pinned signatures by distinct approvers with distinct keys, whoever has made them. To the model, two names are two approvers. That they are two people is up to those who write the list, and that both have read the record is up to them.
-- `tests/test_approve.py` runs in CI. The gate accepts signatures that OpenSSL has made, but none with a context, with `HashML-DSA` or over a hash. `approve.py` refuses other manifests, scripts and artifacts, another key and a changed record. Two approvers follow the commands of the README on Ubuntu 26.04, with their keys in Kryoptic, up to the gate's `DRY-RUN COMPLETE`.
+- `tests/test_approve.py` runs in CI. The gate accepts signatures that OpenSSL has made, but none with a context, with `HashML-DSA` or over a hash. `approve.py` refuses other manifests, scripts and artifacts, another key and a changed record. Two approvers follow the documented commands on Ubuntu 26.04, with their keys in Kryoptic, up to the gate's `DRY-RUN COMPLETE`.
 - For a record that was signed this way, `check_decision.py` accepted the decision with all six kernels (tried by hand).
 - Not tried: hardware of any kind, PIN pads, HSMs over the network and cloud services.

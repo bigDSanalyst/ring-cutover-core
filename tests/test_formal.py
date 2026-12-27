@@ -729,7 +729,7 @@ def checker_args(argv):
 @needs_oqs
 @needs_yq
 def test_decision_of_the_real_gate_is_proved(signed):
-    """As in the README: only from the files and from what the gate has printed."""
+    """As in EVIDENCE.md: only from the files and from what the gate has printed."""
     (tmp, man), record = signed
     argv = _cli_args(tmp, record, man)
     known = dict(re.findall(r"(\w+)=(\S+)", subprocess.check_output(argv, text=True)))
@@ -1005,11 +1005,49 @@ def test_sha384sums_covers_every_tracked_file():
     assert listed == tracked - {"SHA384SUMS"}
 
 
-def test_zenodo_record_names_this_version():
-    """Zenodo reads .zenodo.json at the tag of a release, where it can no longer be changed."""
-    readme = (REPO / "README.md").read_text()
+def test_records_for_citations_name_this_version():
+    """Zenodo reads .zenodo.json at the tag of a release, where it can no longer be changed. GitHub reads CITATION.cff."""
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
     version = re.search(r"\((v[\d.]+)\)$", readme.splitlines()[0])[1]
     assert f"gh release verify-asset {version} SHA384SUMS" in readme
-    record = json.loads((REPO / ".zenodo.json").read_text())
+    record = json.loads((REPO / ".zenodo.json").read_text(encoding="utf-8"))
     links = {rel["relation"]: rel["identifier"] for rel in record["related_identifiers"]}
     assert links["isSupplementTo"] == f"https://github.com/bigDSanalyst/ring-cutover-core/tree/{version}"
+
+    citation = yaml.safe_load((REPO / "CITATION.cff").read_text(encoding="utf-8"))
+    assert [citation["title"], f"v{citation['version']}", citation["license"]] == [record["title"], version, record["license"]]
+    assert [{"name": f"{author['family-names']}, {author['given-names']}", "orcid": author["orcid"].removeprefix("https://orcid.org/")}
+            for author in citation["authors"]] == record["creators"]
+    assert f"[{citation['doi']}](https://doi.org/{citation['doi']})" in readme
+
+
+def test_links_between_documents():
+    def anchors(text):
+        headings = re.findall(r"^#+ (.*)", re.sub(r"^ *```.*?^ *```", "", text, flags=re.M | re.S), re.M)
+        return {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-") for heading in headings}
+
+    documents = [REPO / name for name in subprocess.check_output(["git", "ls-files", "*.md"], cwd=REPO, text=True).splitlines()]
+    links = [(document, *link) for document in documents
+             for link in re.findall(r"\]\((?!https?:)([^)#]*)#?([^)]*)\)", document.read_text(encoding="utf-8"))]
+    assert links and not [
+        (document.name, path, anchor) for document, path, anchor in links
+        if not (target := document.parent / path if path else document).exists()
+        or anchor and anchor not in anchors(target.read_text(encoding="utf-8"))]
+
+
+def test_readme_says_which_ring_may_connect_to_which():
+    allowed = {ns: set() for ns in RING_OF_NS}
+    for doc in manifest_docs("CiliumNetworkPolicy"):
+        for peer in (peer for rule in doc["spec"].get("egress", []) for peer in rule.get("toEndpoints", [])):
+            if (ns := peer["matchLabels"]["k8s:io.kubernetes.pod.namespace"]) in RING_OF_NS:
+                allowed[doc["metadata"]["namespace"]].add(f"R{ns[4]}")
+    rows = re.findall(r"^\| (R\d), .* \| `(ring(\d)-.*)` \| (.*) \|$", (REPO / "README.md").read_text(encoding="utf-8"), re.M)
+    assert all(ring == f"R{number}" for ring, _, number, _ in rows)
+    assert {ns: set(re.findall(r"R\d", text)) for _, ns, _, text in rows} == allowed
+
+
+def test_documents_give_the_right_number_of_theorems():
+    audit = subprocess.check_output(["lake", "env", "lean", "Audit.lean"], cwd=REPO / "formal", encoding="utf-8")
+    count = re.search(r"^AUDIT PASS: (\d+) theorems", audit, re.M)[1]
+    for name in ("README.md", "ARCHITECTURE.md"):
+        assert set(re.findall(r"(\d+) theorems", (REPO / name).read_text(encoding="utf-8"))) == {count}

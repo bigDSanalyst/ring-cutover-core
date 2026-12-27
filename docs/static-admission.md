@@ -2,7 +2,7 @@
 
 As of 25 December 2026. This is not part of the bundle: nothing here installs or checks it.
 
-The README says under Honest Limits that whoever may change or delete the guard, the network policies or the Pod Security labels of the ring namespaces can switch that protection off. Kubernetes can also load admission policies from the disk of the control plane ([KEP-5793](https://kep.k8s.io/5793)), and nobody can change or delete those through the API.
+[Honest Limits](../LIMITS.md#scope) says that whoever may change or delete the guard, the network policies or the Pod Security labels of the ring namespaces can switch that protection off. Kubernetes can also load admission policies from the disk of the control plane ([KEP-5793](https://kep.k8s.io/5793)), and nobody can change or delete those through the API.
 
 **In short:** only one small file goes to the disk, a lock. The guard itself stays in the API, where it is signed and the drift check sees it. The lock refuses every change to what the drift check compares, except for the epoch that a flip sets. If the file gets lost, the guard is still there.
 

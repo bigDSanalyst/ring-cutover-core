@@ -1,8 +1,8 @@
 # Design: a name for each ring (SPIFFE/SPIRE)
 
-As of 27 December 2026. Part of the bundle since v13.0.0. How to use it is in the README, under "Give the Rings Names".
+As of 27 December 2026. Part of the bundle since v13.0.0. How to use it is under [Give the Rings Names](../OPERATIONS.md#give-the-rings-names).
 
-The README says under Honest Limits that Cilium does not go by the labels of a pod, but by a copy of them in its `CiliumIdentity`, and that whoever may change that copy can move a pod to the live epoch without touching the pod. Control of any node is enough, and neither the guard nor the drift check notices. This page says how a ring pod proves which ring it is in with a short-lived certificate, so that a service can check the pod itself and not only the network path. It is a second lock, not a replacement for the network policies, and a site can do without it.
+[Honest Limits](../LIMITS.md#network) says that Cilium does not go by the labels of a pod, but by a copy of them in its `CiliumIdentity`, and that whoever may change that copy can move a pod to the live epoch without touching the pod. Control of any node is enough, and neither the guard nor the drift check notices. This page says how a ring pod proves which ring it is in with a short-lived certificate, so that a service can check the pod itself and not only the network path. It is a second lock, not a replacement for the network policies, and a site can do without it.
 
 A SPIFFE identity is a name like `spiffe://rings.example/ring2-inventory` in a short-lived X.509 certificate (an SVID). SPIRE issues it: a server signs, an agent on each node hands the certificate to the pods there through a socket. The agent learns which pod asks from the kubelet, and the server decides the name from a rule.
 
@@ -32,7 +32,7 @@ It gives a service the ring and, for R4, the epoch of whoever calls, and the cal
 | What it does not give | |
 |---|---|
 | No cut-off at the flip by itself. When the rule for R4 moves to the other epoch, the old pods get no **new** certificates after a few seconds, but each keeps the one that it holds until it ends. There is no revocation. | the lifetime bounds it: 5 minutes here, 1 hour by SPIRE's default |
-| No end for an open connection. TLS looks at a certificate only when a connection starts. One that was open went on after the certificate had ended (tried). | the network policies do end it: at a flip, an open connection of an old pod stopped (tried). The proxy in the README ends every connection after 5 minutes. |
+| No end for an open connection. TLS looks at a certificate only when a connection starts. One that was open went on after the certificate had ended (tried). | the network policies do end it: at a flip, an open connection of an old pod stopped (tried). The proxy under [Give the Rings Names](../OPERATIONS.md#give-the-rings-names) ends every connection after 5 minutes. |
 | The certificates are signed classically (ECDSA P-384). SPIRE 1.15.3 offers only RSA and EC for its CA (`ca_key_type`), no ML-DSA. | so the names are not post-quantum, unlike the approvals |
 | The key exchange of the mutual TLS was post-quantum (`X25519MLKEM768`), but because both sides used Go's current default, not because SPIRE asked for it. SPIRE's `require_pq_kem`, which is on here, covers SPIRE's own connections. | a workload with an older TLS library would not have it |
 

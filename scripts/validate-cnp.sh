@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# v12.1 fail-closed manifest validator:
+# Fail-closed manifest validator:
 #   - Flat directory + exact filename allowlist (rejects dotfiles, symlinks, subdirs), one more file for a site with names
 #   - Strict YAML loader rejecting duplicate mapping keys
 #   - Top-level key allowlist (blocks specs: plural on CNPs)

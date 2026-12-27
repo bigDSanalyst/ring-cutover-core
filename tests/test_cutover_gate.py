@@ -30,6 +30,16 @@ needs_oqs = pytest.mark.skipif(not HAVE_OQS, reason="liboqs-python not installed
 needs_yq  = pytest.mark.skipif(shutil.which("yq") is None, reason="yq v4 not installed")
 
 
+def documented(document, heading):
+    """What one of our documents says under a heading."""
+    return (REPO / document).read_text(encoding="utf-8").split(f"\n## {heading}\n")[1].split("\n## ")[0]
+
+
+def commands(document, heading):
+    """The commands there, block by block."""
+    return re.findall(r"^ *```bash\n(.*?)^ *```", documented(document, heading), re.M | re.S)
+
+
 def sha384_text(s): return hashlib.sha384(s.encode()).hexdigest()
 def future_utc(m=10):
     return (datetime.now(timezone.utc) + timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -408,11 +418,11 @@ def test_valid_signed_verifies(signed):
     assert run(world, rec) == ("t-plus-1", 1)
 
 @needs_oqs
-def test_record_in_readme_is_complete(world):
+def test_documented_record_is_complete(world):
     """With real hashes, a new time and real signatures, the gate accepts it."""
     tmp, man = world
-    section = (REPO / "README.md").read_text().split("## The Signed Record\n")[1]
-    rec, command = yaml.safe_load(re.search(r"```yaml\n(.*?)```", section, re.S)[1]), re.search(r"```bash\n(.*?)```", section, re.S)[1]
+    here = ("OPERATIONS.md", "The Signed Record")
+    rec, [command] = yaml.safe_load(re.search(r"```yaml\n(.*?)```", documented(*here), re.S)[1]), commands(*here)
     [check], [signature], scripts = rec["checks"], rec["quorum_signatures"], gate.scripts_sha384(SCRIPTS)
     assert rec["scripts_sha384"].keys() == scripts.keys()
     (tmp / "artifacts" / check["artifact_file"]).write_text("x")
@@ -1494,11 +1504,10 @@ def test_check_reports_what_is_wrong(tmp_path, code, message, change):
     assert message in r.stderr
     assert after["patches"] == []
 
-README_REPAIR = re.findall(r"```bash\n(.*?)```", (REPO / "README.md").read_text()
-                           .split("## If R0 and R2 May Differ\n")[1].split("\n## ")[0], re.S)
+REPAIR = commands("OPERATIONS.md", "If R0 and R2 May Differ")
 
-def test_commands_in_readme_find_and_repair_split_epochs(tmp_path):
-    ask_agents, repair, _ = README_REPAIR
+def test_documented_commands_find_and_repair_split_epochs(tmp_path):
+    ask_agents, repair, _ = REPAIR
     def admitted(st):
         return re.findall('"epoch": "(.*)"', _run_with_cluster(tmp_path, st, ["bash", "-c", ask_agents])[0].stdout)
     # A flip was killed between its two patches.
@@ -1951,7 +1960,7 @@ def _expressions(stderr, policy):
     return [text.strip() for text in found.splitlines()]
 
 def _list_storage(man, entries, classes=None):
-    """Adds storage as the README says: the classes to the files of their rings, the entries to the rule about volumes."""
+    """Adds storage as OPERATIONS.md says: the classes to the files of their rings, the entries to the rule about volumes."""
     for ns, storage_class, driver, _ in entries if classes is None else classes:
         with open(man / f"r{ns[4:]}.yaml", "a") as fh:
             fh.write("---\n" + yaml.safe_dump({
@@ -1990,10 +1999,10 @@ def test_listed_storage_accepted(with_storage):
     assert all(p.read_text().count(entry[3]) == len(ENTRIES) for entry in ENTRIES)
 
 @needs_yq
-def test_storage_as_in_readme(tmp_path):
+def test_storage_as_documented(tmp_path):
     man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
-    section = (REPO / "README.md").read_text().split("## Give a Ring Storage\n")[1].split("\n## ")[0]
-    storage_class, entry = (textwrap.dedent(text) for text in re.findall(r" ```(?:yaml)?\n(.*?) *```", section, re.S))
+    storage_class, entry = (textwrap.dedent(text) for text in re.findall(
+        r" ```(?:yaml)?\n(.*?) *```", documented("OPERATIONS.md", "Give a Ring Storage"), re.S))
     with open(man / "r1-store-ot.yaml", "a") as fh:
         fh.write(storage_class)
     _append_entries(man, f" {entry.strip()}")
@@ -2113,7 +2122,7 @@ def test_flip_without_live_storage_class_blocked(tmp_path, with_storage):
 
 @pytest.fixture
 def with_names(tmp_path):
-    """The manifests of a site that gives the rings names, as the README says."""
+    """The manifests of a site that gives the rings names, as OPERATIONS.md says."""
     man = shutil.copytree(MANIFESTS, tmp_path / "manifests")
     shutil.copy(REPO / "spiffe" / "ring-names.yaml", man)
     return man
@@ -2250,12 +2259,12 @@ def test_flip_strange_names_blocked(tmp_path, with_names, change, found, mode):
     assert after["patches"] == []
 
 @pytest.mark.parametrize("on_the_new_epoch", [[], [NAMES_KEY], R4_KEYS, R4_KEYS[1:], [R4_KEYS[1], NAMES_KEY]], ids=len)
-def test_commands_in_readme_repair_names(tmp_path, with_names, on_the_new_epoch):
+def test_documented_commands_repair_names(tmp_path, with_names, on_the_new_epoch):
     st = _fake_cluster(man=with_names)
     for key in on_the_new_epoch:
         _set_epoch(st, key, "t-plus-1")
     assert _run_flip(tmp_path, st, "check", with_names)[0].returncode == (4 if on_the_new_epoch else 0)
-    r, st = _run_with_cluster(tmp_path, st, ["bash", "-ec", "".join(README_REPAIR[1:])])
+    r, st = _run_with_cluster(tmp_path, st, ["bash", "-ec", "".join(REPAIR[1:])])
     assert (r.returncode, _live_epochs(st)) == (0, ["t"] * 3), r.stderr
     assert _run_flip(tmp_path, st, "check", with_names)[0].returncode == 0
 
