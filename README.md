@@ -14,6 +14,8 @@ Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane aligned
   - Every input file is opened with `O_NOFOLLOW` and must be a regular file. Directory arguments may be symlinks, and so may an artifact that stays inside `--artifacts-dir`: its signed SHA-384 is what counts. The lock and state files are never written through a symlink.
 - **For the Approvers (`scripts/approve.py`):**
   - `show` compares a record with the approver's own copy of the bundle, prints what else it says and writes the bytes to sign. `add` checks a signature and puts it into the record. In between, only the approver's token holds the key (see [Sign as an Approver](#sign-as-an-approver)).
+- **Evidence of a Flip (`scripts/build_bundle.py`, `formal/verify_bundle.py`):**
+  - The first packs what the gate has read and printed, with the hash of the evidence bundle before it. The second checks a chain of them without the cluster, the gate or a network (see [Keep the Evidence of a Flip](#keep-the-evidence-of-a-flip)).
 - **Admission Guard (`manifests/admission-ring-guard.yaml`):**
   - Its policies find the ring namespaces by their name, which nobody can change, not by a label that someone could take off.
   - `ring-label-integrity-guard` admits a pod only with the labels of its ring. It rejects host namespaces, `hostPath`, `hostPort`, `privileged` and the added capabilities `ALL`, `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` in every ring. Outside `ring0-identity`, it also rejects automounted service account tokens and allows projected volumes only for `Secrets`, `ConfigMaps`, the downward API and trust bundles, so not for tokens or certificates.
@@ -240,11 +242,59 @@ python3 formal/check_decision.py --record attestation.yaml --artifacts-dir artif
 - `--now` and `--last-seq` are the time of the decision and the last sequence number before it. No file shows them, but the gate prints them after `ATTESTATION VERIFIED`, along with its limits. Compare them with your own log: with a false time, a record that had expired looks valid, and with a false number, one that had been used before.
 - It covers the rules for the record. The gate also runs `validate-cnp.sh` on the manifests. You can do that yourself, too.
 
+## Keep the Evidence of a Flip
+
+An evidence bundle holds all files of one flip. With it, an auditor or another site can check later, without the cluster, that the approvers have signed this flip, that the rules accept it, and that none is missing before it. [`docs/evidence-bundles.md`](docs/evidence-bundles.md) says how it works and what it cannot show.
+
+**The operator** packs one right after each flip, also after one that has failed (gate exit code `21` or higher), because that has used up its number, too. `bundle-1` is the one from the flip before; only the very first has no `--previous`:
+
+```bash
+python3 scripts/cutover_gate.py --record attestation.yaml --artifacts-dir artifacts --pubkeys-dir pubkeys \
+  --trusted-keys trusted_keys.json --state-file state.json --manifests-dir manifests --execute > gate.txt 2>&1
+code=$?
+python3 scripts/build_bundle.py --record attestation.yaml --artifacts-dir artifacts --pubkeys-dir pubkeys \
+  --manifests-dir manifests --gate-output gate.txt --gate-exit $code --previous bundle-1 --out bundle-2
+```
+
+**Two approvers** get a copy right away. Each checks it on their own computer, with their own copy of this bundle, their own list of keys and their own copy of `bundle-1`:
+
+```bash
+python3 formal/verify_bundle.py --trusted-keys my_keys.json --to-sign receipt.bin --after bundle-1 bundle-2
+```
+
+It shows the number and the time that the gate has printed. If both fit your own notes and clock, and you have not signed for this number before, sign the receipt. Only `alice.sig` goes back, into `bundle-2/receipt`:
+
+```bash
+pkcs11-tool --module $MODULE --login --sign --mechanism ML-DSA --id 01 --input-file receipt.bin --output-file alice.sig
+```
+
+**Whoever checks** names all evidence bundles in their order, the oldest first:
+
+```bash
+python3 formal/verify_bundle.py --trusted-keys my_keys.json bundle-1 bundle-2
+```
+
+For each, this takes about 15 seconds and prints something like this:
+
+```text
+bundle-2: complete, and the rules accept its record (number 2, epoch t).
+  before it: 24156e29cbd1293b6dfbd783a2bdad5894c1c14f30268ba7c5feb24406801896dc0a3c37146ffb2ad025a63bc6c8a062
+  only the gate says: exit code 0, decided at 2026-12-27 10:41:54.201553+00:00, 3 days, 1:04:32 ago by this clock
+  receipt: alice, bob
+```
+
+- **Never use a list of keys that came with an evidence bundle.** Whoever makes both can make them fit. Get the list from the approvers themselves.
+- Exit code `0` means that everything is right, `1` that something is not or could not be checked, and `2` that there is no proof. It needs the tools of `check_decision.py` (see above) and `yq`.
+- Send each evidence bundle to a second place right away. That shows if a later one is held back, and by when the flip must have been.
+- After an update of this bundle, or when an approver has a new key, the older ones still need the older version and list. Check the newer ones from there on with `--after`.
+- Others get to see the manifests, the messages of the gate and the artifacts that the record names. Read them before you hand them over.
+
 ## Verification (`[run]` in CI)
 
 - **Offline PQC & Mutation Suite:** `pytest -v -p no:cacheprovider tests/test_cutover_gate.py`, including `epoch-flip.sh` against a fake `kubectl`, through every way in which it can end.
 - **Cryptography (`pq-verify`):** ACVP reference checks (1566/1566), then an audit of all three ML-DSA-87 implementations in `liboqs` against NIST and Wycheproof vectors. A finding fails the job, and so does an audit that cannot run.
 - **Approvers (`tests/test_approve.py`):** The gate accepts signatures that OpenSSL has made, but none with a context, with `HashML-DSA` or over a hash. `scripts/approve.py` refuses other manifests, scripts, artifacts and keys. Two approvers follow the commands under "Sign as an Approver" on Ubuntu 26.04, with their keys in the software token Kryoptic, until the gate accepts the record.
+- **Evidence bundles (`tests/test_bundle.py`):** Three flips through the gate, one of which fails, are packed, signed and checked with the commands under "Keep the Evidence of a Flip". After that, `formal/verify_bundle.py` notices each of about 40 changes to files, list, messages of the gate, order, receipts and record.
 - **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE: live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see "Threats of 2026"), pods in ring namespaces without their labels, claims of the cluster's default storage class and `PersistentVolumes` made by hand, live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods, flips refused because the Pod Security labels are missing, because a ring has a volume from before the guard or because a ring pod is in audit mode, rollback after a lost API reply, ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion, a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in "If R0 and R2 May Differ" find and repair, live replay rejection, a restart of the Cilium agents while policies change, a flip that reports a policy added meanwhile, and storage for R1 from the test driver of Kubernetes: once its class is listed, a pod finds the file that another one has left, every other way to this storage is refused, and so is a flip as long as another class has the same name.
 
 ## Upgrade from v12.7.0
@@ -384,7 +434,8 @@ What this bundle does against five attacks and CVEs of this year. As of 24 Decem
 - `ring-secret-guard` does not remove token `Secrets` that were there before it, and nothing here recognises a token that someone has copied into another `Secret` or a `ConfigMap`.
 - Both levels are Kubernetes' own code: the Lean model does not cover them, and their rules change with the version of the API server. The flip checks the labels, not whether the API server acts on them (its `PodSecurity` plugin can be switched off or given exemptions).
 - The guard and the levels see a pod when it is created or updated. Pods that were running before keep running, even if they break a rule. If they break `ring-label-integrity-guard`, any update to them is refused; if they break their level, a new image or a debug container; if they break `ring-capability-guard`, only a debug container.
-- Attestation signatures bind the manifests, the `[run]` artifacts and the three scripts of a cutover, but the gate cannot vouch for itself: whoever can change `cutover_gate.py` can also remove its checks. Only a check from outside finds that (see "Check a Decision of the Gate" and "Verify Bundle Integrity"). `bash`, Python, PyYAML, `liboqs`, `yq` and `kubectl` are not covered at all. There is a [design for an evidence bundle](docs/evidence-bundles.md) that packages one flip so a third party can check it offline and in order, but it is not part of the bundle yet.
+- Attestation signatures bind the manifests, the `[run]` artifacts and the three scripts of a cutover, but the gate cannot vouch for itself: whoever can change `cutover_gate.py` can also remove its checks. Only a check from outside finds that (see "Check a Decision of the Gate" and "Verify Bundle Integrity"). `bash`, Python, PyYAML, `liboqs`, `yq` and `kubectl` are not covered at all.
+- An evidence bundle shows that a flip was approved, that the rules accept it and which one came before. How the flip ended and when it was is only what the gate has printed and two approvers have confirmed. It does not show what the cluster really did, nor that no later flip exists. The operator and one of three approvers can make two chains that both look right.
 - The gate checks an approval against a trusted public key. It cannot tell where the matching private key is kept, a file or a hardware token, nor whether an approver has read what they signed, nor whether two approver names are two people or two keys in one place; in a trial, one token holding two keys under two names was accepted as two approvers. "Sign as an Approver" says how to keep the key in a hardware token, and what a second person has to look at. Its commands have been tried with software tokens, but not with hardware.
 - `SHA384SUMS` is an unsigned integrity manifest tracked in the same repository. What proves its origin is the attestation that GitHub issues for the release.
 - The drift check reads one object after the other, before the flip and again after it. A change that is undone before the second check, or made after it, goes unnoticed. Each JSON-patch is atomic for its own policy only.

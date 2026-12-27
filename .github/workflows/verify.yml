@@ -80,6 +80,9 @@ jobs:
       - name: Compare the model with the manifests, CEL, gate and flip script
         run: pytest -v tests/test_formal.py
 
+      - name: Pack, sign and check evidence bundles, and find every change to them
+        run: pytest -v tests/test_bundle.py
+
       - name: Compare the model and its reading of CEL with real API servers, on random input
         run: pytest -v tests/test_apiserver.py
 
