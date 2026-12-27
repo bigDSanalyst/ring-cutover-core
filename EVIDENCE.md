@@ -16,7 +16,7 @@ How to check what this bundle claims, and what somebody has done with it, withou
   - a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in [If R0 and R2 May Differ](OPERATIONS.md#if-r0-and-r2-may-differ) find and repair, live replay rejection
   - a restart of the Cilium agents while policies change, a flip that reports a policy added meanwhile
   - storage for R1 from the test driver of Kubernetes: once its class is listed, a pod finds the file that another one has left, every other way to this storage is refused, and so is a flip as long as another class has the same name
-  - names, with the commands and the proxies under [Give the Rings Names](OPERATIONS.md#give-the-rings-names): each ring pod gets the name of its ring, in R4 only on the live epoch, R4 and R2 prove their names to each other, a wrong name on either side and no name are refused, and a flip refuses to run with a rule for names that nobody has signed, rolls back if the reply to the change of the names is lost, and moves the names with the policies.
+  - names, with the commands and the proxies under [Give the Rings Names](OPERATIONS.md#give-the-rings-names): each ring pod gets the name of its ring, in R4 only on the live epoch, R4 and R2 prove their names to each other, a wrong name on either side and no name are refused, and a flip refuses to run with a rule for names that nobody has signed, rolls back if the reply to the change of the names is lost, and moves the names with the policies
 
 ## Check the Proofs Yourself
 

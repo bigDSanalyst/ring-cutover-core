@@ -2,9 +2,9 @@
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane for Kubernetes, aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
-It closes off five namespaces of a cluster, the rings, except for a few fixed connections between them. Pods in the outermost ring reach the inner ones only on the live *epoch*. Moving that access from the old pods to new ones is a *flip*. It needs a record that at least two approvers have signed with **ML-DSA-87** (FIPS 204), manifests that pass a strict allowlist, and a cluster that matches them. If a step fails, the old epoch is put back.
+It closes off five namespaces of a cluster, the rings, except for a few fixed connections. Pods in the outermost ring reach the inner ones only on the live *epoch*. Moving that access from the old pods to new ones is a *flip* (or *cutover*). It needs a record that at least two approvers have signed with **ML-DSA-87** (FIPS 204), manifests that pass a strict allowlist, and a cluster that matches them. If a step fails, the old epoch is put back.
 
-The admission guard, the ring graph, the gate and the flip are modelled in **Lean 4.36.0**. Its 194 theorems use only Lean's `Init` library, and the six kernels that come with Lean accept them all. For the guard, the proofs reach down to the text of its CEL expressions. For the rest, tests compare the model with the real manifests and scripts.
+The admission guard, the ring graph, the gate and the flip are modelled in **Lean 4.36.0**. The 194 theorems about them use only Lean's `Init` library, and the six kernels that come with Lean accept them all. For the guard, the proofs reach down to the text of its CEL expressions. For the rest, tests compare the model with the real manifests and scripts.
 
 AI-assisted. None of its claims rest on that: in CI, the six kernels check every theorem again, Google's CEL verifier proves a second time what each CEL expression of the guard means (with Z3), real Kubernetes API servers have to decide as the model does, and flips run on live `kind` clusters with Cilium and SPIRE.
 
@@ -12,7 +12,7 @@ AI-assisted. None of its claims rest on that: in CI, the six kernels check every
 
 | To | Read |
 |---|---|
-| sign records, run flips and keep their evidence, repair split epochs, or give a ring storage or names | [`OPERATIONS.md`](OPERATIONS.md) |
+| sign records, run flips and keep their evidence, repair a flip that was cut short, or give a ring storage or names | [`OPERATIONS.md`](OPERATIONS.md) |
 | see how the gate, the guard, the validator and the flip work, and what the theorems say | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
 | check the proofs, a decision of the gate or an evidence bundle yourself, or see what CI runs | [`EVIDENCE.md`](EVIDENCE.md) |
 | know what this bundle does **not** protect against or prove | [`LIMITS.md`](LIMITS.md) |
@@ -36,6 +36,8 @@ Each ring is a namespace. Its network policies let through only what is listed h
 Apart from that, every ring may look up names inside the cluster, R0 may reach the API server and gets Cilium's health checks, and R4 takes connections from outside the cluster on port 443.
 
 The epoch is a label on the pods of R4, `t` or `t-plus-1`. To replace them, start new ones with the other label, and flip once they are ready.
+
+All this needs Cilium 1.20 (1.20.5 or later) with mutual authentication. The preview of Cilium 1.21 refuses these policies ([Honest Limits](LIMITS.md#network)). CI runs the live test on Kubernetes 1.34, 1.36 and 1.37 with Cilium 1.20.6.
 
 ## What Is in `v13.0.0`
 
