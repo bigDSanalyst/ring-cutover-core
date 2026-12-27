@@ -1,4 +1,4 @@
-import base64, os, copy, hashlib, importlib.util, json, re, shutil, signal, subprocess, sys
+import base64, os, copy, hashlib, importlib.util, json, re, shutil, signal, subprocess, sys, textwrap
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1926,17 +1926,20 @@ def _expressions(stderr, policy):
     return [text.strip() for text in found.splitlines()]
 
 def _list_storage(man, entries, classes=None):
-    """Adds storage as the README says: the classes to the files of their rings, the entries to the rule about volumes. Then
-    the validator says how the two rules have to look like."""
+    """Adds storage as the README says: the classes to the files of their rings, the entries to the rule about volumes."""
     for ns, storage_class, driver, _ in entries if classes is None else classes:
         with open(man / f"r{ns[4:]}.yaml", "a") as fh:
             fh.write("---\n" + yaml.safe_dump({
                 "apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": storage_class},
                 "provisioner": driver, **(SETTINGS if driver == "nfs.csi.k8s.io" else {})}))
+    _append_entries(man, "".join(f" || {_entry(*entry)}" for entry in entries))
+
+def _append_entries(man, text):
+    """Then the validator says what the expressions of both policies have to be."""
     p = man / "admission-ring-guard.yaml"
     docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
     rules = {doc["metadata"]["name"]: doc["spec"].get("validations") for doc in docs}
-    rules[VOLUME_GUARD][0]["expression"] += "".join(f" || {_entry(*entry)}" for entry in entries)
+    rules[VOLUME_GUARD][0]["expression"] += text
     p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
     asked = _validate(man).stderr
     for policy in (CLAIM_GUARD, VOLUME_GUARD):
@@ -1960,6 +1963,17 @@ def test_listed_storage_accepted(with_storage):
     assert r.returncode == 0, r.stderr
     p = with_storage / "admission-ring-guard.yaml"
     assert all(p.read_text().count(entry[3]) == len(ENTRIES) for entry in ENTRIES)
+
+@needs_yq
+def test_storage_as_in_readme(tmp_path):
+    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
+    section = (REPO / "README.md").read_text().split("## Give a Ring Storage\n")[1].split("\n## ")[0]
+    storage_class, entry = (textwrap.dedent(text) for text in re.findall(r" ```(?:yaml)?\n(.*?) *```", section, re.S))
+    with open(man / "r1-store-ot.yaml", "a") as fh:
+        fh.write(storage_class)
+    _append_entries(man, f" {entry.strip()}")
+    r = _validate(man)
+    assert r.returncode == 0, r.stderr
 
 @needs_yq
 @pytest.mark.parametrize("entries, classes, message", [
@@ -2014,7 +2028,7 @@ def test_mutant_storage_rule_blocked(with_storage, old, new):
 
 def _volumes_of(entries):
     """One volume for each entry, as its provisioner makes it."""
-    return [_volume(ns, storage_class, driver, **({"mountOptions": SETTINGS["mountOptions"]} if driver == "nfs.csi.k8s.io" else {}))
+    return [_volume(ns, storage_class, driver, **({"mountOptions": [*SETTINGS["mountOptions"]]} if driver == "nfs.csi.k8s.io" else {}))
             for ns, storage_class, driver, _ in entries]
 
 @needs_oqs

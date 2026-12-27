@@ -1,18 +1,18 @@
 # Design: storage for the rings
 
-As of 27 December 2026. This is a proposal for v13.0.0 and not part of the bundle: nothing here installs or checks it.
+As of 27 December 2026. Part of the bundle since v13.0.0. How to list a storage class is in the README, under "Give a Ring Storage".
 
-The README says under Honest Limits that the network policies do not cover volumes, and that a `PersistentVolume` can give a ring pod the files of its node. This page says which storage a ring may have, how rules can enforce that, what they break and what has to be proven about them.
+The network policies do not cover volumes, and until v12.7.0 a `PersistentVolume` could give a ring pod the files of its node. This page says which storage a ring may have, how the rules enforce that, what they break and what is proven about them.
 
 **In short:** a ring gets only volumes that were made for it, by the account of its CSI driver. There are three rules, one for each kind of object:
 
 1. **Pods:** a pod in a ring names no storage itself, only claims.
 2. **Claims:** a claim in a ring gets a new, empty volume of a storage class that the signed files list for this ring, or nothing.
-3. **Volumes:** a volume for a ring is made only by the account that is listed for its class, stays in this ring and keeps its mount options.
+3. **Volumes:** a volume for a ring is made only by the account that is listed for its class, stays in this ring and keeps its mount options. What this account makes with the class of a ring is for this ring only.
 
 The bundle itself needs no persistent storage. As long as nothing is listed, no ring gets any.
 
-## What is open today
+## What was open before
 
 Tried with the guard of v12.7.0 in `kind` clusters with Kubernetes 1.34.11 and 1.37.0:
 
@@ -59,16 +59,16 @@ Two things can still change, so each has a rule of its own:
 ## How sharing between rings is closed
 
 - Only the listed account can make a volume for a ring. Nobody can hand an existing volume to a ring, or a volume of a ring to another namespace.
-- Each class belongs to one ring. The validator has to check that.
+- Each class belongs to one ring. The validator checks that. If a claim outside the rings names the class, its volume is refused, too.
 - A claim starts empty. A rule about snapshots alone would not do: whoever could write the status of a `VolumeSnapshotContent` still got a file of R4 into R1 (tried).
 - **No rule can see** whether two classes lead to the same place. With `subDir: shared`, the NFS driver gave two rings volumes with different handles and the same directory (tried with the driver's own code). So whoever signs the classes has to make sure that each ring has its own share or pool.
 
 ## Volumes that are there already
 
 - The rules cut nothing off. Pods keep their volumes, and new pods on the same claims still start (tried).
-- So the drift check has to look: it lists each volume of a ring that fits no entry or has other mount options than its class, and the flip refuses to run until there is none. A trial script found all of them on the test clusters.
+- So the drift check looks: it lists each volume of a ring that fits no entry or has other mount options than its class, and the flip refuses to run until there is none.
 - It cannot see who made a volume, because the object does not say so. One that was made by hand with a listed class and driver looks right. So whoever brings in the rules has to go through the volumes of the rings once.
-- The rule for pods could refuse old volumes, too. It cannot follow a name from the pod to the claim and on to the volume. But its binding can hand it every `PersistentVolume` as a parameter (`paramKind`, and a `paramRef` with an empty `selector`), and Kubernetes then [evaluates the rule once for each](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#parameter-selector). The rule compares the volume's `claimRef` with the claims of the pod (tried). With 1005 volumes that took 257 ms per pod on 1.34.11 and 35 ms on 1.38.0. If the flip refuses, it is not needed.
+- The rule for pods could refuse old volumes, too. It cannot follow a name from the pod to the claim and on to the volume. But its binding can hand it every `PersistentVolume` as a parameter (`paramKind`, and a `paramRef` with an empty `selector`), and Kubernetes then [evaluates the rule once for each](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/#parameter-selector). The rule compares the volume's `claimRef` with the claims of the pod (tried). With 1005 volumes that took 257 ms per pod on 1.34.11 and 35 ms on 1.38.0. As the flip refuses, it is not needed.
 
 ## Moving an old volume
 
@@ -83,7 +83,7 @@ Tried on both clusters with a Deployment on a `hostPath` volume made by hand and
    ```
 
    An old one has a class that will not be listed, or no driver. If neither is the case, it can still be made by hand. A hint is `kubectl-create` or the like instead of `csi-provisioner` in the last column. It is only a hint, because whoever makes a volume can write any name there (tried). Only the audit log of the API server names the account.
-2. **Create the storage class and the new claim**, at least as large as the old one. The new volume has to be there before the old one goes. Otherwise the data needs a stop outside the ring.
+2. **Create the storage class, as it will stand in the signed files, and the new claim**, at least as large as the old one. The new volume has to be there before the old one goes. Otherwise the data needs a stop outside the ring.
 3. **Stop the pods that use the old volume** (`kubectl scale --replicas=0`), so that nothing changes during the copy.
 4. **Copy inside the ring** with the pod below. It has to run as the user of the workload, and if the old volume is a directory of a node, on that node.
 5. **Point the workload at the new claim** and start it. A StatefulSet cannot change its `volumeClaimTemplates`. Delete it and create it again with another name in the template: with `data2`, the StatefulSet `db` takes the claim `data2-db-0`.
@@ -126,7 +126,8 @@ spec:
 - **Volumes made by hand** ("static provisioning"), for example for a share that has been there for years, are refused for administrators, too.
 - **Restoring a snapshot and copying a claim** do not work in a ring. A backup has to go into an empty volume. Taking snapshots works.
 - **Classes with an old name** such as `kubernetes.io/aws-ebs` do not work, because the provisioner then writes a volume of the old type (from its source code). The class has to name the CSI driver.
-- **A wrong account in an entry** is hard to notice: the driver makes the storage, but nobody can save the volume, and the claim waits without giving a reason. The refusal is only in the log of the provisioner. So it should name the account that asked (tried with a `messageExpression`: it showed at once that a provisioner ran as the administrator). With the right account in the entry, the volume came within seconds.
+- **A wrong account in an entry** is hard to notice: the driver makes the storage, but nobody can save the volume, and the claim waits without giving a reason. The refusal is only in the log of the provisioner. So it names the account that asked. In a trial, that showed at once that a provisioner ran as the administrator. With the right account in the entry, the volume came within seconds.
+- **A claim outside the rings with the class of a ring** waits in the same way, for good.
 - **A volume that was kept** (`Retain`) goes back only to its own ring, and only if `uid` and `resourceVersion` alone are taken out of its `claimRef`.
 - **A volume that belongs to nobody but has the class of a ring** holds up new claims of this ring until someone deletes it. Anyone who may create `PersistentVolumes` can do that.
 
@@ -141,167 +142,45 @@ Tried and still working: volumes made at once or when the pod comes, `ephemeral`
 | compare handles and attributes with those of all other volumes | different handles can be the same directory, and each driver names its server differently |
 | **go by who made the volume** | what the driver and its class do (see below) |
 
-## Recommendation
+## What v13.0.0 does
 
-1. **Go by who made the volume**, with the rules below. v13.0.0 lists nothing. A site that needs storage adds its classes and entries and signs them.
-2. **The storage classes** become signed files, and the drift check compares them like the network policies. Kubernetes keeps the parameters of a class, but not its mount options, and whoever may delete a class can make another one under the same name. So a class never changes: a site that needs other parameters or options adds a class with a new name.
-3. **No exceptions for single old volumes** (decided on 27 December 2026). A volume on a list of exceptions would be trusted because someone wrote its name down, not because of who made it. The list would also need its own place in the signed files, the drift check and the proofs. A site has to move its data before the first flip with v13 instead.
+1. **It goes by who made the volume.** It lists nothing. A site that needs storage adds its classes and entries and signs them. The validator reads the entries from the rule about volumes, derives both rules that depend on them and compares.
+2. **The storage classes** are signed files, and the drift check compares them like the network policies. Kubernetes keeps the parameters of a class, but not its mount options, and whoever may delete a class can make another one under the same name. So a class never changes: a site that needs other parameters or options adds a class with a new name. The validator refuses a class without an entry or for two rings, and any `${...}` in its parameters, with which a claim can choose the name of a secret, for example (`${pvc.annotations['x']}`).
+3. **No exceptions for single old volumes.** A volume on a list of exceptions would be trusted because someone wrote its name down, not because of who made it. The list would also need its own place in the signed files, the drift check and the proofs. A site has to move its data before the first flip with v13 instead.
 
-## What has to be proven
+## What is proven
 
-The three policies have five expressions, so the guard grows from nine to fourteen. `Cel.lean` can read the five as they are.
+The three policies have five expressions, so the guard has grown from nine to fourteen.
 
-| Statement | State |
+| Statement | Lean theorem |
 |---|---|
-| **Each text decides as the model does**, as in `Guard.lean`. For the volumes, this has to hold for every list of entries, not only for the one in the file. | shown in a trial for both expressions about volumes |
-| **Whatever anyone writes, in any order: each volume of a ring was made for this ring by the listed account, with the listed class and driver, and still has the mount options that it was made with.** | shown in the trial |
-| With nothing listed, no ring ever gets a volume. Volumes of two rings were never made with the same class. | follow from it, shown in the trial |
-| Each expression means what one line of CEL says (Z3). | tried, holds for all five |
+| **Each text decides as the model does.** For claims and volumes, this holds for every list of entries, not only for the one in the file. | `pod_volume_guard`, `claim_guard`, `claim_guard_of_site`, `volume_guard`, `volume_guard_of_site` |
+| **Whatever anyone writes, in any order: each volume of a ring was made for this ring by the listed account, with the listed class and driver, and still has the mount options that it was made with.** The only others are those from before. | `rings_get_only_listed_volumes` |
+| As long as nothing is listed, no ring gets a new volume. | `no_entry_no_new_volume` |
+| What a listed account makes with the listed class and driver is for the ring of this entry. | `listed_volume_is_for_its_ring` |
 
-The trial has 430 lines and is in the pull request that added this page. For v13.0.0, the six kernels have to check it, too. It assumes three things that need tests instead:
+Google's CEL verifier proves the meaning of the five expressions as well, as shipped and for an example with three entries. Three things need tests instead:
 
 - Kubernetes keeps the driver, the handle and the attributes of a volume.
 - The volumes from before fit an entry. That is what the drift check is for.
 - No class is listed for two rings. That is up to the validator.
 
-New in the model are claims, volumes (which have no namespace), the types of a pod's volumes and the account that asks. One trap: Kubernetes never keeps an empty list of mount options, and on such a list the text and its meaning differ. Z3 found that.
+One trap: Kubernetes never keeps an empty list of mount options, and on such a list the text and its meaning differ. Z3 found that.
 
 ## What it does not stop
 
 - **Whoever can act as the listed account**, for example by creating pods in its namespace. That namespace has to be as well protected as the rings. The driver's other accounts count as well: the node takes from the status of a `VolumeAttachment` how to reach a volume.
 - **What a driver does.** The rules see which driver, class and account it was. They do not see where the data ends up, or whether the driver wipes the space of a deleted volume before another ring gets it.
 - **Whoever may delete volumes**, also those of a ring.
+- **Claims outside the rings that name the class of a ring.** They get no volume, but the driver makes its storage first, in the share or pool of the ring, and it stays there when the claim is gone (tried). In the other namespaces, a `ResourceQuota` with `ring1.storageclass.storage.k8s.io/persistentvolumeclaims: "0"` refuses such claims, here for the class `ring1` (tried).
 - **Volumes outside the rings.** Whoever may create `PersistentVolumes` can make one for another namespace that points at the storage of a ring. Only the storage system can refuse that, with credentials for each ring.
 - **Whoever may change the rules or the storage classes**, as with the guard today. The [lock](static-admission.md) could cover both.
 - **Credentials for enlarging a volume.** Whoever may change volumes can add them if there are none (`controllerExpandSecretRef`).
 - **Drivers for devices.** They can also mount files of a node into a container. This page does not cover them.
 - **Images.** The node also connects to the registry that a pod names.
 
-## The file
+## What has been tried
 
-Tried on API servers of Kubernetes 1.34.11, 1.36.4, 1.37.0 and 1.38.0, with 1270 writes on each: every type of volume, every ring, three accounts, first with nothing listed and then with these two entries. All were decided as intended. On the two clusters, the same rules ran with the CSI test driver `hostpath.csi.k8s.io` and its provisioner.
-
-Not tried yet: a real storage system with credentials for each ring, and managed clusters, where the provisioner may run outside the cluster and under another kind of name.
-
-With nothing listed, the first expression for claims is only `request.operation == 'UPDATE'`, and the first one for volumes ends before `|| (request.operation == 'CREATE'`.
-
-```yaml
-# A pod names no storage itself. The list says what is allowed, so a type that a later Kubernetes adds is refused, too.
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicy
-metadata:
-  name: ring-pod-volume-guard
-spec:
-  failurePolicy: Fail
-  matchConstraints:
-    resourceRules:
-    - apiGroups: ['']
-      apiVersions: ['*']
-      operations: [CREATE]
-      resources: [pods]
-  validations:
-  - expression: >-
-      !has(object.spec.volumes) || object.spec.volumes.all(v, has(v.configMap) || has(v.downwardAPI) ||
-      has(v.emptyDir) || has(v.ephemeral) || has(v.image) || has(v.persistentVolumeClaim) || has(v.projected) ||
-      has(v.secret))
-    message: 'ring-pod-volume-guard: a pod in a ring names no storage itself, only claims'
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: ring-pod-volume-guard-binding
-spec:
-  policyName: ring-pod-volume-guard
-  validationActions: [Deny]
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-      - {key: kubernetes.io/metadata.name, operator: In, values: [ring0-identity, ring1-store-ot, ring2-inventory, ring3-pii, ring4-edge]}
----
-# Each ring has its own storage classes, and its volumes start empty: a snapshot could come from another ring.
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicy
-metadata:
-  name: ring-claim-guard
-spec:
-  failurePolicy: Fail
-  matchConstraints:
-    resourceRules:
-    - apiGroups: ['']
-      apiVersions: ['*']
-      operations: [CREATE, UPDATE]
-      resources: [persistentvolumeclaims]
-  validations:
-  - expression: >-
-      request.operation == 'UPDATE' || (has(object.spec.storageClassName) && ((object.metadata.namespace ==
-      'ring1-store-ot' && object.spec.storageClassName == 'ring1') || (object.metadata.namespace == 'ring4-edge' &&
-      object.spec.storageClassName == 'ring4')) && !has(object.spec.dataSource) && !has(object.spec.dataSourceRef))
-    message: 'ring-claim-guard: a ring gets only new, empty volumes of a storage class that is listed for it'
-  - expression: >-
-      !has(object.spec.volumeAttributesClassName) || (request.operation == 'UPDATE' &&
-      has(oldObject.spec.volumeAttributesClassName) && object.spec.volumeAttributesClassName ==
-      oldObject.spec.volumeAttributesClassName)
-    message: 'ring-claim-guard: a volume of a ring keeps the attributes of its storage class'
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: ring-claim-guard-binding
-spec:
-  policyName: ring-claim-guard
-  validationActions: [Deny]
-  matchResources:
-    namespaceSelector:
-      matchExpressions:
-      - {key: kubernetes.io/metadata.name, operator: In, values: [ring0-identity, ring1-store-ot, ring2-inventory, ring3-pii, ring4-edge]}
----
-# A volume is for the namespace in its claimRef. For a ring, only the listed account can make one, and none can be moved
-# into a ring or out of it. Kubernetes itself keeps what a volume points at, but not its mount options, and these can
-# name another server.
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicy
-metadata:
-  name: ring-volume-guard
-spec:
-  failurePolicy: Fail
-  matchConstraints:
-    resourceRules:
-    - apiGroups: ['']
-      apiVersions: ['*']
-      operations: [CREATE, UPDATE]
-      resources: [persistentvolumes]
-  validations:
-  - expression: >-
-      ['ring0-identity', 'ring1-store-ot', 'ring2-inventory', 'ring3-pii', 'ring4-edge'].all(r,
-      (has(object.spec.claimRef) && has(object.spec.claimRef.namespace) && object.spec.claimRef.namespace == r) ==
-      (request.operation == 'UPDATE' && has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) &&
-      oldObject.spec.claimRef.namespace == r) || (request.operation == 'CREATE' && has(object.spec.csi) &&
-      has(object.spec.storageClassName) && ((r == 'ring1-store-ot' && object.spec.storageClassName == 'ring1' &&
-      object.spec.csi.driver == 'hostpath.csi.k8s.io' && request.userInfo.username ==
-      'system:serviceaccount:storage:provisioner') || (r == 'ring4-edge' && object.spec.storageClassName == 'ring4'
-      && object.spec.csi.driver == 'hostpath.csi.k8s.io' && request.userInfo.username ==
-      'system:serviceaccount:storage:provisioner'))))
-    message: 'ring-volume-guard: a ring gets only volumes that the account listed for its storage class has made for it, and keeps them'
-  - expression: >-
-      request.operation == 'CREATE' || !has(object.spec.claimRef) || !has(object.spec.claimRef.namespace) ||
-      !(object.spec.claimRef.namespace in ['ring0-identity', 'ring1-store-ot', 'ring2-inventory', 'ring3-pii',
-      'ring4-edge']) || (has(object.spec.mountOptions) == has(oldObject.spec.mountOptions) &&
-      (!has(object.spec.mountOptions) || object.spec.mountOptions == oldObject.spec.mountOptions))
-    message: 'ring-volume-guard: a volume of a ring keeps its mount options'
----
-apiVersion: admissionregistration.k8s.io/v1
-kind: ValidatingAdmissionPolicyBinding
-metadata:
-  name: ring-volume-guard-binding
-spec:
-  policyName: ring-volume-guard
-  validationActions: [Deny]
-```
-
-## Before it can become part of the bundle
-
-1. The rules, `validate-cnp.sh` (it reads the entries, writes the expressions anew and compares), the drift check, the Lean model, the Z3 proofs and the tests, all in one pull request.
-2. A list of the storage classes to go with the entries. The validator refuses a class without an entry, one for two rings, and one that takes the name of a secret from the claim, as with `${pvc.annotations[...]}`.
-3. The live test: the default class of `kind` has to be refused. An entry with a real driver has to work.
-4. The account that runs the flip needs the right to list `PersistentVolumes` and storage classes.
-5. The README: the two limits, the upgrade, and how a site adds an entry.
+- Real API servers of Kubernetes 1.34.11 and 1.38.0 decide about random claims and volumes as the model does (`tests/test_apiserver.py`).
+- The live test runs with the CSI test driver `hostpath.csi.k8s.io` and its provisioner on Kubernetes 1.34.11, 1.36.4 and 1.37.0. The default class of `kind` is refused, and a listed class works.
+- Not tried: a real storage system with credentials for each ring, and managed clusters, where the provisioner may run outside the cluster and under another kind of name.
