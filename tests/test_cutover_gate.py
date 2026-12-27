@@ -12,8 +12,11 @@ RINGS = ["r0-identity", "r1-store-ot", "r2-inventory", "r3-pii", "r4-edge"]
 NAMESPACES = ["ring" + ring[1:] for ring in RINGS]
 LEVELS = {ring: "baseline" if ring == "r0-identity" else "restricted" for ring in RINGS}
 ENFORCE = "pod-security.kubernetes.io/enforce"
-POD_GUARD, SECRET_GUARD, CAPABILITY_GUARD, IMAGE_GUARD, RELABEL_GUARD = GUARDS = (
-    "ring-label-integrity-guard", "ring-secret-guard", "ring-capability-guard", "ring-image-guard", "ring-relabel-guard")
+GUARDS = (
+    "ring-label-integrity-guard", "ring-secret-guard", "ring-capability-guard", "ring-image-guard", "ring-relabel-guard",
+    "ring-pod-volume-guard", "ring-claim-guard", "ring-volume-guard")
+(POD_GUARD, SECRET_GUARD, CAPABILITY_GUARD, IMAGE_GUARD, RELABEL_GUARD, POD_VOLUME_GUARD, CLAIM_GUARD,
+ VOLUME_GUARD) = GUARDS
 
 _spec = importlib.util.spec_from_file_location("cutover_gate", GATE)
 gate = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(gate)
@@ -1151,7 +1154,11 @@ if "get" in a:
         sys.exit(0)
     if kind == "ciliumclusterwidenetworkpolicies.cilium.io":
         out({"items": st["ccnp"]})
+    if kind == "persistentvolumes":
+        out({"items": st["volumes"]})
     name = a[a.index("get") + 2]
+    if kind == "storageclasses.storage.k8s.io":
+        out(st["classes"][name])
     if kind == "ciliumnetworkpolicies.cilium.io" and name != "-o":
         if st.get("fail_read_back"):
             sys.exit(1)
@@ -1182,10 +1189,15 @@ R4_KEYS = ("ring0-identity/r0-allow-r4-edge", "ring2-inventory/r2-allow-r4-edge"
 RULES = {"10.0.0.1": "both", "10.0.0.2": "both", "fd00::4": "both"}  # what the agents enforce for each address
 ORIGIN = "io.cilium.k8s.policy.derived-from"
 
-def _fake_cluster(old_epoch="t"):
-    """Live state = repo manifests with the R4 ingress epoch still at old_epoch, plus modelled API-server defaults."""
-    cnp, netpol, ns_labels, guards = {}, {}, {}, {}
-    for p in sorted(MANIFESTS.glob("*.yaml")):
+def _volume(ns, storage_class, driver, name="data", **more):
+    """A PersistentVolume for a claim in this namespace. None: without a storage class, not from a driver."""
+    spec = {"claimRef": {"namespace": ns, "name": name}} | ({"storageClassName": storage_class} if storage_class else {})
+    return {"metadata": {"name": f"pv-{ns}"}, "spec": spec | ({"csi": {"driver": driver}} if driver else {}) | more}
+
+def _fake_cluster(old_epoch="t", man=MANIFESTS):
+    """Live state = these manifests with the R4 ingress epoch still at old_epoch, plus modelled API-server defaults."""
+    cnp, netpol, ns_labels, guards, classes = {}, {}, {}, {}, {}
+    for p in sorted(man.glob("*.yaml")):
         for doc in yaml.safe_load_all(p.read_text()):
             if not isinstance(doc, dict):
                 continue
@@ -1196,6 +1208,8 @@ def _fake_cluster(old_epoch="t"):
                 netpol[meta["namespace"] + "/" + meta["name"]] = doc["spec"]
             elif kind == "Namespace":
                 ns_labels[meta["name"]] = {**meta["labels"], "kubernetes.io/metadata.name": meta["name"]}
+            elif kind == "StorageClass":
+                classes[meta["name"]] = {"reclaimPolicy": "Delete", "volumeBindingMode": "Immediate", **doc}
             else:
                 spec = guards[meta["name"]] = doc["spec"]
                 if kind == "ValidatingAdmissionPolicy":
@@ -1204,13 +1218,13 @@ def _fake_cluster(old_epoch="t"):
                     for rule in match["resourceRules"]:
                         rule["scope"] = "*"
                 else:
-                    match = spec["matchResources"]
+                    match = spec.get("matchResources", {})
                 match.update({"matchPolicy": "Equivalent", "objectSelector": {}})
     for k in R4_KEYS:
         _set_epoch({"cnp": cnp}, k, old_epoch)
     return {
         "cnp": cnp, "cnp0": copy.deepcopy(cnp), "store": ["cnp"], "netpol": netpol, "guards": guards, "ccnp": [],
-        "ns_labels": ns_labels,
+        "ns_labels": ns_labels, "classes": classes, "volumes": [_volume("default", None, None, hostPath={"path": "/"})],
         "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10, "auth": "Ok",
         "rules": dict(RULES), "origins": [{ORIGIN: "CiliumNetworkPolicy"}, {ORIGIN: "NetworkPolicy"}],
         "pods": {
@@ -1344,9 +1358,15 @@ WEAKER_BINDING = {
     "selector": _set("matchResources", "objectSelector", {"matchLabels": {"x": "y"}}),
     "unknown-field": _set("fromALaterVersion", True),
 }
+# The one binding without `matchResources`: volumes have no namespace.
+WEAKER_VOLUME_BINDING = {what: WEAKER_BINDING[what] for what in ("audit-only", "other-policy", "unknown-field")} | {
+    "exceptions": _set("matchResources", {"excludeResourceRules": [{"operations": ["*"]}]}),
+    "selector": _set("matchResources", {"objectSelector": {"matchLabels": {"x": "y"}}}),
+}
 weaker_guards = pytest.mark.parametrize("name, change", [
     pytest.param(guard + suffix, change, id=f"{guard}{suffix}-{what}") for guard in GUARDS
-    for suffix, changes in (("", WEAKER_POLICY), ("-binding", WEAKER_BINDING)) for what, change in changes.items()])
+    for suffix, changes in (("", WEAKER_POLICY), ("-binding", WEAKER_VOLUME_BINDING if guard == VOLUME_GUARD else WEAKER_BINDING))
+    for what, change in changes.items()])
 
 @weaker_guards
 def test_flip_guard_drift_blocked(tmp_path, name, change):
@@ -1363,9 +1383,11 @@ def test_flip_without_live_guard_blocked(tmp_path, name):
     assert r.returncode == 4
     assert f"{name} failed" in r.stderr
 
-def test_flip_without_signed_guard_blocked(tmp_path):
-    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
-    (man / "admission-ring-guard.yaml").unlink()
+@pytest.mark.parametrize("guards", [(), GUARDS[:-1]], ids=["none", "none-for-volumes"])
+def test_flip_without_signed_guard_blocked(tmp_path, guards):
+    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man); p = man / "admission-ring-guard.yaml"
+    docs = [doc for doc in yaml.safe_load_all(p.read_text()) if doc["metadata"]["name"].removesuffix("-binding") in guards]
+    p.write_text(yaml.safe_dump_all(docs))
     r, after = _run_flip(tmp_path, _fake_cluster(), man=man)
     assert r.returncode == 4
     assert "signed manifests carry no ValidatingAdmissionPolicy" in r.stderr
@@ -1376,6 +1398,8 @@ def test_flip_without_signed_guard_blocked(tmp_path):
     ({"ready_epochs": ["t"]}, 3, "no Ready R4 pods with epoch=t-plus-1"),
     ({"netpol": {}}, 4, "live NetworkPolicy inventory drifted"),
     ({"fail_get": ["networkpolicy"]}, 4, "kubectl -n ring0-identity get networkpolicy failed"),
+    ({"volumes": [_volume("ring1-store-ot", None, None, nfs={})]}, 4, "can have made: ['pv-ring1-store-ot for ring1-store-ot/data']"),
+    ({"fail_get": ["persistentvolumes"]}, 4, "kubectl get persistentvolumes failed"),
     ({"cilium_pods": []}, 4, "both directions: ['ring1-store-ot/r1', 'ring2-inventory/r2', 'ring4-edge/r4'], agents"),
     ({"cilium_pods": [], "pods": {}}, 5, "no Cilium agent pods"),
     ({"auth": "Failure"}, 4, "both directions: [], agents without a connection to SPIRE: ['cilium-b'], rules from elsewhere: []"),
@@ -1393,7 +1417,8 @@ def test_flip_without_signed_guard_blocked(tmp_path):
     ({"store": []}, 5, "could not read numeric policy revision from cilium-b"),
     ({"store": ["cnp0"]}, 5, "cilium-b policy store does not reflect epoch=t-plus-1"),
     ({"store": ["cnp", "cnp0"]}, 5, "cilium-b policy store still admits epoch=t"),
-], ids=["ccnp-unreadable", "no-ready-r4-pod", "netpol-missing", "netpol-unreadable", "no-agent", "no-agent-no-pod", "no-spire",
+], ids=["ccnp-unreadable", "no-ready-r4-pod", "netpol-missing", "netpol-unreadable", "old-volume", "volumes-unreadable",
+        "no-agent", "no-agent-no-pod", "no-spire",
         "no-authentication", "rules-lost", "one-direction", "audit-mode", "pods-older-than-cilium",
         "cluster-network-policy", "file-on-a-node", "rule-without-origin", "store-unreadable", "agent-unreadable",
         "agent-lacks-new-epoch", "agent-keeps-old-epoch"])
@@ -1413,9 +1438,11 @@ def test_flip_failure_keeps_the_old_epoch(tmp_path, change, code, message):
     ("live ValidatingAdmissionPolicy ", lambda st: st["guards"][POD_GUARD].update(failurePolicy="Ignore")),
     ("live ValidatingAdmissionPolicyBinding ",
      lambda st: st["guards"][SECRET_GUARD + "-binding"].update(validationActions=["Audit"])),
+    ("made: ['pv-ring4-edge for ring4-edge/data']", lambda st: st["volumes"].append(_volume("ring4-edge", "ring4", "x"))),
     ("kubectl get ns ring0-identity failed", lambda st: st.update(fail_get=["ns"])),
     ("both directions: ['ring1-store-ot/r1']", lambda st: st["rules"].update({"10.0.0.1": "none"})),
-], ids=["ccnp", "new-cnp", "changed-cnp", "flipped-cnp", "netpol", "namespace", "guard", "binding", "unreadable", "rules"])
+], ids=["ccnp", "new-cnp", "changed-cnp", "flipped-cnp", "netpol", "namespace", "guard", "binding", "volume", "unreadable",
+        "rules"])
 def test_flip_reports_what_changed_meanwhile(tmp_path, message, change):
     late = _fake_cluster(old_epoch="t-plus-1"); change(late)
     del late["rev"], late["rev0"]
@@ -1832,6 +1859,10 @@ def test_mutant_vap_overlooks_a_write_blocked(tmp_path, guard, i, key, value):
     ("'ALL' in", "true ||"), ("n == 'NET_BIND_SERVICE'", "n != 'SYS_ADMIN'"),
     ("[0-9a-f]{64}$", ""), ("o.image == c.image", "true"), ("!has(v.image)", "true"),
     ("['ring', 'epoch']", "['ring']"),
+    ("has(v.secret))", "has(v.secret) || has(v.nfs))"), ("v, has(v.configMap)", "v, !has(v.hostPath) || has(v.configMap)"),
+    ("request.operation == 'UPDATE'\n", "'true'\n"), ("has(oldObject.spec.volumeAttributesClassName) &&", ""),
+    (", 'ring4-edge'].all(r,", "].all(r,"), ("== r) ==\n", "== r) !=\n"), ("== r))", "== r) || r == 'ring4-edge')"),
+    ("object.spec.mountOptions == oldObject.spec.mountOptions)", "true)"),
 ])
 def test_mutant_vap_weakened_rule_blocked(tmp_path, old, new):
     r = _mutant(tmp_path, "admission-ring-guard.yaml", old, new)
@@ -1875,3 +1906,165 @@ def test_flip_duplicate_yaml_key_manifest_blocked(tmp_path):
     )
     assert res.returncode != 0
     assert "Duplicate YAML key" in (res.stdout + res.stderr)
+
+
+# ---- v13.0: storage ----
+
+PROVISIONER = "system:serviceaccount:storage:csi-provisioner"
+# Two rings with storage: the namespace, the storage class, the driver and the account that makes the volumes. The gate reads
+# the epoch from the files of these two rings, where the storage classes stand as well.
+ENTRIES = [("ring0-identity", "ring0", "hostpath.csi.k8s.io", PROVISIONER), ("ring2-inventory", "ring2", "nfs.csi.k8s.io", PROVISIONER)]
+SETTINGS = {"parameters": {"server": "192.0.2.1", "share": "/ring2"}, "mountOptions": ["nfsvers=4.1", "hard"]}
+
+def _entry(ns, storage_class, driver, account):
+    return (f"(r == '{ns}' && object.spec.storageClassName == '{storage_class}' && object.spec.csi.driver == '{driver}' "
+            f"&& request.userInfo.username == '{account}')")
+
+def _expressions(stderr, policy):
+    """What the validator prints for this policy, once an expression is not the one that belongs to the entries."""
+    [found] = re.findall(rf"FAIL: {policy} CEL expressions .*:\n((?:    .*\n)+)", stderr)
+    return [text.strip() for text in found.splitlines()]
+
+def _list_storage(man, entries, classes=None):
+    """Adds storage as the README says: the classes to the files of their rings, the entries to the rule about volumes. Then
+    the validator says how the two rules have to look like."""
+    for ns, storage_class, driver, _ in entries if classes is None else classes:
+        with open(man / f"r{ns[4:]}.yaml", "a") as fh:
+            fh.write("---\n" + yaml.safe_dump({
+                "apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": storage_class},
+                "provisioner": driver, **(SETTINGS if driver == "nfs.csi.k8s.io" else {})}))
+    p = man / "admission-ring-guard.yaml"
+    docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
+    rules = {doc["metadata"]["name"]: doc["spec"].get("validations") for doc in docs}
+    rules[VOLUME_GUARD][0]["expression"] += "".join(f" || {_entry(*entry)}" for entry in entries)
+    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
+    asked = _validate(man).stderr
+    for policy in (CLAIM_GUARD, VOLUME_GUARD):
+        for rule, text in zip(rules[policy], _expressions(asked, policy), strict=True):
+            rule["expression"] = text
+    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
+
+@pytest.fixture(scope="session")
+def manifests_with_storage(tmp_path_factory):
+    man = tmp_path_factory.mktemp("storage") / "manifests"; shutil.copytree(MANIFESTS, man)
+    _list_storage(man, ENTRIES)
+    return man
+
+@pytest.fixture
+def with_storage(tmp_path, manifests_with_storage):
+    return shutil.copytree(manifests_with_storage, tmp_path / "manifests")
+
+@needs_yq
+def test_listed_storage_accepted(with_storage):
+    r = _validate(with_storage)
+    assert r.returncode == 0, r.stderr
+    p = with_storage / "admission-ring-guard.yaml"
+    assert all(p.read_text().count(entry[3]) == len(ENTRIES) for entry in ENTRIES)
+
+@needs_yq
+@pytest.mark.parametrize("entries, classes, message", [
+    (ENTRIES, ENTRIES[:1], "storage class 'ring2' is listed with the driver 'nfs.csi.k8s.io', but there is no signed"),
+    (ENTRIES[:1], ENTRIES, "StorageClass 'ring2' must be listed exactly once in ring-volume-guard, for one ring (found 0)"),
+    ([*ENTRIES, ("ring4-edge", *ENTRIES[1][1:])], ENTRIES, "StorageClass 'ring2' must be listed exactly once in ring-volume-guard, "
+                                                          "for one ring (found 2)"),
+    ([("default", *ENTRIES[0][1:])], ENTRIES[:1], "'ring0' is listed for 'default', which is no ring namespace"),
+], ids=["no-class", "no-entry", "two-rings", "no-ring"])
+def test_mutant_storage_entry_blocked(tmp_path, entries, classes, message):
+    man = tmp_path / "manifests"; shutil.copytree(MANIFESTS, man)
+    _list_storage(man, entries, classes)
+    r = _validate(man)
+    assert r.returncode == 1
+    assert message in r.stderr
+    assert "CEL expressions" not in r.stderr
+
+@needs_yq
+@pytest.mark.parametrize("old, new, message", [
+    ("provisioner: nfs.csi.k8s.io", "provisioner: hostpath.csi.k8s.io", "but there is no signed StorageClass"),
+    ("share: /ring2", "share: '${pvc.name}'", "StorageClass 'ring2' must not have ${...} in its parameters"),
+    ("share: /ring2", "csi.storage.k8s.io/node-publish-secret-name: \"${pvc.annotations['x']}\"", "must not have ${...} in its"),
+    ("  name: ring2\n", "  name: ring2\n  annotations: {storageclass.kubernetes.io/is-default-class: 'true'}\n",
+     "StorageClass metadata keys must be exactly ['name']"),
+    ("kind: StorageClass\n", "kind: StorageClass\nspec: {}\n", "forbidden top-level keys ['spec']"),
+    ("apiVersion: storage.k8s.io/v1\n", "apiVersion: storage.k8s.io/v1beta1\n", "StorageClass must use apiVersion"),
+], ids=["driver", "name-of-the-claim", "secret-chosen-by-the-claim", "default-class", "spec", "api-version"])
+def test_mutant_storage_class_blocked(with_storage, old, new, message):
+    p = with_storage / "r2-inventory.yaml"; text = p.read_text()
+    assert text.count(old) == 1
+    p.write_text(text.replace(old, new))
+    r = _validate(with_storage)
+    assert r.returncode == 1
+    assert message in r.stderr
+
+@needs_yq
+@pytest.mark.parametrize("old, new", [
+    ("object.spec.storageClassName == 'ring2'", "object.spec.storageClassName == 'ring4'"),
+    (" && !has(object.spec.dataSource)", ""), (" && !has(object.spec.dataSourceRef)", ""), (" && has(object.spec.csi)", ""),
+    ("(r == 'ring2-inventory' &&", "(r != 'ring2-inventory' &&"), (f"{PROVISIONER}'", f"{PROVISIONER}' || true"),
+    ("request.operation == 'CREATE' && has(object.spec.csi)", "has(object.spec.csi)"),
+], ids=["other-class-for-claims", "snapshot", "data-source-ref", "any-type", "other-rings", "any-account", "updates"])
+def test_mutant_storage_rule_blocked(with_storage, old, new):
+    p = with_storage / "admission-ring-guard.yaml"
+    docs = list(yaml.safe_load_all(p.read_text(encoding="ascii")))
+    rule = next(rule for doc in docs for rule in doc["spec"].get("validations", []) if old in rule["expression"])
+    rule["expression"] = rule["expression"].replace(old, new, 1)
+    p.write_text(yaml.safe_dump_all(docs, sort_keys=False), encoding="ascii")
+    r = _validate(with_storage)
+    assert r.returncode == 1
+    assert "CEL expressions do not match" in r.stderr
+
+def _volumes_of(entries):
+    """One volume for each entry, as its provisioner makes it."""
+    return [_volume(ns, storage_class, driver, **({"mountOptions": SETTINGS["mountOptions"]} if driver == "nfs.csi.k8s.io" else {}))
+            for ns, storage_class, driver, _ in entries]
+
+@needs_oqs
+@needs_yq
+def test_gate_flips_a_cluster_with_listed_storage(signed):
+    world, rec = signed; tmp, man = world
+    _list_storage(man, ENTRIES)
+    rec["manifests_sha384"] = gate.manifests_sha384(man); _sign_all(tmp, rec)
+    st = _fake_cluster(man=man); st["volumes"] += _volumes_of(ENTRIES)
+    st["volumes"].append({"metadata": {"name": "for-nobody"}, "spec": {"storageClassName": "ring0", "hostPath": {"path": "/"}}})
+    r, after = _run_with_cluster(tmp, st, _cli_args(tmp, rec, man, ["--execute"]))
+    assert r.returncode == 0, r.stderr
+    assert _live_epochs(after) == ["t-plus-1", "t-plus-1"]
+
+@needs_yq
+@pytest.mark.parametrize("change", [
+    lambda spec: spec.update(storageClassName="ring0"), lambda spec: spec.pop("storageClassName"),
+    lambda spec: spec["csi"].update(driver="hostpath.csi.k8s.io"), lambda spec: spec.update(hostPath=spec.pop("csi")),
+    lambda spec: spec["claimRef"].update(namespace="ring3-pii"),
+    lambda spec: spec["mountOptions"].append("ip=192.0.2.66"), lambda spec: spec["mountOptions"].reverse(),
+    lambda spec: spec.pop("mountOptions"),
+], ids=["class", "no-class", "driver", "type", "ring", "more-options", "order-of-options", "no-options"])
+def test_flip_old_volume_blocked(tmp_path, with_storage, change):
+    st = _fake_cluster(man=with_storage); st["volumes"] += _volumes_of(ENTRIES)
+    assert _run_flip(tmp_path, st, epoch="check", man=with_storage)[0].returncode == 0
+    change(st["volumes"][-1]["spec"])
+    r, after = _run_flip(tmp_path, st, man=with_storage)
+    assert r.returncode == 4
+    ns = st["volumes"][-1]["spec"]["claimRef"]["namespace"]
+    assert f"can have made: ['pv-ring2-inventory for {ns}/data']" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+@needs_yq
+@pytest.mark.parametrize("change", [
+    lambda sc: sc.update(provisioner="other"), lambda sc: sc["parameters"].update(share="/ring3"), lambda sc: sc.pop("parameters"),
+    lambda sc: sc["mountOptions"].append("ip=192.0.2.66"), lambda sc: sc.update(reclaimPolicy="Retain"),
+    lambda sc: sc.update(volumeBindingMode="WaitForFirstConsumer"), lambda sc: sc.update(allowVolumeExpansion=False),
+    lambda sc: sc.update(fromALaterVersion=True),
+], ids=["provisioner", "parameter", "no-parameters", "options", "reclaim-policy", "binding-mode", "expansion", "unknown-field"])
+def test_flip_changed_storage_class_blocked(tmp_path, with_storage, change):
+    st = _fake_cluster(man=with_storage); change(st["classes"]["ring2"])
+    r, after = _run_flip(tmp_path, st, man=with_storage)
+    assert r.returncode == 4
+    assert "live StorageClass ring2 drifted from signed manifests" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
+
+@needs_yq
+def test_flip_without_live_storage_class_blocked(tmp_path, with_storage):
+    st = _fake_cluster(man=with_storage); del st["classes"]["ring2"]
+    r, after = _run_flip(tmp_path, st, man=with_storage)
+    assert r.returncode == 4
+    assert "kubectl get storageclasses.storage.k8s.io ring2 failed" in r.stderr
+    assert _live_epochs(after) == ["t", "t"]
