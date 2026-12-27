@@ -267,9 +267,6 @@ abbrev Says (vars : Fields) (e : Expr) (b : Bool) : Prop := eval vars e = some (
 abbrev Finds (vars : Fields) (e : Expr) (read : Value -> Option A) (value : A) : Prop :=
   (eval vars e).bind read = some value
 
-/-- `a || b` -/
-abbrev Expr.or (a b : Expr) : Expr := .not (.and (.not a) (.not b))
-
 theorem of_bool (h : bool v = some p) : v = .bool p := by cases v <;> simp_all [bool]
 theorem of_int {n : Int} (h : int v = some n) : v = .int n := by cases v <;> simp_all [int]
 theorem of_str {s : String} (h : str v = some s) : v = .str s := by cases v <;> simp_all [str]

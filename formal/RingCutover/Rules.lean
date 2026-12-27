@@ -1,11 +1,11 @@
 import RingCutover.Cel
-import RingCutover.PolicyGraph
+import RingCutover.Storage
 
 /-!
 The expressions of the guard as they are deployed, and what they decide.
 
-Each policy in `manifests/admission-ring-guard.yaml` lets a write through exactly if the model in `PolicyGraph.lean`
-admits it. `tests/test_formal.py` compares the texts here with the manifest.
+Each policy in `manifests/admission-ring-guard.yaml` lets a write through exactly if the model in `PolicyGraph.lean` and
+`Storage.lean` admits it. `tests/test_formal.py` compares the texts here with the manifest.
 -/
 
 namespace RingCutover.Cel
@@ -13,7 +13,7 @@ namespace RingCutover.Cel
 /-! ## What the model knows about an object
 
 `none`: Kubernetes has no such object. `tests/test_apiserver.py` checks that these functions can read whatever real API
-servers make of random pods and Secrets, and that they read it as they should. -/
+servers make of random pods, Secrets, claims and PersistentVolumes, and that they read it as they should. -/
 
 variable {A : Type}
 
@@ -61,6 +61,7 @@ def readContainer (container : Value) : Option Container := do
     image := (<- required c "image" str) }
 
 structure Volume where
+  type : String
   hostPath : Bool
   projected : List String
   image : Option String
@@ -78,11 +79,18 @@ def readSources : Value -> Option (List String)
   | .null => some []
   | sources => list readSource sources
 
+/-- The type of a volume, which is the name of its only field besides `name`. -/
+def readType (volume : Fields) : Option String :=
+  match volume.filter fun field => field.1 != "name" with
+  | [] => some ""
+  | [(type, _)] => some type
+  | _ => none
+
 def readVolume (volume : Value) : Option Volume := do
   let v <- object volume
   let projected <- optional v "projected" [] object
   some {
-    hostPath := (v.lookup "hostPath").isSome, projected := (<- optional projected "sources" [] readSources),
+    type := (<- readType v), hostPath := (v.lookup "hostPath").isSome, projected := (<- optional projected "sources" [] readSources),
     image := (<- optional v "image" none fun image => do some (<- required (<- object image) "reference" str)) }
 
 def readRing (ns : Value) : Option Ring := do
@@ -109,6 +117,7 @@ def readPod (pod : Value) : Option Pod := do
     ring := (<- required metadata "namespace" readRing), ringLabel := labels.1, epochLabel := labels.2,
     automountToken := (<- optional spec "automountServiceAccountToken" none fun v => (bool v).map some),
     projected := volumes.flatMap Volume.projected, imageVolumes := volumes.filterMap Volume.image,
+    volumes := volumes.map Volume.type,
     hostNetwork := (<- optional spec "hostNetwork" false bool), hostPID := (<- optional spec "hostPID" false bool),
     hostIPC := (<- optional spec "hostIPC" false bool), hostPath := volumes.any Volume.hostPath,
     containers := (<- required spec "containers" (list readContainer)),
@@ -129,6 +138,32 @@ def readSecret (secret : Value) : Option (Prod Ring Secret) := do
   let annotations <- optional metadata "annotations" [] object
   some (<- required metadata "namespace" readRing,
     { name := (<- required metadata "name" str), type, account := (<- readAccount type annotations) })
+
+/-- A name that may be missing. -/
+def readName (v : Value) : Option (Option String) := (str v).map some
+
+def readClaim (claim : Value) : Option Claim := do
+  let claim <- object claim
+  let metadata <- required claim "metadata" object
+  let spec <- required claim "spec" object
+  some {
+    ring := (<- required metadata "namespace" readRing),
+    storageClass := (<- optional spec "storageClassName" none readName),
+    copied := (spec.lookup "dataSource").isSome || (spec.lookup "dataSourceRef").isSome,
+    attributesClass := (<- optional spec "volumeAttributesClassName" none readName) }
+
+/-- Kubernetes keeps no empty list of mount options. -/
+def readOptions (options : Value) : Option (List String) :=
+  (list str options).filter fun l => !l.isEmpty
+
+def readPersistentVolume (volume : Value) : Option PersistentVolume := do
+  let spec <- required (<- object volume) "spec" object
+  let claimRef <- optional spec "claimRef" [] object
+  some {
+    claimNamespace := (<- optional claimRef "namespace" none readName),
+    storageClass := (<- optional spec "storageClassName" none readName),
+    driver := (<- optional spec "csi" none fun csi => do required (<- object csi) "driver" readName),
+    mountOptions := (<- optional spec "mountOptions" [] readOptions) }
 
 /-! ## The texts -/
 
@@ -242,6 +277,31 @@ rule relabelRule :=
    : '/') == (has(oldObject.metadata.labels) && l in oldObject.metadata.labels ? oldObject.metadata.labels[l] : \
    '/'))"
 
+rule podVolumeRule :=
+  "!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.configMap) || has(v.downwardAPI) || \
+   has(v.emptyDir) || has(v.ephemeral) || has(v.image) || has(v.persistentVolumeClaim) || has(v.projected) || \
+   has(v.secret))"
+
+rule claimRule :=
+  "request.operation == 'UPDATE'"
+
+rule attributesRule :=
+  "!has(object.spec.volumeAttributesClassName) || (request.operation == 'UPDATE' && \
+   has(oldObject.spec.volumeAttributesClassName) && object.spec.volumeAttributesClassName == \
+   oldObject.spec.volumeAttributesClassName)"
+
+rule volumeRule :=
+  "['ring0-identity', 'ring1-store-ot', 'ring2-inventory', 'ring3-pii', 'ring4-edge'].all(r, \
+   (has(object.spec.claimRef) && has(object.spec.claimRef.namespace) && object.spec.claimRef.namespace == r) == \
+   (request.operation == 'UPDATE' && has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) && \
+   oldObject.spec.claimRef.namespace == r))"
+
+rule mountOptionsRule :=
+  "request.operation == 'CREATE' || !has(object.spec.claimRef) || !has(object.spec.claimRef.namespace) || \
+   !(object.spec.claimRef.namespace in ['ring0-identity', 'ring1-store-ot', 'ring2-inventory', 'ring3-pii', \
+   'ring4-edge']) || (has(object.spec.mountOptions) == has(oldObject.spec.mountOptions) && \
+   (!has(object.spec.mountOptions) || object.spec.mountOptions == oldObject.spec.mountOptions))"
+
 /-! ## The policies -/
 
 /-- The expressions of each policy. -/
@@ -250,7 +310,10 @@ def guards : List (Prod String (List String)) := [
   ("ring-secret-guard", [secretRule]),
   ("ring-capability-guard", [capsRule]),
   ("ring-image-guard", [imageRule]),
-  ("ring-relabel-guard", [relabelRule])]
+  ("ring-relabel-guard", [relabelRule]),
+  ("ring-pod-volume-guard", [podVolumeRule]),
+  ("ring-claim-guard", [claimRule, attributesRule]),
+  ("ring-volume-guard", [volumeRule, mountOptionsRule])]
 
 def isTrue : Option Value -> Bool
   | some (.bool true) => true
@@ -260,5 +323,56 @@ def isTrue : Option Value -> Bool
 `failurePolicy: Fail` demands. -/
 def passes (policy : String) (vars : Fields) : Bool :=
   (guards.lookup policy).any fun texts => texts.all fun text => isTrue (run text vars)
+
+/-! ## The policies of a site that lists storage classes
+
+Only the first expression of `ring-claim-guard` and of `ring-volume-guard` depends on the list. `validate-cnp.sh` writes the
+same two as texts, and `tests/test_formal.py` compares them for random lists. -/
+
+/-- `a || b` -/
+abbrev Expr.or (a b : Expr) : Expr := .not (.and (.not a) (.not b))
+
+/-- `first || second || third` and so on. -/
+def anyOf (first : Expr) : List Expr -> Expr
+  | [] => first
+  | second :: rest => .or first (anyOf second rest)
+
+def asked (m : Entry) : Expr :=
+  .and (.eq (cel "object.metadata.namespace") (.str m.ring.ns))
+    (.eq (cel "object.spec.storageClassName") (.str m.storageClass))
+
+def made (m : Entry) : Expr :=
+  .and (.eq (.var "r") (.str m.ring.ns)) (.and (.eq (cel "object.spec.storageClassName") (.str m.storageClass))
+    (.and (.eq (cel "object.spec.csi.driver") (.str m.driver))
+      (.eq (cel "request.userInfo.username") (.str m.account))))
+
+def claimExpr (entries : List Entry) : Expr :=
+  match entries with
+  | [] => cel "request.operation == 'UPDATE'"
+  | m :: rest => .or (cel "request.operation == 'UPDATE'") (.and (cel "has(object.spec.storageClassName)")
+      (.and (anyOf (asked m) (rest.map asked))
+        (cel "!has(object.spec.dataSource) && !has(object.spec.dataSourceRef)")))
+
+/-- `object.spec.claimRef.namespace == r`, for the volume `o`. -/
+def isForRing (o : Expr) : Expr :=
+  let spec := o.field "spec"
+  .and (.has spec "claimRef") (.and (.has (spec.field "claimRef") "namespace")
+    (.eq ((spec.field "claimRef").field "namespace") (.var "r")))
+
+def volumeExpr (entries : List Entry) : Expr :=
+  let before := Expr.and (cel "request.operation == 'UPDATE'") (isForRing (cel "oldObject"))
+  .all (cel "['ring0-identity', 'ring1-store-ot', 'ring2-inventory', 'ring3-pii', 'ring4-edge']") "r"
+    (.eq (isForRing (cel "object")) (match entries with
+      | [] => before
+      | m :: rest => .or before (.and (cel "request.operation == 'CREATE'") (.and (cel "has(object.spec.csi)")
+          (.and (cel "has(object.spec.storageClassName)") (anyOf (made m) (rest.map made)))))))
+
+/-- Whether `ring-claim-guard` lets a write through at a site that lists these entries. -/
+def passesClaim (entries : List Entry) (vars : Fields) : Bool :=
+  isTrue (eval vars (claimExpr entries)) && isTrue (run attributesRule vars)
+
+/-- Whether `ring-volume-guard` lets a write through at a site that lists these entries. -/
+def passesVolume (entries : List Entry) (vars : Fields) : Bool :=
+  isTrue (eval vars (volumeExpr entries)) && isTrue (run mountOptionsRule vars)
 
 end RingCutover.Cel
