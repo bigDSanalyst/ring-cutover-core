@@ -1,4 +1,4 @@
-# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v13.0.0)
+# Isolated Rotation of Rings of Confinement -- Core Release Bundle (v14.0.0)
 
 Deterministic, fail-closed 5-ring (`R0`..`R4`) confinement control plane for Kubernetes, aligned with the **ASD Information Security Manual (post-2030)**, **SOCI Act CIRMP**, and **NSA CNSA 2.0**.
 
@@ -12,7 +12,7 @@ AI-assisted. None of its claims rest on that: in CI, the six kernels check every
 
 | To | Read |
 |---|---|
-| sign records, run flips and keep their evidence, repair a flip that was cut short, or give a ring storage or names | [`OPERATIONS.md`](OPERATIONS.md) |
+| sign records, run flips and keep their evidence, repair a flip that was cut short, turn on encryption between the nodes, or give a ring storage or names | [`OPERATIONS.md`](OPERATIONS.md) |
 | see how the gate, the guard, the validator and the flip work, and what the theorems say | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
 | check the proofs, a decision of the gate or an evidence bundle yourself, or see what CI runs | [`EVIDENCE.md`](EVIDENCE.md) |
 | know what this bundle does **not** protect against or prove | [`LIMITS.md`](LIMITS.md) |
@@ -23,7 +23,7 @@ AI-assisted. None of its claims rest on that: in CI, the six kernels check every
 
 ## The Five Rings
 
-Each ring is a namespace. Its network policies let through only what is listed here, and between rings, both sides have to authenticate each other:
+Each ring is a namespace. What its pods send to another node is encrypted. The network policies let through only what is listed here, and between rings, both sides have to authenticate each other:
 
 | Ring | Namespace | May open connections to |
 |---|---|---|
@@ -37,17 +37,18 @@ Apart from that, every ring may look up names inside the cluster, R0 may reach t
 
 The epoch is a label on the pods of R4, `t` or `t-plus-1`. To replace them, start new ones with the other label, and flip once they are ready.
 
-All this needs Cilium 1.20 (1.20.5 or later) with mutual authentication. The preview of Cilium 1.21 refuses these policies ([Honest Limits](LIMITS.md#network)). CI runs the live test on Kubernetes 1.34, 1.36 and 1.37 with Cilium 1.20.6.
+All this needs Cilium 1.20 (1.20.5 or later) with mutual authentication and [WireGuard encryption](OPERATIONS.md#encrypt-between-the-nodes). The preview of Cilium 1.21 refuses these policies ([Honest Limits](LIMITS.md#network)). CI runs the live test on Kubernetes 1.34, 1.36 and 1.37 with Cilium 1.20.6.
 
-## What Is in `v13.0.0`
+## What Is in `v14.0.0`
 
 - **Quorum gate (`scripts/cutover_gate.py`):** starts a flip only with a record that at least two approvers have signed. The record holds the SHA-384 of the manifests, the scripts and the artifacts. It counts only once, and only in the 15 minutes before it expires.
 - **Validator and flip (`scripts/validate-cnp.sh`, `scripts/epoch-flip.sh`):** the validator accepts nothing in the manifests that is not on its list. The flip compares the rings in the cluster with them, before and after. It changes the rules of R2 and R0, waits until every Cilium agent has them, and puts the old ones back if that fails.
+- **Encryption between the nodes, new:** the flip refuses to run unless every Cilium agent encrypts with WireGuard in strict mode, for all ring pods and only for the keys of the other agents.
 - **Admission guard (`manifests/admission-ring-guard.yaml`):** eight `ValidatingAdmissionPolicies` for the five namespaces. A pod keeps its labels `ring` and `epoch` for life, and its images are given by digest. The guard refuses access to the node (its namespaces, files and ports, privileged containers) and, outside R0, service account tokens.
-- **Storage, new (same file):** a ring gets new volumes only from the storage classes that the signed manifests list for it. As shipped, none is listed.
-- **Approvers' keys, new (`scripts/approve.py`):** each approver compares the record with their own copy of this bundle and signs it in their own PKCS#11 token. Nothing here loads a PKCS#11 library or sees a PIN.
-- **Names for the rings, new and optional (`spiffe/`):** a SPIRE of their own gives the ring pods certificates that say which ring they are in and last 5 minutes. In R4, only pods on the live epoch get one, and a flip moves that along.
-- **Evidence bundles, new (`scripts/build_bundle.py`, `formal/verify_bundle.py`):** all files of a flip, the receipts of two approvers and the hash of the bundle before it, to be checked later without the cluster or a network.
+- **Storage (same file):** a ring gets new volumes only from the storage classes that the signed manifests list for it. As shipped, none is listed.
+- **Approvers' keys (`scripts/approve.py`):** each approver compares the record with their own copy of this bundle and signs it in their own PKCS#11 token. Nothing here loads a PKCS#11 library or sees a PIN.
+- **Names for the rings, optional (`spiffe/`):** a SPIRE of their own gives the ring pods certificates that say which ring they are in and last 5 minutes. In R4, only pods on the live epoch get one, and a flip moves that along.
+- **Evidence bundles (`scripts/build_bundle.py`, `formal/verify_bundle.py`):** all files of a flip, the receipts of two approvers and the hash of the bundle before it, to be checked later without the cluster or a network.
 
 ## Flip Exit Codes
 
@@ -71,7 +72,7 @@ After `26` or `148 + N`, or if `kill -9` or a crash has ended the gate itself (`
 ```bash
 # Is this the SHA384SUMS that was published with the release?
 # Use gh 2.93.0 or later: older versions leak your GitHub token (CVE-2026-48501).
-gh release verify-asset v13.0.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
+gh release verify-asset v14.0.0 SHA384SUMS --repo bigDSanalyst/ring-cutover-core
 # Is every file as listed in it?
 sha384sum -c SHA384SUMS
 ```
@@ -98,7 +99,7 @@ python3 formal/verify_bundle.py --trusted-keys my_keys.json bundle-1 bundle-2
 ## Key Limits
 
 - **Scope:** this protects the five namespaces of the rings, not the rest of the cluster. Whoever may change or delete the guard or the policies can switch them off. Whoever controls a node can move a pod to the live epoch without touching it; only services that check the names of their callers do not depend on that.
-- **Cryptography:** `liboqs` is not FIPS 140-3 validated. Only the approvals and the receipts have post-quantum signatures; the certificates of the API server and of the rings are classical. The gate cannot tell where an approver keeps their key, or whether they have read what they signed.
+- **Cryptography:** `liboqs` is not FIPS 140-3 validated. Only the approvals and the receipts have post-quantum signatures; the certificates of the API server and of the rings are classical, and so is WireGuard, whose algorithms are not among those of the ISM and CNSA 2.0 either. The gate cannot tell where an approver keeps their key, or whether they have read what they signed.
 - **Time and order:** an evidence bundle proves which flip came before, but only the gate and two approvers say when it was. The operator and one of three approvers can make two chains that both look right.
 
 [`LIMITS.md`](LIMITS.md) has the complete list.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Full-cluster live-vs-disk drift check, also of what the Cilium agents enforce + atomic full-/spec JSON-patch epoch flip +
-# confirmed rollback on patch or barrier failure + per-node cilium-dbg barrier + the same drift check once more.
+# Full-cluster live-vs-disk drift check, also of what the Cilium agents enforce and encrypt + atomic full-/spec JSON-patch
+# epoch flip + confirmed rollback on patch or barrier failure + per-node cilium-dbg barrier + the same drift check once more.
 # If the manifests give the rings names (SPIRE), the rule for those of R4 follows the policies, right after the barrier.
 # With `check` instead of an epoch, it only runs the drift check, for the epoch that is live. That changes nothing.
 # Exit codes (cutover_gate.py adds 20):
@@ -40,7 +40,7 @@ drift_check() {
   python3 - "$MANIFESTS_DIR" "$@" <<'PY'
 import sys
 sys.path = [p for p in sys.path if p]  # no imports from the current directory: nobody has signed a yaml.py there
-import copy, json, pathlib, re, subprocess, yaml
+import copy, ipaddress, json, pathlib, re, subprocess, yaml
 
 class _StrictLoader(yaml.SafeLoader):
     pass
@@ -208,19 +208,36 @@ if live_names != disk_names:
 # Cilium have no rules; 1.20.2 to 1.20.4 can lose those of a pod for good if an agent restarts while any policy changes
 # (cilium/cilium#49091); and 1.21 no longer authenticates anyone. Rules from elsewhere can overrule them, too: from a
 # ClusterNetworkPolicy of Kubernetes, or from a file on the node. Only the agents know, so ask them.
+# The rules encrypt nothing. WireGuard does, between the nodes, and in strict mode no traffic between pods leaves a node or
+# gets into one without it. An agent takes the keys of the other nodes from objects that others may change, too (CiliumNode).
+# So they have to be the ones that the other agents have.
 def ask(agent, *cmd):
     return subprocess.run(["kubectl", "-n", "kube-system", "exec", agent, "-c", "cilium-agent", "--", "cilium-dbg", *cmd],
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
 
+# First line: the key of the agent and those of its peers. Then its settings. The answer starts with "jsonpath=", too.
+WIREGUARD = ("jsonpath={.encryption.wireguard.interfaces[*].public-key} {.encryption.wireguard.interfaces[*].peers[*].public-key}"
+             "{range .environment-variables[*]}{'\\n'}{@}{end}")
+STRICT = {"enable-encryption-strict-mode-egress": "true", "enable-encryption-strict-mode-ingress": "true"}
+
 for _ in range(7):  # an agent that has just started needs a few seconds
-    pods, no_spire, others = {}, [], set()
+    pods, no_spire, others, ipv4, no_wireguard, in_clear, keys = {}, [], set(), {}, [], set(), {}
     for ns in RING_NS:
         for pod in kget("-n", ns, "get", "pods")["items"]:
             if pod["status"]["phase"] not in ("Succeeded", "Failed") and pod["status"].get("podIP"):
-                pods[pod["status"]["podIP"]] = f"{ns}/{pod['metadata']['name']}"
+                pods[pod["status"]["podIP"]] = name = f"{ns}/{pod['metadata']['name']}"
+                ipv4.update({a["ip"]: name for a in pod["status"]["podIPs"] if ":" not in a["ip"]})
     for agent in (a["metadata"]["name"] for a in kget("-n", "kube-system", "get", "pods", "-l", "k8s-app=cilium")["items"]):
         if ask(agent, "status", "-o", "jsonpath={.auth-certificate-provider.state}").strip() != "Ok":
             no_spire.append(agent)
+        line, *settings = ask(agent, "debuginfo", "--output", WIREGUARD).removeprefix("jsonpath=").split("\n")
+        settings = dict(setting.split(":", 1) for setting in settings if ":" in setting)
+        if line.strip() and STRICT.items() <= settings.items():
+            keys[agent] = line.split()
+            strict = ipaddress.ip_network(settings["encryption-strict-egress-cidr"], strict=False)
+            in_clear |= {name for address, name in ipv4.items() if ipaddress.ip_address(address) not in strict}
+        else:
+            no_wireguard.append(agent)
         for line in ask(agent, "endpoint", "list", "-o", "jsonpath={range [*]}{.status.policy.realized.policy-enabled}"
                         " {.status.networking.addressing[*]['ipv4', 'ipv6']}{'\\n'}{end}").splitlines():
             enforced, *addresses = line.split() or [None]
@@ -236,12 +253,21 @@ for _ in range(7):  # an agent that has just started needs a few seconds
             labels = {label["key"]: label["value"] for label in rule.get("Labels") or []}
             if labels.get("io.cilium.k8s.policy.derived-from") not in ("CiliumNetworkPolicy", "NetworkPolicy"):
                 others.add(str(labels))
-    if not pods and not no_spire and not others:
+    own = {key for key, *_ in keys.values()}
+    wrong = {
+        "pods without rules in both directions": sorted(pods.values()),
+        "agents without a connection to SPIRE": no_spire,
+        "rules from elsewhere": sorted(others),
+        "agents without WireGuard in strict mode": no_wireguard,
+        "pods outside the range that has to be encrypted": sorted(in_clear),
+        "agents that encrypt for other keys than those of the other agents": [] if no_wireguard else [
+            agent for agent, (key, *peers) in keys.items() if sorted(peers) != sorted(own - {key})],
+    }
+    if not any(wrong.values()):
         break
     subprocess.run(["sleep", "5"])
 else:
-    drift(f"Cilium does not enforce the rules as signed: pods without rules in both directions: {sorted(pods.values())}, "
-          f"agents without a connection to SPIRE: {no_spire}, rules from elsewhere: {sorted(others)}")
+    drift("Cilium does not protect the rings: " + ", ".join(f"{what}: {which}" for what, which in wrong.items() if which))
 
 if len(sys.argv) == 3:
     sys.exit()
@@ -267,13 +293,20 @@ if disk_names:
 PY
 }
 
+find_agents() {
+  mapfile -t CILIUM_PODS < <(kubectl -n kube-system get pods -l k8s-app=cilium \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+  [ "${#CILIUM_PODS[@]}" -ge 1 ] || { say "ERROR: no Cilium agent pods"; exit 5; }
+}
+
 if [ "$NEW_EPOCH" = check ]; then
   live=$(kubectl -n ring2-inventory get $CNP r2-allow-r4-edge -o jsonpath='{.spec.ingress[0].fromEndpoints[0].matchLabels.epoch}' 2>&1) ||
     { say "$live"; exit 1; }
   live="${live##*$'\n'}"  # The API server may send warnings, which stand before the epoch.
   case "$live" in t|t-plus-1) ;; *) say "ERROR: R2 admits R4 pods with epoch='$live'"; exit 4 ;; esac
   relay drift_check "$live"
-  echo "OK: the cluster is as in $MANIFESTS_DIR, on epoch=$live, and Cilium enforces the rules of every ring pod." || true
+  find_agents
+  echo "OK: the cluster is as in $MANIFESTS_DIR, on epoch=$live, and Cilium enforces the rules of every ring pod and encrypts between the nodes." || true
   exit 0
 fi
 
@@ -289,9 +322,7 @@ PATCH_TMP=$(mktemp -d)
 trap 'rm -rf "$PATCH_TMP"' EXIT
 relay drift_check "$OLD_EPOCH" "$NEW_EPOCH" "$PATCH_TMP"
 
-mapfile -t CILIUM_PODS < <(kubectl -n kube-system get pods -l k8s-app=cilium \
-  -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
-[ "${#CILIUM_PODS[@]}" -ge 1 ] || { say "ERROR: no Cilium agent pods"; exit 5; }
+find_agents
 
 declare -A PRE_REV
 for pod in "${CILIUM_PODS[@]}"; do

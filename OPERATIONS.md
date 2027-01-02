@@ -4,6 +4,7 @@ For everyone who signs, runs or prepares a cutover. All commands run in a checko
 
 - For a cutover: [The Signed Record](#the-signed-record), [Sign as an Approver](#sign-as-an-approver), [Run a Flip](#run-a-flip), [Keep the Evidence of a Flip](#keep-the-evidence-of-a-flip)
 - If something went wrong: [If R0 and R2 May Differ](#if-r0-and-r2-may-differ)
+- For the cluster, before the first flip: [Encrypt Between the Nodes](#encrypt-between-the-nodes)
 - For the rings: [Give a Ring Storage](#give-a-ring-storage), [Give the Rings Names](#give-the-rings-names), [Check Existing Pods and Secrets](#check-existing-pods-and-secrets)
 
 ## The Signed Record
@@ -156,6 +157,47 @@ pkcs11-tool --module $MODULE --login --sign --mechanism ML-DSA --id 01 --input-f
 ```
 
 **Whoever checks** does not need the cluster or the gate: see [Verify an Evidence Chain](EVIDENCE.md#verify-an-evidence-chain).
+
+## Encrypt Between the Nodes
+
+The network policies say who may talk to whom, not who can read along on the way. WireGuard encrypts what pods on two nodes send each other, and in Cilium's strict mode, nothing between them travels without it. Every flip asks each Cilium agent whether this is on, and refuses to run if it is not. [Honest Limits](LIMITS.md#network) says what it does not cover.
+
+1. The kernel of every node needs WireGuard (Linux has it since version 5.6), and the nodes have to reach each other on UDP port 51871. This has to print `yes` for each node. After step 3, a node without WireGuard is cut off from all others, because its agent cannot start any more.
+
+   ```bash
+   for agent in $(kubectl -n kube-system get pods -l k8s-app=cilium -o name); do
+     kubectl -n kube-system exec "$agent" -c cilium-agent -- \
+       sh -c 'echo "$(hostname): $(unshare -n ip link add test type wireguard && echo yes)"'
+   done
+   ```
+
+2. Step 3 needs one range that covers the IPv4 addresses of all pods. This prints the range of each node. If there is none, the pods get addresses from the network of the nodes, so take the range of that.
+
+   ```bash
+   kubectl get ciliumnodes -o jsonpath='{range .items[*]}{.spec.ipam.podCIDRs}{"\n"}{end}'
+   ```
+
+3. Turn it on, with your version of Cilium and your range, here `10.244.0.0/16`, and restart all agents at once. All other settings of Cilium stay as they are. If you install it with Helm, set the same values there.
+
+   ```bash
+   cilium upgrade --version 1.20.6 --set encryption.enabled=true --set encryption.type=wireguard \
+     --set encryption.strictMode.ingress.enabled=true --set encryption.strictMode.egress.enabled=true \
+     --set encryption.strictMode.egress.cidr=10.244.0.0/16 --set encryption.strictMode.egress.allowRemoteNodeIdentities=true &&
+     kubectl -n kube-system delete pods -l k8s-app=cilium &&
+     kubectl -n kube-system rollout status daemonset/cilium
+   ```
+
+   Choose a quiet hour. A node that encrypts already and one that does not yet cannot reach each other, and that concerns all pods of the cluster. This is why the agents should not restart one after the other. In trials with two nodes, ordinary pods were cut off for 2 to 6 seconds, and the rings for about 15, because nobody can prove an identity until the agents are back.
+
+4. `bash scripts/epoch-flip.sh check`. If it names something, this is the way on:
+
+   | It says | What to do |
+   |---|---|
+   | agents without WireGuard in strict mode | restart them; if it still says so, their settings or their logs show why |
+   | pods outside the range that has to be encrypted | repeat step 3 with a range that covers them |
+   | agents that encrypt for other keys than those of the other agents | a `CiliumNode` object has a key that no agent has; if its node no longer exists, delete this object |
+
+The same commands with `enabled=false` in all three places turn it off again, for example if a node is cut off. Until it is back on, no flip runs.
 
 ## Give a Ring Storage
 

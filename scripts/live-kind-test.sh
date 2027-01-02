@@ -7,9 +7,10 @@
 #      guard (spoofing, relabelling, tokens, certificates, node access, hostPort, capabilities, images, token Secrets,
 #      volumes) in all 5 rings
 #   3. Live datapath & L7 DNS canary (NEW_EPOCH allowed and authenticated, OLD_EPOCH / R4->R1 / unlabeled / external DNS /
-#      internet dropped)
-#   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion + refusal while Cilium does not enforce
-#      the rules of a ring pod, also after a restart of the agents during policy changes, or while a ring has an old volume
+#      internet dropped, nothing readable on the network between the nodes once WireGuard is on)
+#   4. epoch-flip.sh live cilium-dbg revision barrier + post-flip traffic inversion + refusal while Cilium does not encrypt or
+#      does not enforce the rules of a ring pod, also after a restart of the agents during policy changes, or while a ring has
+#      an old volume
 #   5. Storage for one ring from a real CSI driver, once its storage class is listed, and a flip with it
 #   6. Names for the ring pods from a SPIRE of their own, services that check them, and a flip with them
 set -euo pipefail
@@ -454,6 +455,7 @@ apiVersion: v1
 kind: Pod
 metadata: { name: r2-svc, namespace: ring2-inventory, labels: { ring: r2-inventory } }
 spec:
+  nodeName: $CLUSTER-control-plane  # all other pods are on the worker, so what they send here crosses the network
   automountServiceAccountToken: false
   securityContext: { runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }
   containers:
@@ -631,6 +633,10 @@ done
 echo "  OK: ValidatingAdmissionPolicy denied pods that name their storage themselves in all 5 rings."
 
 echo "[7/9] Executing live epoch-flip.sh (t-plus-1 -> t) and verifying traffic inversion..."
+# The commands in OPERATIONS.md, so that they are tried, too: <heading> <number of the code block under it>
+documented() {
+  awk -v title="## $1" -v n="$2" '/^## / { on = $0 == title } on && /```/ { k++; next } on && k == 2 * n - 1' OPERATIONS.md
+}
 GATE_TMP=$(mktemp -d)
 trap 'rm -rf "$GATE_TMP"; kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true' EXIT
 
@@ -648,6 +654,50 @@ expect_refused "no storage class listed in ring-volume-guard can have made: ['ol
 kubectl -n ring3-pii delete pvc old-claim
 kubectl delete pv old-volume
 echo "  OK: epoch-flip.sh refused to run while a ring had a volume from before the guard."
+
+# Nor may it start while the nodes do not encrypt. This reads what goes over the network between them while R4 sends something
+# to R2. It sets `shown` to the number of packets that show it, and `wireguard` to that of WireGuard's own.
+on_the_network() {
+  docker exec "$CLUSTER-worker" perl -e '
+    socket(S, 17, 3, 768) && open(I, "/sys/class/net/eth0/ifindex") && bind(S, pack("S n i x12", 17, 3, <I>)) or die $!;
+    for (vec($wait, fileno(S), 1) = 1, $end = time + 10; time < $end;) {
+      next unless select($r = $wait, undef, undef, 1);
+      recv(S, $_, 65535, 0);
+      $shown++ if /from R4 to R2/;
+      $wireguard++ if unpack("n", substr($_, 36, 2)) == 51871;
+    }
+    printf "%d %d\n", $shown, $wireguard' > /tmp/network.out &
+  sleep 2
+  for _ in 1 2 3; do
+    kubectl -n ring4-edge exec r4-new -- sh -c "echo from R4 to R2 | nc -w 2 r2-svc.ring2-inventory.svc.cluster.local 8443" || true
+  done > /tmp/answers.out
+  wait $!
+  grep -q ok /tmp/answers.out || { echo "FAIL: R4 got no answer from R2!" >&2; exit 1; }
+  read -r shown wireguard < /tmp/network.out
+}
+on_the_network
+[ "$shown" -gt 0 ] && [ "$wireguard" -eq 0 ] || {
+  echo "FAIL: without encryption, $shown packets showed what R4 sent, and $wireguard were from WireGuard!" >&2; exit 1; }
+expect_refused "agents without WireGuard in strict mode: ['cilium-" bash scripts/epoch-flip.sh t manifests
+HAVE=$(bash -ec "$(documented "Encrypt Between the Nodes" 1)")
+[ "$(grep -c ": yes$" <<<"$HAVE")" -eq 2 ] || { echo "FAIL: not every node has WireGuard in its kernel: $HAVE" >&2; exit 1; }
+bash -ec "$(documented "Encrypt Between the Nodes" 2)"
+bash -ec "$(documented "Encrypt Between the Nodes" 3)"
+wait_tcp_allow ring4-edge r4-new r2-svc.ring2-inventory.svc.cluster.local 8443
+on_the_network
+[ "$shown" -eq 0 ] && [ "$wireguard" -gt 0 ] || {
+  echo "FAIL: with WireGuard, $shown packets showed what R4 sent, and $wireguard were from WireGuard!" >&2; exit 1; }
+# An entry for a node that has no agent, with a key that nobody here knows. The agents take it for one more node.
+kubectl create -f - <<EOF
+apiVersion: cilium.io/v2
+kind: CiliumNode
+metadata: { name: gone, annotations: { network.cilium.io/wg-pub-key: "$(head -c 32 /dev/urandom | base64)" } }
+spec: { addresses: [{ type: InternalIP, ip: 192.0.2.1 }] }
+EOF
+expect_refused "agents that encrypt for other keys than those of the other agents: ['cilium-" bash scripts/epoch-flip.sh t manifests
+kubectl delete --ignore-not-found ciliumnodes.cilium.io gone
+echo "  OK: nothing that R4 sends to R2 can be read between the nodes once WireGuard is on."
+echo "  OK: epoch-flip.sh refused to run without WireGuard, and with the key of a node that has no agent."
 
 # Nor may it start while Cilium only logs what breaks the rules of a ring pod.
 R2_NODE=$(kubectl -n ring2-inventory get pod r2-svc -o jsonpath='{.spec.nodeName}')
@@ -773,9 +823,6 @@ done
 echo "  OK: the pod that the flip cut off cannot be moved to the live epoch."
 
 # As if someone had killed a flip to t-plus-1 between its two patches. The commands in OPERATIONS.md show that and repair it.
-documented() { # <heading> <number of the code block under it>
-  awk -v title="## $1" -v n="$2" '/^## / { on = $0 == title } on && /```/ { k++; next } on && k == 2 * n - 1' OPERATIONS.md
-}
 wait_admitted() { # <the epochs that all agents together admit>
   for _ in $(seq 1 30); do
     if [ "$(bash -c "$(documented "If R0 and R2 May Differ" 1)" | grep -o '"t[^"]*"' | xargs)" = "$1" ]; then return; fi

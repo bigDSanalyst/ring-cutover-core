@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: If you use this software or formal model, please cite it using these metadata.
 type: software
 title: "Isolated Rotation of Rings of Confinement: Core Release Bundle"
-version: 13.0.0
+version: 14.0.0
 authors:
   - family-names: Maino
     given-names: Nicholas Clifford

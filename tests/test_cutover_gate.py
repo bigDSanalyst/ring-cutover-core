@@ -1110,6 +1110,11 @@ if "exec" in a:
     if cmd == ["cilium-dbg", "status", "-o", "jsonpath={.auth-certificate-provider.state}"]:
         state = st["auth"] if last else "Ok"
         sys.stdout.write(state or ""); sys.exit(state is None)  # None: Cilium 1.21 has no such field
+    if cmd[:3] == ["cilium-dbg", "debuginfo", "--output"]:
+        (own, *peers), settings = st["wireguard"] if not last else st["last_wireguard"]
+        sys.stdout.write(f"jsonpath={own} {' '.join(peers)}")
+        sys.stdout.write("".join(f"\n{k}:{v}" for k, v in {"labels": "k8s:ring k8s:epoch", "devices": "", **settings}.items()))
+        sys.exit(0)
     if cmd[:3] == ["cilium-dbg", "endpoint", "list"]:
         # The first agent has the first pod, the last one the others. Every node has endpoints without an address, too.
         first, *others = st["rules"].items()
@@ -1206,12 +1211,20 @@ with open(os.environ["FAKE_KUBE_STATE"], "r+") as fh:
 R4_KEYS = ("ring0-identity/r0-allow-r4-edge", "ring2-inventory/r2-allow-r4-edge")
 NAMES_KEY = "ring4-edge"  # the rule for the names of R4, at a site that uses them
 RULES = {"10.0.0.1": "both", "10.0.0.2": "both", "fd00::4": "both"}  # what the agents enforce for each address
+STRICT = {"enable-encryption-strict-mode-egress": "true", "enable-encryption-strict-mode-ingress": "true",
+          "encryption-strict-egress-cidr": "10.0.0.9/8"}
+def _last_agent(*keys, **settings):
+    """How the last agent encrypts: its own key, those of its peers, and its settings. The first one has `a` and expects `b`."""
+    return {"last_wireguard": [keys, STRICT | {k.replace("_", "-"): v for k, v in settings.items()}]}
 ORIGIN = "io.cilium.k8s.policy.derived-from"
 
 def _volume(ns, storage_class, driver, name="data", **more):
     """A PersistentVolume for a claim in this namespace. None: without a storage class, not from a driver."""
     spec = {"claimRef": {"namespace": ns, "name": name}} | ({"storageClassName": storage_class} if storage_class else {})
     return {"metadata": {"name": f"pv-{ns}"}, "spec": spec | ({"csi": {"driver": driver}} if driver else {}) | more}
+
+def _addresses(phase, *ips):
+    return {"phase": phase, "podIP": ips[0], "podIPs": [{"ip": ip} for ip in ips]}
 
 def _fake_cluster(old_epoch="t", man=MANIFESTS):
     """Live state = these manifests with the R4 ingress epoch still at old_epoch, plus modelled API-server defaults."""
@@ -1248,13 +1261,13 @@ def _fake_cluster(old_epoch="t", man=MANIFESTS):
         "ns_labels": ns_labels, "classes": classes, "volumes": [_volume("default", None, None, hostPath={"path": "/"})],
         "names": names, "groups": ["apps", *(["spire.spiffe.io"] if names else [])],
         "cilium_pods": ["cilium-a", "cilium-b"], "ready_epochs": ["t", "t-plus-1"], "rev": 10, "rev0": 10, "auth": "Ok",
-        "patches": [],
+        "patches": [], "wireguard": ["ab", STRICT], **_last_agent("b", "a"),
         "rules": dict(RULES), "origins": [{ORIGIN: "CiliumNetworkPolicy"}, {ORIGIN: "NetworkPolicy"}],
         "pods": {
-            "ring1-store-ot/r1": {"phase": "Running", "podIP": "10.0.0.1"},
-            "ring2-inventory/r2": {"phase": "Pending", "podIP": "10.0.0.2"},  # its init containers are running
-            "ring4-edge/r4": {"phase": "Running", "podIP": "fd00::4"},
-            "ring3-pii/finished": {"phase": "Succeeded", "podIP": "10.0.0.3"},
+            "ring1-store-ot/r1": _addresses("Running", "10.0.0.1"),
+            "ring2-inventory/r2": _addresses("Pending", "10.0.0.2"),  # its init containers are running
+            "ring4-edge/r4": _addresses("Running", "fd00::4", "10.0.0.4"),
+            "ring3-pii/finished": _addresses("Succeeded", "192.0.2.3"),
             "ring3-pii/no-node-yet": {"phase": "Pending"},
         },
     }
@@ -1432,27 +1445,37 @@ def test_flip_without_signed_guard_blocked(tmp_path, guards):
     ({"fail_get": ["networkpolicy"]}, 4, "kubectl -n ring0-identity get networkpolicy failed"),
     ({"volumes": [_volume("ring1-store-ot", None, None, nfs={})]}, 4, "can have made: ['pv-ring1-store-ot for ring1-store-ot/data']"),
     ({"fail_get": ["persistentvolumes"]}, 4, "kubectl get persistentvolumes failed"),
-    ({"cilium_pods": []}, 4, "both directions: ['ring1-store-ot/r1', 'ring2-inventory/r2', 'ring4-edge/r4'], agents"),
+    ({"cilium_pods": []}, 4, "rings: pods without rules in both directions: ['ring1-store-ot/r1', 'ring2-inventory/r2', 'ring4-edge/r4']\n"),
     ({"cilium_pods": [], "pods": {}}, 5, "no Cilium agent pods"),
-    ({"auth": "Failure"}, 4, "both directions: [], agents without a connection to SPIRE: ['cilium-b'], rules from elsewhere: []"),
-    ({"auth": None}, 4, "both directions: [], agents without a connection to SPIRE: ['cilium-b'], rules from elsewhere: []"),
-    ({"rules": {**RULES, "10.0.0.2": "none"}}, 4, "both directions: ['ring2-inventory/r2'], agents"),
-    ({"rules": {**RULES, "10.0.0.2": "ingress"}}, 4, "both directions: ['ring2-inventory/r2'], agents"),
-    ({"rules": {**RULES, "fd00::4": "audit-both"}}, 4, "both directions: ['ring4-edge/r4'], agents"),
-    ({"rules": {"10.0.0.1": "both"}}, 4, "both directions: ['ring2-inventory/r2', 'ring4-edge/r4'], agents"),
+    ({"auth": "Failure"}, 4, "rings: agents without a connection to SPIRE: ['cilium-b']\n"),
+    ({"auth": None}, 4, "rings: agents without a connection to SPIRE: ['cilium-b']\n"),
+    ({"rules": {**RULES, "10.0.0.2": "none"}}, 4, "rings: pods without rules in both directions: ['ring2-inventory/r2']\n"),
+    ({"rules": {**RULES, "10.0.0.2": "ingress"}}, 4, "rings: pods without rules in both directions: ['ring2-inventory/r2']\n"),
+    ({"rules": {**RULES, "fd00::4": "audit-both"}}, 4, "rings: pods without rules in both directions: ['ring4-edge/r4']\n"),
+    ({"rules": {"10.0.0.1": "both"}}, 4, "rings: pods without rules in both directions: ['ring2-inventory/r2', 'ring4-edge/r4']\n"),
     ({"last_origins": [{ORIGIN: "ClusterNetworkPolicy", "io.cilium.k8s.policy.name": "open"}]}, 4,
-     "SPIRE: [], rules from elsewhere: [\"{'io.cilium.k8s.policy.derived-from': 'ClusterNetworkPolicy', "),
+     "rings: rules from elsewhere: [\"{'io.cilium.k8s.policy.derived-from': 'ClusterNetworkPolicy', "),
     ({"last_origins": [{"filename": "open.yaml", "policy-derived-from": "CiliumNetworkPolicy"}]}, 4,
-     "SPIRE: [], rules from elsewhere: [\"{'filename': 'open.yaml', "),
-    ({"last_origins": [{}]}, 4, "SPIRE: [], rules from elsewhere: ['{}']"),
-    ({"no_answer": True}, 4, "SPIRE: [], rules from elsewhere: ['unknown, no answer from cilium-b']"),
+     "rings: rules from elsewhere: [\"{'filename': 'open.yaml', "),
+    ({"last_origins": [{}]}, 4, "rings: rules from elsewhere: ['{}']\n"),
+    ({"no_answer": True}, 4, "rings: rules from elsewhere: ['unknown, no answer from cilium-b']\n"),
+    (_last_agent(""), 4, "rings: agents without WireGuard in strict mode: ['cilium-b']\n"),
+    (_last_agent("b", "a", enable_encryption_strict_mode_egress="false"), 4, "strict mode: ['cilium-b']\n"),
+    (_last_agent("b", "a", enable_encryption_strict_mode_ingress="false"), 4, "strict mode: ['cilium-b']\n"),
+    (_last_agent("b", "a", encryption_strict_egress_cidr="10.0.0.0/30"), 4,
+     "rings: pods outside the range that has to be encrypted: ['ring4-edge/r4']\n"),
+    (_last_agent("b", "a", "c"), 4, "rings: agents that encrypt for other keys than those of the other agents: ['cilium-b']\n"),
+    (_last_agent("b"), 4, "rings: agents that encrypt for other keys than those of the other agents: ['cilium-b']\n"),
+    (_last_agent("c", "a"), 4, "rings: agents that encrypt for other keys than those of the other agents: ['cilium-a']\n"),
     ({"store": []}, 5, "could not read numeric policy revision from cilium-b"),
     ({"store": ["cnp0"]}, 5, "cilium-b policy store does not reflect epoch=t-plus-1"),
     ({"store": ["cnp", "cnp0"]}, 5, "cilium-b policy store still admits epoch=t"),
 ], ids=["ccnp-unreadable", "no-ready-r4-pod", "netpol-missing", "netpol-unreadable", "old-volume", "volumes-unreadable",
         "no-agent", "no-agent-no-pod", "no-spire",
         "no-authentication", "rules-lost", "one-direction", "audit-mode", "pods-older-than-cilium",
-        "cluster-network-policy", "file-on-a-node", "rule-without-origin", "store-unreadable", "agent-unreadable",
+        "cluster-network-policy", "file-on-a-node", "rule-without-origin", "store-unreadable",
+        "no-wireguard", "may-send-in-clear", "may-receive-in-clear", "range-too-small", "key-of-nobody", "key-missing",
+        "key-replaced", "agent-unreadable",
         "agent-lacks-new-epoch", "agent-keeps-old-epoch"])
 def test_flip_failure_keeps_the_old_epoch(tmp_path, change, code, message):
     r, after = _run_flip(tmp_path, {**_fake_cluster(), **change})
@@ -1473,8 +1496,9 @@ def test_flip_failure_keeps_the_old_epoch(tmp_path, change, code, message):
     ("made: ['pv-ring4-edge for ring4-edge/data']", lambda st: st["volumes"].append(_volume("ring4-edge", "ring4", "x"))),
     ("kubectl get ns ring0-identity failed", lambda st: st.update(fail_get=["ns"])),
     ("both directions: ['ring1-store-ot/r1']", lambda st: st["rules"].update({"10.0.0.1": "none"})),
+    ("without WireGuard in strict mode: ['cilium-b']", lambda st: st.update(_last_agent(""))),
 ], ids=["ccnp", "new-cnp", "changed-cnp", "flipped-cnp", "netpol", "namespace", "guard", "binding", "volume", "unreadable",
-        "rules"])
+        "rules", "encryption"])
 def test_flip_reports_what_changed_meanwhile(tmp_path, message, change):
     late = _fake_cluster(old_epoch="t-plus-1"); change(late)
     del late["rev"], late["rev0"], late["patches"]
@@ -1496,7 +1520,8 @@ def test_check_accepts_a_cluster_on_either_epoch(tmp_path, epoch):
     (4, "live CNP ring0-identity/r0-allow-r4-edge", lambda st: _set_epoch(st, R4_KEYS[0], "t-plus-1")),
     (4, "R2 admits R4 pods with epoch='any'", lambda st: [_set_epoch(st, k, "any") for k in R4_KEYS]),
     (1, "injected get failure", lambda st: st.update(fail_get=["ciliumnetworkpolicies.cilium.io"])),
-], ids=["rules-lost", "drift", "split-epochs", "unknown-epoch", "unreadable"])
+    (5, "no Cilium agent pods", lambda st: st.update(cilium_pods=[], pods={})),
+], ids=["rules-lost", "drift", "split-epochs", "unknown-epoch", "unreadable", "no-agent-no-pod"])
 def test_check_reports_what_is_wrong(tmp_path, code, message, change):
     st = _fake_cluster(); change(st)
     r, after = _run_flip(tmp_path, st, epoch="check")
@@ -1524,7 +1549,8 @@ def test_documented_commands_find_and_repair_split_epochs(tmp_path):
     assert admitted(late) == ["t", "t-plus-1"]
 
 def test_flip_waits_for_an_agent_that_has_just_started(tmp_path):
-    starting = {"auth": "", "rules": dict.fromkeys(RULES, "none"), "after_sleep": {"auth": "Ok", "rules": RULES}}
+    starting = {"auth": "", "rules": dict.fromkeys(RULES, "none"), **_last_agent(""),
+                "after_sleep": {"auth": "Ok", "rules": RULES, **_last_agent("b", "a")}}
     r, after = _run_flip(tmp_path, {**_fake_cluster(), **starting})
     assert r.returncode == 0, r.stderr
     assert _live_epochs(after) == ["t-plus-1", "t-plus-1"]
