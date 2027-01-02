@@ -11,7 +11,8 @@ How to check what this bundle claims, and what somebody has done with it, withou
 - **Live Cluster Canary (`scripts/live-kind-test.sh`):** Verified in GitHub Actions on `kind` with Kubernetes `1.34`, `1.36` and `1.37` + Cilium `1.20.6` + SPIRE:
   - live `--require-cluster` dry-run, probes of the Pod Security levels in all 5 rings, type check of the guard's policies and probes of each by itself in all 5 rings, among them the pod of ARTEX-Harvester (see [Threats of 2026](docs/threats-2026.md)), pods in ring namespaces without their labels, claims of the cluster's default storage class and `PersistentVolumes` made by hand
   - live datapath/DNS/internet/air-gap checks, the proof that R4 and R2 authenticated each other, the capabilities that the runtime leaves to the canary pods
-  - flips refused because the Pod Security labels are missing, because a ring has a volume from before the guard or because a ring pod is in audit mode, rollback after a lost API reply
+  - the commands in [Encrypt Between the Nodes](OPERATIONS.md#encrypt-between-the-nodes): before them, what R4 sends to R2 can be read on the network between the nodes, and after them it cannot
+  - flips refused because the Pod Security labels are missing, because a ring has a volume from before the guard, because the nodes do not encrypt or would encrypt for a node that has no agent, or because a ring pod is in audit mode, rollback after a lost API reply
   - ephemeral 2-of-2 `ML-DSA-87` signing through `cutover_gate.py --init-state --execute`, which first refuses a changed flip script and then finishes the flip in spite of Ctrl-C, post-flip datapath inversion
   - a cut-off pod that cannot be moved to the live epoch, split epochs that the commands in [If R0 and R2 May Differ](OPERATIONS.md#if-r0-and-r2-may-differ) find and repair, live replay rejection
   - a restart of the Cilium agents while policies change, a flip that reports a policy added meanwhile

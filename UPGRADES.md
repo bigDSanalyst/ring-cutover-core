@@ -2,7 +2,17 @@
 
 Start with the version that you run now. Its section says which others follow.
 
+## Upgrade from v13.0.0
+
+The manifests stay as they are. The flip of v14.0.0 refuses to run unless Cilium encrypts between the nodes with WireGuard in strict mode.
+
+1. Turn that on while the earlier version is still in place, so that an urgent flip does not have to wait for it: [Encrypt Between the Nodes](OPERATIONS.md#encrypt-between-the-nodes). The flip of v13.0.0 runs with it, too.
+2. `bash scripts/epoch-flip.sh check`, with the script of v14.0.0.
+3. Sign new records, with the `scripts_sha384` of this version.
+
 ## Upgrade from v12.7.0
+
+Do step 1 from v13.0.0 first, then these steps.
 
 v13.0.0 covers storage. The guard refuses new claims in the rings unless their storage class is listed, and pods there that name storage themselves. The flip refuses to run while a ring has a volume that no listed class can have made.
 
